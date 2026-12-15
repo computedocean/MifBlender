@@ -233,6 +233,7 @@ def run(a):
         lines.append(text)
     token_file = os.path.abspath(a.token_file)
     os.makedirs(os.path.dirname(token_file), exist_ok=True)
+    scratch = tempfile.mkdtemp(prefix="mif-render-")
     headless, ready = start_headless(a.mcp, a.blender, a.port, token_file, a.ready_timeout)
     rpc = None
     try:
@@ -256,13 +257,17 @@ def run(a):
         say("PASS bl_create_primitive: %s" % cube.get("name"))
         rpc.call("bl_set_render_settings", {"engine": "CYCLES", "device": "CPU", "resolution_x": 128,
                                             "resolution_y": 128, "percentage": 100, "samples": 4})
-        out = os.path.abspath(a.out)
+        # Tools may write only to the scratch folders unless a person lists another one, so the render goes there and
+        # this script copies it out.
+        out = os.path.join(scratch, os.path.basename(a.out))
         still = rpc.call("bl_render_still", {"file_path": out}, timeout=600)
         size = os.path.getsize(out) if os.path.isfile(out) else 0
         colours = len(png_colours(out)) if size else 0
         if not size or colours < 2:
             raise SystemExit("FAIL bl_render_still: %s (%d bytes, %d colours): %s" % (out, size, colours,
                                                                                     json.dumps(still)[:600]))
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        shutil.copyfile(out, a.out)
         say("PASS bl_render_still: %s, %d bytes, %s colours" % (os.path.basename(out), size,
                                                                "64 or more" if colours >= 64 else colours))
         if sys.platform.startswith("linux"):
@@ -275,6 +280,7 @@ def run(a):
                 rpc.close()
         finally:
             stop(headless)
+            shutil.rmtree(scratch, ignore_errors=True)
         if a.summary:
             with open(a.summary, "a", encoding="utf-8") as fh:
                 fh.write("### %s\n\n" % a.title + "".join("- %s\n" % t for t in lines) + "\n")
