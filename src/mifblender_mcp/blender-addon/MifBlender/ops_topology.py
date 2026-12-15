@@ -25,7 +25,8 @@ import bpy
 from mathutils import Matrix, Vector
 
 from .ops_common import (remove_objects, MifOpError, finite_float, finite_floats, finite_int, get_object, mesh_counts, reject_unknown, require_editable, rnd,
-                         shared_data_note, take, take_bool, take_float, take_int, _open_collapsed_uvs, triangulate_ngons)
+                         material_slot_names, shared_data_note, take, take_bool, take_float, take_int, _open_collapsed_uvs,
+                         triangulate_ngons)
 
 
 # --------------------------------------------------------------------------------------------- shared helpers
@@ -766,6 +767,12 @@ def _bm_span(bm):
     return ((max(xs) - min(xs)) ** 2 + (max(ys) - min(ys)) ** 2 + (max(zs) - min(zs)) ** 2) ** 0.5
 
 
+def _inset_ring_crossed(a, b, c, d):
+    """A ring quad's parallel outer and inner edges must run opposite ways around its perimeter."""
+    outer, inner = b - a, d - c
+    return outer.length > 0 and inner.length > 0 and math.dist(outer.normalized(), inner.normalized()) < 1e-6
+
+
 def op_inset_faces(params):
     """Inset faces: a ring of new faces inside each region's edge, `thickness` wide, the inner face moved `depth` along
     the normal (negative pushes it in).
@@ -779,7 +786,8 @@ def op_inset_faces(params):
     A FOLD IS REFUSED (found 2026-11-18): a thickness past a narrow face's inner radius turns the inner face over
     itself, and the op answered ok - the folds showed only in a NORMAL bake, as slivers; a 6-ring nested inset threw a
     vertex 250 m out. After the inset, every inner face whose normal turned against its own before (or whose area went
-    to zero) is a fold, and a mesh whose bounds grew by more than the inset can explain is a jump: either refuses the
+    to zero) or whose ring crosses as opposite edges reverse is a fold. A mesh whose bounds grew by more than the
+    inset can explain is a jump. Either refuses the
     call, writing nothing, naming facesFolded and the bounds before and after, unless allowFolds is true (then the reply
     carries them).
     """
@@ -820,14 +828,28 @@ def op_inset_faces(params):
         if not ring:
             raise MifOpError("the inset made no faces. NOTHING was changed.")
         bm.normal_update()
-        folded = sorted(f.index for f, n in normals_before.items() if f.is_valid and (
-            f.calc_area() < 1e-12 or (n.length > 0 and f.normal.dot(n) <= 0.0)))
+        folded_ids = {f.index for f, n in normals_before.items() if f.is_valid and (
+            f.calc_area() < 1e-12 or (n.length > 0 and f.normal.dot(n) <= 0.0))}
+        # Passing the centre in BOTH dimensions keeps the normal (a square rotates 180 degrees).
+        # Check the ring where it meets the inner face, independent of BMesh vertex numbering.
+        for quad in ring:
+            if len(quad.verts) != 4:
+                continue
+            for loop in quad.loops:
+                adjacent = [f for f in loop.edge.link_faces if f in normals_before]
+                if not adjacent:
+                    continue
+                opposite = loop.link_loop_next.link_loop_next
+                if _inset_ring_crossed(opposite.vert.co, opposite.link_loop_next.vert.co,
+                                       loop.vert.co, loop.link_loop_next.vert.co):
+                    folded_ids.update(f.index for f in adjacent)
+        folded = sorted(folded_ids)
         span_after = _bm_span(bm)
         allowed = 2.0 * (abs(th) + abs(dp)) + 1e-6
         jumped = span_after - span_before > allowed
         if (folded or jumped) and not allow_folds:
             raise MifOpError("the inset folded %d inner face(s) over themselves (%s)%s - a thickness past a face's inner "
-                             "radius turns it inside out. Use a smaller thickness (or individual false), or pass "
+                             "radius can cross the ring. Use a smaller thickness (or individual false), or pass "
                              "allowFolds true to keep it. NOTHING was changed."
                              % (len(folded), folded[:20], "" if not jumped else
                                 " and the mesh's extent grew %.4g -> %.4g, more than the inset's %.4g explains"
@@ -1544,6 +1566,52 @@ def op_dissolve_mesh_elements(params):
 _FILL_KEYS = ("object", "name", "vertices", "edges", "loopNear", "mode", "span", "offset")
 
 
+def _loop_chords(edges):
+    """The edges that already join two NON-adjacent vertices of an open loop - a fill across the loop that cuts along
+    one makes it hold three faces. Each as its sorted vertex pair."""
+    verts = list(dict.fromkeys(v for e in edges for v in e.verts))
+    vset = set(verts)
+    loop = {frozenset(e.verts) for e in edges}
+    out = set()
+    for v in verts:
+        for e in v.link_edges:
+            w = e.other_vert(v)
+            if w in vset and frozenset((v, w)) not in loop:
+                out.add(tuple(sorted((v.index, w.index))))
+    return [list(p) for p in sorted(out)]
+
+
+def _loop_has_chord(edges):
+    return bool(_loop_chords(edges))
+
+
+def _fan_loop_to_centre(bm, edges, offset):
+    """CENTER: a fan of triangles from each boundary edge of one closed loop to a new centre vertex - any vertex count,
+    never reuses an existing edge. Each new triangle runs against its boundary edge's own face, so the winding follows
+    the mesh; offset pushes the centre along the loop's normal, outward from the mesh's centre. Returns the faces."""
+    ring = _ordered((edges, list(dict.fromkeys(v for e in edges for v in e.verts))))
+    if ring is None:
+        raise MifOpError("CENTER needs one closed loop. NOTHING was changed.")
+    centre = sum((v.co for v in ring), Vector()) / len(ring)
+    nrm = Vector()
+    for i, a in enumerate(ring):
+        b = ring[(i + 1) % len(ring)]
+        nrm += Vector(((a.co.y - b.co.y) * (a.co.z + b.co.z), (a.co.z - b.co.z) * (a.co.x + b.co.x),
+                       (a.co.x - b.co.x) * (a.co.y + b.co.y)))
+    if nrm.length > 0:
+        nrm.normalize()
+        mesh_centre = sum((v.co for v in bm.verts), Vector()) / max(len(bm.verts), 1)
+        if nrm.dot(centre - mesh_centre) < 0:
+            nrm.negate()
+    cv = bm.verts.new(centre + nrm * offset)
+    made = []
+    for e in edges:
+        lp = e.link_loops[0]
+        made.append(bm.faces.new((lp.link_loop_next.vert, lp.vert, cv)))
+    bm.verts.index_update()
+    return made
+
+
 def op_fill_mesh_loop(params):
     """Make a face from chosen vertices, or fill an open loop: one n-gon (NGON), triangles (TRIANGLES, beauty-shaped),
     a grid of quads (GRID - a subdivision-surface model stays quads) or a fan of triangles to a new centre vertex
@@ -1556,6 +1624,10 @@ def op_fill_mesh_loop(params):
     vertex `offset` along it and fills between them with quads; a loop of 2 x (span + m) vertices gets span x m quads.
     The new faces take their material and smooth flag from the neighbouring faces, and each corner's UV from that
     vertex's UV in a neighbouring face. Reply: the new face indices and the boundary edge count before and after.
+
+    TRIANGLES NEVER CUTS ALONG AN EXISTING EDGE (2026-12-11): a loop two of whose corners the surface already joins (a
+    fold, a thin wall) is filled by the CENTER fan instead, since a triangulation across it would reuse that edge and
+    leave it holding three faces; the reply says fellBackTo CENTER and lists edgesAvoided.
 
     TWO VERTICES MAKE AN EDGE (2026-12-02): Blender's Make Edge/Face (F) on two vertices that share no face adds a wire
     edge between them; vertices needed three here and knife_cut vertexPairs cuts across a face. vertices [a, b] adds
@@ -1605,33 +1677,23 @@ def op_fill_mesh_loop(params):
             if any(len(e.link_faces) > 1 for e in edges):
                 raise MifOpError("an edge given already has two faces - a filled loop's edges are open. NOTHING was "
                                  "changed.")
+        fell_back = None
         if mode == "NGON":
             geom = verts if edges is None else edges
             r = bmesh.ops.contextual_create(bm, geom=list(geom))
             made = list(r["faces"])
+        elif mode == "TRIANGLES" and _loop_has_chord(edges):
+            # NEVER ALONG AN EXISTING EDGE (2026-12-11, FOUND 2026-11-18): a 4- or 5-edge loop two of whose corners
+            # the surface already joins (a fold, a thin wall) was filled across that edge, which then held three faces.
+            # triangle_fill reuses an edge it finds, so such a loop is filled by the CENTER fan below instead, and the
+            # reply says so (fellBackTo, edgesAvoided).
+            fell_back = {"fellBackTo": "CENTER", "edgesAvoided": _loop_chords(edges)[:20],
+                         "note": "two corners of this loop are already joined by an edge of the surface; TRIANGLES "
+                                 "would cut along it and make it non-manifold, so the loop was fanned to a new centre "
+                                 "vertex (CENTER) instead"}
+            made = _fan_loop_to_centre(bm, edges, 0.0)
         elif mode == "CENTER":
-            # A FAN TO A NEW CENTRE VERTEX (2026-12-07): any vertex count, never reuses an existing edge. Each new
-            # triangle runs against its boundary edge's own face, so the winding follows the mesh.
-            ring = _ordered((edges, list(dict.fromkeys(v for e in edges for v in e.verts))))
-            if ring is None:
-                raise MifOpError("CENTER needs one closed loop. NOTHING was changed.")
-            centre = sum((v.co for v in ring), Vector()) / len(ring)
-            nrm = Vector()
-            for i, a in enumerate(ring):
-                b = ring[(i + 1) % len(ring)]
-                nrm += Vector(((a.co.y - b.co.y) * (a.co.z + b.co.z), (a.co.z - b.co.z) * (a.co.x + b.co.x),
-                               (a.co.x - b.co.x) * (a.co.y + b.co.y)))
-            if nrm.length > 0:
-                nrm.normalize()
-                mesh_centre = sum((v.co for v in bm.verts), Vector()) / max(len(bm.verts), 1)
-                if nrm.dot(centre - mesh_centre) < 0:
-                    nrm.negate()
-            cv = bm.verts.new(centre + nrm * offset)
-            made = []
-            for e in edges:
-                lp = e.link_loops[0]
-                made.append(bm.faces.new((lp.link_loop_next.vert, lp.vert, cv)))
-            bm.verts.index_update()
+            made = _fan_loop_to_centre(bm, edges, offset)
         elif mode == "TRIANGLES":
             r = bmesh.ops.triangle_fill(bm, use_beauty=True, use_dissolve=False, edges=edges)
             made = [g for g in r["geom"] if isinstance(g, bmesh.types.BMFace)]
@@ -1684,6 +1746,9 @@ def op_fill_mesh_loop(params):
     if mode == "CENTER":
         out["offset"] = offset
         out["centreVertex"] = len(obj.data.vertices) - 1
+    if fell_back:
+        out.update(fell_back)
+        out["centreVertex"] = len(obj.data.vertices) - 1
     out.update(shared_data_note(obj))
     return out
 
@@ -1717,7 +1782,7 @@ def _make_wire_edge(obj, bm, verts, before, bnd_before):
     return out
 
 
-_MERGE_KEYS = ("object", "name", "vertices", "pairs", "at", "distance")
+_MERGE_KEYS = ("object", "name", "vertices", "pairs", "at", "distance", "all")
 
 
 def op_merge_vertices(params):
@@ -1728,7 +1793,23 @@ def op_merge_vertices(params):
     a selection, where clean_mesh mergeDistance welds the whole mesh. at says where a merged vertex lands: CENTER (the
     default: the mean of what merged), FIRST or LAST (the first or last vertex named; for a pair, a or b); a merge by
     distance keeps Blender's own choice and takes no `at`. Faces that collapse to nothing are removed by the merge.
-    Reply: for each group (or pair) the vertex it became and where it landed, counts before and after.
+    Reply: for each group (or pair) the vertex it became and where it landed, counts before and after; every merge
+    replies verticesBefore, verticesAfter and removed, and a merge by distance lists no groups (mergedNote) - never an
+    empty `merged` for a weld that removed vertices (2026-12-11).
+
+    THE WHOLE MESH (2026-12-11, found 2026-12-06): object + distance was refused "pass vertices OR pairs (got none)", so a
+    whole-mesh weld took a mesh_stats read and a list of every index. distance with neither vertices nor pairs - or all
+    true - now welds every vertex of the mesh.
+
+    params:
+      object / name (str)       required, a MESH
+      vertices ([int])          vertex indices: alone they collapse into ONE vertex; with distance, the weld is kept to them
+      pairs ([[int, int]])      merge each pair a into b's group; a vertex in one pair only; no distance
+      at (str)                  CENTER (default), FIRST or LAST: where a merged group lands; not with distance
+      distance (float)          merge every two vertices closer than this, in mesh units, among vertices - or over the
+                                whole mesh when neither vertices nor pairs is given
+      all (bool)                true: the whole mesh, with distance (the same as giving neither vertices nor pairs);
+                                refused beside vertices or pairs, and without distance
     """
     reject_unknown(params, _MERGE_KEYS, "merge_vertices")
     obj = _target(params, "merge_vertices")
@@ -1737,9 +1818,21 @@ def op_merge_vertices(params):
         raise MifOpError("at must be CENTER, FIRST or LAST, got %r. NOTHING was changed." % at)
     dist = take_float(params, "distance", default=None)
     given = [k for k in ("vertices", "pairs") if params.get(k) is not None]
+    whole = take_bool(params, "all", default=False)
+    if whole and given:
+        raise MifOpError("all welds the whole mesh; %s names part of it - pass one or the other. NOTHING was changed."
+                         % given[0])
+    if whole and dist is None:
+        raise MifOpError("all needs distance: it welds every two vertices of the mesh closer than that (merging all of "
+                         "them into one is vertices with every index). NOTHING was changed.")
+    if not given and dist is not None:
+        whole = True
+    if whole:
+        given = ["all"]
     if len(given) != 1:
-        raise MifOpError("pass vertices OR pairs (got %s). NOTHING was changed." % (", ".join(given) or "none"))
-    if dist is not None and given[0] != "vertices":
+        raise MifOpError("pass vertices OR pairs, or distance alone (or with all: true) to weld the whole mesh (got %s). "
+                         "NOTHING was changed." % (", ".join(given) or "none"))
+    if dist is not None and given[0] == "pairs":
         raise MifOpError("distance merges among vertices; pairs say exactly what merges. NOTHING was changed.")
     if dist is not None and params.get("at") is not None:
         raise MifOpError("a merge by distance keeps Blender's choice of vertex; at is for vertices or pairs. NOTHING "
@@ -1750,7 +1843,11 @@ def op_merge_vertices(params):
     bm = _open(obj)
     try:
         groups = []
-        if given[0] == "vertices":
+        if given[0] == "all":
+            groups = [list(bm.verts)]
+            if len(groups[0]) < 2:
+                raise MifOpError("'%s' has %d vertex - nothing to weld. NOTHING was changed." % (obj.name, len(groups[0])))
+        elif given[0] == "vertices":
             verts = _elements(params, "vertices", bm.verts, "vertex", obj)
             if len(verts) < 2:
                 raise MifOpError("merging needs at least two vertices. NOTHING was changed.")
@@ -1793,8 +1890,22 @@ def op_merge_vertices(params):
         rows = [{"vertex": v.index, "at": [round(x, 6) for x in p]} for v, p in landed if v.is_valid]
     finally:
         bm.free()
+    # COUNTS, NOT AN EMPTY LIST (2026-12-11, found 2026-12-06): a distance weld that took a body from 1,256 to 1,007
+    # vertices replied merged: [], because remove_doubles says nothing about which vertex went where. A caller could not
+    # tell a weld that worked from one that found nothing. Every merge now replies verticesBefore, verticesAfter and
+    # removed, read off the mesh; a distance merge carries no `merged` list rather than an empty one.
     out = {"object": obj.name, "mode": "distance" if dist is not None else given[0], "at": None if dist else at,
-           "verticesMerged": merged, "merged": rows, "before": before, "after": mesh_counts(obj)}
+           "verticesMerged": merged, "before": before, "after": mesh_counts(obj)}
+    # "after" stays an inline mesh_counts call: gen_readback_map reads the serializer from the reply literal (B135)
+    if given[0] == "all":
+        out["wholeMesh"] = True
+    out["verticesBefore"], out["verticesAfter"] = before.get("verts"), out["after"].get("verts")
+    out["removed"] = (out["verticesBefore"] or 0) - (out["verticesAfter"] or 0)
+    if dist is None:
+        out["merged"] = rows
+    else:
+        out["mergedNote"] = ("a merge by distance welds wherever Blender finds a pair under distance, so it lists no "
+                             "groups; removed counts the vertices it took away")
     out.update(shared_data_note(obj))
     return out
 
@@ -3858,7 +3969,7 @@ def op_cloth_filter(params):
 # --------------------------------------------------------------------------------------------- mesh_from_outline
 
 _OUTLINE_KEYS = ("name", "outline", "holes", "height", "plane", "edgeLength", "materials", "uvScale", "boundaryGroup",
-                 "location", "rotation", "scale", "collection", "takeOverName", "template", "cut", "size")
+                 "location", "rotation", "scale", "collection", "takeOverName", "template", "cut", "size", "inflate")
 
 # CONSTRUCTION TEMPLATES (2026-12-02, spec "Extend bl_mesh_from_outline: construction templates"): every size is a
 # STARTING VALUE TO CONFIRM BY MEASUREMENT, none a citation. Per panel, world units.
@@ -4108,7 +4219,29 @@ def _resample_ring(ring, step):
     return out
 
 
-def _fill_rings(rings, step):
+def _outline_lattice(ring, step, centered=False):
+    """Staggered rows over the outline bounds. Inflation needs a sample on the centre line."""
+    xs, ys = zip(*ring)
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    dy = step * math.sqrt(3.0) / 2.0
+    if centered:
+        # Anchor row zero at the centre with a vertex there. Starting half a row above the
+        # lower bound can miss the deepest point of a disc by half a step on both caps.
+        row = -math.ceil((y1 - y0) / (2 * dy))
+        y = (y0 + y1) / 2 + row * dy
+        x0 = (x0 + x1) / 2 - math.ceil((x1 - x0) / (2 * step)) * step
+    else:
+        row, y = 0, y0 + dy * 0.5
+    while y < y1:
+        x = x0 + (step * 0.5 if row % 2 else 0.0)
+        while x < x1:
+            yield x, y
+            x += step
+        y += dy
+        row += 1
+
+
+def _fill_rings(rings, step, centered=False):
     """Triangles (or one n-gon) filling the outline rings[0] minus the holes rings[1:]. Returns (points, faces,
     boundary point indices in ring order per ring). With step, the rings are resampled to step and the inside carries
     a triangular lattice of that spacing (kept half a step clear of every edge), so a cloth panel has inner vertices."""
@@ -4125,20 +4258,10 @@ def _fill_rings(rings, step):
         edges.extend((base + i, base + (i + 1) % len(r)) for i in range(len(r)))
     segs = [(r[i], r[(i + 1) % len(r)]) for r in rings for i in range(len(r))]
     if step:
-        xs = [p[0] for p in rings[0]]
-        ys = [p[1] for p in rings[0]]
-        dy = step * math.sqrt(3.0) / 2.0
-        row, y = 0, min(ys) + dy * 0.5
-        while y < max(ys):
-            x = min(xs) + (step * 0.5 if row % 2 else 0.0)
-            while x < max(xs):
-                p = (x, y)
-                if (_inside(p, rings[0]) and not any(_inside(p, h) for h in rings[1:])
-                        and min(_seg_dist(p, a, b) for a, b in segs) > 0.5 * step):
-                    pts.append(p)
-                x += step
-            y += dy
-            row += 1
+        for p in _outline_lattice(rings[0], step, centered):
+            if (_inside(p, rings[0]) and not any(_inside(p, h) for h in rings[1:])
+                    and min(_seg_dist(p, a, b) for a, b in segs) > 0.5 * step):
+                pts.append(p)
     vs, _e, fs, orig_v, _oe, _of = delaunay_2d_cdt([Vector(p) for p in pts], edges, [], 1, 1e-9)
     remap = {}
     for out_i, origs in enumerate(orig_v):
@@ -4186,6 +4309,13 @@ def op_mesh_from_outline(params):
     Refused before anything is made: fewer than three points, a repeated point, edges that cross, a hole outside the
     outline, a negative height, an edgeLength not above 0 or one that would make more than 200,000 vertices.
 
+    INFLATE (2026-12-11): inflate true or {profile circle | ellipse, depthScale (ellipse, default 0.5), minThickness}
+    lifts the filled outline into a rounded solid - each inner point to +-depthScale x sqrt(d (2D - d)), d its distance
+    inside the outline and D the radius of the largest inscribed disc that holds it (ops_create._inflate_heights), so a broad part is
+    round and a thin point thins to its own edge; minThickness is a wall round the rim. It needs edgeLength and no
+    height. Its triangular grid is centred on the outline bounds so a disc samples its full radius.
+    Shading is smooth, slots as the slab's. Reply: inflate {maxDepth, maxInscribedRadius, liftedPoints}.
+
     TEMPLATES (2026-12-02, spec "Extend bl_mesh_from_outline: construction templates"): template CAPE | MANTLE | HOOD |
     COLLAR, in place of outline, makes named flat panels in ONE object (each panel a vertex group of its name, laid
     side by side 0.1 apart along x) and the seam pairs to sew them. CAPE and MANTLE: mirrored left and right panels
@@ -4199,6 +4329,13 @@ def op_mesh_from_outline(params):
     """
     tail = "NOTHING was created."
     reject_unknown(params, _OUTLINE_KEYS, "mesh_from_outline")
+    inflate = None
+    if params.get("inflate") not in (None, False):
+        from .ops_create import _inflate_spec
+        inflate = _inflate_spec(params["inflate"], tail)
+        if params.get("template") is not None or params.get("height") or params.get("edgeLength") is None:
+            raise MifOpError("inflate lifts an outline's inner points, so it takes an outline (not a template), "
+                             "edgeLength (the lattice it lifts) and no height (minThickness is its rim). %s" % tail)
     if params.get("template") is not None:
         return _outline_template(params, tail)
     for k in ("cut", "size"):
@@ -4232,7 +4369,7 @@ def op_mesh_from_outline(params):
         missing = [m for m in mats.values() if m is not None and m not in have]
         if missing:
             raise MifOpError("no material named %s. %s" % (", ".join(repr(m) for m in missing), tail))
-        if not height:
+        if not height and not inflate:
             raise MifOpError("materials name a slab's top, side and bottom slots; a flat panel (height 0) has one face "
                              "set - set_material_slots {object, slots: [material]} sets it. %s" % tail)
     if _signed_area(outline) < 0:
@@ -4253,7 +4390,7 @@ def op_mesh_from_outline(params):
             est = 2 * est + perim / step * math.ceil(height / step)
         if est > 200000:
             raise MifOpError("edgeLength %g would make about %d vertices (more than 200,000). %s" % (step, est, tail))
-    pts, cap, bound = _fill_rings([outline] + holes, step)
+    pts, cap, bound = _fill_rings([outline] + holes, step, centered=inflate is not None)
     u_ax, v_ax, n_ax = (Vector(a) for a in _PLANES[plane])
 
     def at(p, h=0.0):
@@ -4261,7 +4398,11 @@ def op_mesh_from_outline(params):
 
     verts = [at(p) for p in pts]
     faces, mat_idx, uvs = [], [], []
-    if not height:
+    inflated = None
+    if inflate:
+        from .ops_create import _inflate_solid
+        verts, faces, mat_idx, uvs, inflated = _inflate_solid(pts, cap, bound, inflate, at, uv_scale)
+    elif not height:
         faces = [list(f) for f in cap]
         uvs = [[[pts[i][0] / uv_scale, pts[i][1] / uv_scale] for i in f] for f in faces]
     else:
@@ -4302,7 +4443,9 @@ def op_mesh_from_outline(params):
     for k in ("location", "rotation", "scale", "collection", "takeOverName"):
         if params.get(k) is not None:
             sub[k] = params[k]
-    if height:
+    if inflate:
+        sub["smooth"] = True
+    if height or inflate:
         sub["materialIndices"] = mat_idx
         names = [(mats or {}).get(s) for s in ("top", "side", "bottom")]
         if all(names):
@@ -4312,7 +4455,7 @@ def op_mesh_from_outline(params):
     from .ops_create import op_create_mesh
     out = op_create_mesh(sub)
     obj = bpy.data.objects[out["name"]]
-    if height and mats and not all(names):
+    if (height or inflate) and mats and not all(names):
         for slot, m in zip(obj.material_slots, names):
             if m:
                 slot.material = bpy.data.materials[m]
@@ -4322,7 +4465,8 @@ def op_mesh_from_outline(params):
         "outlineArea": round(abs(_signed_area(outline)) - sum(abs(_signed_area(h)) for h in holes), 9),
         "outlinePoints": len(outline), "holes": len(holes),
         "boundaryVertices": [len(r) for r in bound], "boundaryGroup": group or None,
-        "slots": ["top", "side", "bottom"] if height else None,
+        "slots": ["top", "side", "bottom"] if height or inflate else None,
+        "inflate": inflated,
     })
     return out
 
@@ -5010,7 +5154,7 @@ def op_circularize(params):
 
 # --------------------------------------------------------------------------------------------- surface snapping
 _SNAP_KEYS = ("object", "name", "target", "vertices", "vertexGroup", "mode", "axis", "offset", "outsideOnly",
-              "maxDistance", "riders")
+              "maxDistance", "riders", "targetMaterials")
 _SNAP_MODES = ("NEAREST", "PROJECT_NORMAL", "PROJECT_AXIS")
 _QUAD_KEYS = ("object", "name", "target", "fromEdges", "quads", "distance", "direction", "steps", "snap", "offset",
               "mirror", "weldDistance")
@@ -5027,19 +5171,34 @@ def _surface_target(params, obj):
     return tgt
 
 
-def _surface_tree(tgt):
-    """The target's evaluated surface (its modifiers and pose applied) in WORLD space, as a BVH tree."""
+def _surface_tree(tgt, target_materials=None):
+    """World-space evaluated faces. Filter before searching so a nearer excluded layer cannot hide a hit."""
     from mathutils.bvhtree import BVHTree     # noqa: PLC0415 - after every refusal (the refusal sweep runs on a stub)
     dg = bpy.context.evaluated_depsgraph_get()
     ev = tgt.evaluated_get(dg)
+    slots = None
+    if target_materials is not None:
+        if (not isinstance(target_materials, (list, tuple)) or not target_materials
+                or any(not isinstance(name, str) or not name.strip() for name in target_materials)):
+            raise MifOpError("targetMaterials needs a non-empty list of material names. NOTHING was changed.")
+        names = material_slot_names(ev) or []
+        wanted = set(target_materials)
+        missing = wanted.difference(names)
+        if missing:
+            raise MifOpError("targetMaterials %r missing from '%s'. NOTHING was changed."
+                             % (sorted(missing)[:10], tgt.name))
+        slots = {i for i, name in enumerate(names) if name in wanted}
     me = ev.to_mesh()
     try:
         mw = tgt.matrix_world
         verts = [mw @ v.co for v in me.vertices]
-        polys = [tuple(p.vertices) for p in me.polygons]
+        polys = [tuple(p.vertices) for p in me.polygons if slots is None or p.material_index in slots]
     finally:
         ev.to_mesh_clear()
     if not polys:
+        if slots is not None:
+            raise MifOpError("no faces on '%s' use targetMaterials %r. NOTHING was changed."
+                             % (tgt.name, target_materials[:10]))
         raise MifOpError("target '%s' has no faces to snap onto. NOTHING was changed." % tgt.name)
     return BVHTree.FromPolygons(verts, polys)
 
@@ -5143,6 +5302,7 @@ def _snap_core(params):
     PROJECT_NORMAL (a ray along the vertex normal, both ways, the nearer hit) or PROJECT_AXIS with axis X|Y|Z (world,
     both ways). offset (world, default 0) lifts the point along the surface normal at the hit. outsideOnly moves only the
     vertices below that lifted surface (a push out, never a pull in). maxDistance (world) - farther counts as no surface.
+    targetMaterials limits all modes to faces using any listed material on the evaluated target.
     A vertex on a clipping Mirror modifier's plane stays on that plane.
     Reply: moved, alreadyOutside, missed (the indices that found no surface - push them out by hand), maxMove. Every
     vertex missing is refused.
@@ -5151,7 +5311,7 @@ def _snap_core(params):
     obj = _target(params, "snap_to_surface")
     tgt = _surface_target(params, obj)
     cfg = _snap_parse(params, obj)
-    tree = _surface_tree(tgt)
+    tree = _surface_tree(tgt, params.get("targetMaterials"))
     me = obj.data
     mw = obj.matrix_world
     inv = mw.inverted_safe()
@@ -6301,8 +6461,10 @@ def op_remesh_mesh(params):
     is derived (sqrt(area / targetFaces)), run, and re-run from the original with the size scaled by
     sqrt(faces / targetFaces), or between the two sizes that bracket the target (the count steps with the voxel grid),
     until within 10% or 4 runs (design choices) - the run closest to the target is the one kept, run again if it was not
-    the last; settings.attempts lists each run's size and faces, withinTolerance says whether 10% was reached. A mesh with non-manifold edges (open, or three faces on an
-    edge) is refused with the count - close it first (fill_mesh_loop); so is one with shape keys or a Multires.
+    the last; settings.attempts lists each run's size and faces, withinTolerance says whether 10% was reached. VOXEL
+    refuses a mesh with open edges (on one face) with the count unless allowOpen is true (below) - close it first
+    (fill_mesh_loop); edges on three or more faces (a pinch, overlapping shells) are remeshed and the reply's note says
+    how many are left. A mesh with shape keys or a Multires is refused.
     QUADRIFLOW is refused on Blender 4.4: it aborted 4.4.0 (std::bad_alloc) on a plain sphere, every run.
     Reply: faces, vertices, quads, triangles and poles before and after.
 
@@ -6344,11 +6506,16 @@ def op_remesh_mesh(params):
     if not before["faces"]:
         raise MifOpError("'%s' has no faces to remesh. NOTHING was changed." % obj.name)
     open_edges = _boundary_edge_count(me)
-    if cfg["mode"] == "VOXEL" and before["nonManifoldEdges"] and not cfg["allowOpen"]:
-        raise MifOpError("'%s' has %d non-manifold edges (open or shared by 3+ faces) - the voxel operator needs a closed "
+    # HOLES ARE REFUSED, PINCHES ARE NOT (2026-12-02). This refused every non-manifold edge, so sdf_union's own advice for
+    # a surface-nets pinch ("remesh_mesh VOXEL makes it manifold") was refused on the mesh it was given. MEASURED on
+    # 5.0.1 on two pinched sdf_union results (1 and 2 edges on 3+ faces, no open edge): Blender's voxel remesh gave one
+    # closed island with no non-manifold edge each time. An OPEN edge is what needs closing first - or allowOpen, whose
+    # Remesh-modifier route closes it.
+    if cfg["mode"] == "VOXEL" and open_edges and not cfg["allowOpen"]:
+        raise MifOpError("'%s' has %d open edges (non-manifold: on one face only) - the voxel operator needs a closed "
                          "surface. Pass allowOpen true (the Remesh modifier's VOXEL route closes it; keepLargest drops "
-                         "the bubbles), or close the holes first (fill_mesh_loop). NOTHING was changed."
-                         % (obj.name, before["nonManifoldEdges"]))
+                         "the bubbles), or close the holes first (fill_mesh_loop). Edges shared by 3+ faces alone are "
+                         "fine. NOTHING was changed." % (obj.name, open_edges))
     ctx = dict(object=obj, active_object=obj, selected_objects=[obj], selected_editable_objects=[obj])
     pre = None
     if cfg["mode"] == "QUADRIFLOW":
@@ -6650,6 +6817,13 @@ def op_remesh_mesh(params):
     bpy.context.view_layer.update()
     after = _mesh_shape_counts(obj.data)
     out = {"object": obj.name, "mode": cfg["mode"], "settings": settings, "before": before, "after": after}
+    if cfg["mode"] == "VOXEL" and open_edges:
+        out["note"] = ("the input was open (%d open edges, %d non-manifold in all); the voxel pass closed it: %d open and "
+                       "%d non-manifold edges are left" % (open_edges, before["nonManifoldEdges"],
+                                                           _boundary_edge_count(obj.data), after["nonManifoldEdges"]))
+    elif cfg["mode"] == "VOXEL" and before["nonManifoldEdges"]:
+        out["note"] = ("the input had %d non-manifold edges (shared by 3+ faces or wire) and no hole; %d are left after "
+                       "the remesh" % (before["nonManifoldEdges"], after["nonManifoldEdges"]))
     if pre is not None:
         out.update(pre)
         # A RESULT MORE OPEN THAN ITS INPUT (found 2026-11-18): one run from the same high came back with two triangle

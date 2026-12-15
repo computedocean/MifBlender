@@ -190,7 +190,8 @@ _RENDER_KEYS = {"filePath", "output", "frame", "samples", "resolutionX", "resolu
                 # this flag says it may
                 "camera", "allowCpuFallback",
                 # REVIEW RENDERS (1.4): ops_lookdev.REVIEW_KEYS, spelt out for parity_check's static read
-                "mode", "clayColor", "wireColor", "wirePx", "silhouette", "preview", "soloLight", "castCheck"}
+                "mode", "clayColor", "wireColor", "wirePx", "silhouette", "preview", "soloLight", "castCheck",
+                "normalSpace", "reviewRegions", "reviewAsset"}
 _STILL_BACKENDS = ("NONE", "OPTIX", "CUDA", "HIP", "METAL", "ONEAPI")
 
 
@@ -411,9 +412,10 @@ _COMPARE_PX_MIN = 16
 _COMPARE_PX_MAX = 512
 
 
-def _load_scaled(path, px, sizes=None):
+def _load_scaled(path, px, sizes=None, enlarge=False):
     """(rgba numpy array (h, w, 4) float32, w, h) for an image scaled to fit px on its longest edge, bottom row first
-    as Blender stores it.
+    as Blender stores it. enlarge: a smaller image is scaled UP to px too (compare_to_reference: a 99 px sheet thumbnail
+    against a 128 px render used to stay 99 px and be refused).
 
     THE DATABLOCK IS REMOVED HERE - this returns a plain array precisely so the image does not have to stay alive,
     because leaving one behind would be this op quietly adding something to the file to answer a question about it.
@@ -427,7 +429,7 @@ def _load_scaled(path, px, sizes=None):
         if sizes is not None:
             sizes.append((w, h))
         longest = max(w, h)
-        if longest > px:
+        if longest > px or (enlarge and longest < px):
             f = float(px) / float(longest)
             img.scale(max(1, int(round(w * f))), max(1, int(round(h * f))))
             w, h = int(img.size[0]), int(img.size[1])
@@ -586,10 +588,11 @@ def _key_mask(rgba, key):
                   "coverageBeforeCleanup": round(raw_cover, 4), "specksDropped": dropped}
 
 
-def _mask_from_file(path, w, h, tail):
-    """A mask image (alpha when it has transparency, else luminance above 0.5) at the compare size."""
+def _mask_from_file(path, w, h, tail, enlarge=False):
+    """A mask image (alpha when it has transparency, else luminance above 0.5) at the compare size; enlarge follows
+    the picture it masks."""
     px = max(w, h)
-    m, mw, mh = _load_scaled(path, px)
+    m, mw, mh = _load_scaled(path, px, enlarge=enlarge)
     if (mw, mh) != (w, h):
         raise MifOpError("the mask '%s' scales to %dx%d and its image to %dx%d - a mask is the same shape as the "
                          "picture it masks. No comparison was performed." % (path, mw, mh, w, h))
@@ -667,27 +670,185 @@ def _region_rects(regions, aw, ah, orig, tail):
     return out
 
 
+def _bbox_square(np, rgba, mask, px):
+    """(rgba, mask, box) - the subject cut out by its mask's bounding box, padded to a square around its centre with
+    empty transparent pixels, and resampled to px x px. box is [x0, y0, x1, y1] from the top left in the side's own
+    scaled pixels."""
+    h, w = mask.shape
+    ys, xs = np.nonzero(mask)
+    r0, r1, c0, c1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+    side = max(r1 - r0, c1 - c0)
+    sq = np.zeros((side, side, 4), dtype=np.float64)
+    sm = np.zeros((side, side), dtype=np.float64)
+    oy, ox = (side - (r1 - r0)) // 2, (side - (c1 - c0)) // 2
+    sq[oy:oy + r1 - r0, ox:ox + c1 - c0] = rgba[r0:r1, c0:c1]
+    sm[oy:oy + r1 - r0, ox:ox + c1 - c0] = mask[r0:r1, c0:c1]
+    from .ops_image import _resample
+    out = np.stack([_resample(np, sq[..., c], px, px) for c in range(4)], axis=-1).astype(np.float64)
+    return out, _resample(np, sm, px, px) > 0.5, [c0, h - r1, c1, h - r0]
+
+
+def _edge_noise(np, a_mask, b_mask, band_px, blobs=3):
+    """How much of the score the reference's own outline can explain (FOUND 2026-12-10: a 95% target set against a mask
+    traced from a 3-5 px glow outline sat at the mask's own noise floor - the mask against itself grown or shrunk by
+    1 px scored 0.94 - and half the error lay within 2 px of the outline, so the number could not say which misses
+    were real). selfShiftIoU: the reference mask against itself dilated and eroded by 1 px; the error split inside
+    and outside a band_px band round the reference's outline; the largest off-band error blobs."""
+    h, w = b_mask.shape
+
+    def iou(x, y):
+        u = int((x | y).sum())
+        return round(float((x & y).sum()) / u, 4) if u else None
+    grown, shrunk = _dilate(b_mask, 1), _erode(b_mask, 1)
+    edge = b_mask & ~shrunk
+    band = _dilate(edge, band_px) if band_px else edge
+    missing, extra = b_mask & ~a_mask, a_mask & ~b_mask
+    err = missing | extra
+    n_err = int(err.sum())
+    in_band = int((err & band).sum())
+    rows = []
+    for kind, m in (("missing", missing & ~band), ("extra", extra & ~band)):
+        if not m.any():
+            continue
+        lab, sizes, has_bg = _components(m)
+        for i in range(1 if has_bg else 0, len(sizes)):
+            ys, xs = np.nonzero(lab == i)
+            rows.append({"kind": kind, "pixels": int(sizes[i]),
+                         "centre": [round(float(xs.mean()) + 0.5, 1), round(h - float(ys.mean()) - 0.5, 1)],
+                         "box": [int(xs.min()), h - 1 - int(ys.max()), int(xs.max()) + 1, h - int(ys.min())]})
+    rows.sort(key=lambda r: -r["pixels"])
+    s_up, s_dn = iou(b_mask, grown), iou(b_mask, shrunk)
+    return {"selfShiftIoU": {"dilated1px": s_up, "eroded1px": s_dn,
+                             "ceiling": min(v for v in (s_up, s_dn) if v is not None) if (s_up or s_dn) else None},
+            "bandPx": band_px, "errorPixels": n_err, "inBand": in_band, "offBand": n_err - in_band,
+            "inBandShare": round(in_band / float(n_err), 4) if n_err else None,
+            "missingOffBand": int((missing & ~band).sum()), "extraOffBand": int((extra & ~band).sum()),
+            "largestOffBand": rows[:blobs],
+            "note": "selfShiftIoU.ceiling is what a 1 px disagreement on the reference's own outline already costs: a "
+                    "score near it is at the mask's noise floor. inBand errors lie within bandPx of the reference's "
+                    "outline and may be the tracing; offBand ones are real shape misses, listed largest first (centre "
+                    "and box [x0, y0, x1, y1] from the top left at comparedAt)"}
+
+
+def _rigid_sample(np, arr, src_x, src_y):
+    """arr (h, w) or (h, w, c) sampled bilinearly at array coordinates (x right, y up, a pixel's centre at +0.5);
+    outside the grid reads 0."""
+    h, w = arr.shape[:2]
+    x, y = src_x - 0.5, src_y - 0.5
+    x0, y0 = np.floor(x).astype(np.int64), np.floor(y).astype(np.int64)
+    fx, fy = x - x0, y - y0
+    out = 0.0
+    for dy, wy in ((0, 1.0 - fy), (1, fy)):
+        for dx, wx in ((0, 1.0 - fx), (1, fx)):
+            xi, yi = x0 + dx, y0 + dy
+            ok = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
+            v = arr[np.clip(yi, 0, h - 1), np.clip(xi, 0, w - 1)]
+            wgt = wx * wy * ok
+            out = out + (v * (wgt[..., None] if v.ndim > wgt.ndim else wgt))
+    return out
+
+
+def _rigid_map(np, shape, c_img, c_ref, theta, scale, tx, ty, mirror):
+    """For every reference pixel, where it comes from in the image under image -> reference = shift . scale . turn .
+    mirror about the image's centroid: (src_x, src_y) arrays."""
+    h, w = shape
+    ys, xs = np.mgrid[0:h, 0:w]
+    px_, py_ = xs + 0.5 - c_ref[0] - tx, ys + 0.5 - c_ref[1] - ty
+    c, s_ = math.cos(-theta), math.sin(-theta)
+    qx, qy = (c * px_ - s_ * py_) / scale, (s_ * px_ + c * py_) / scale
+    if mirror:
+        qx = -qx
+    return qx + c_img[0], qy + c_img[1]
+
+
+def _rigid_fit(np, a_mask, b_mask, fit):
+    """The rotation (within fit's range), one uniform scale, a shift and optionally a mirror that put the image's mask
+    best on the reference's - never an affine, which would bend the painting toward the model and hide the gaps
+    (FOUND 2026-12-03: a render whose camera sat a few degrees off the painting scored low for the pose, not the
+    shape). Returns (params dict, IoU after)."""
+    ys, xs = np.nonzero(a_mask)
+    yb, xb = np.nonzero(b_mask)
+    c_img = (float(xs.mean()) + 0.5, float(ys.mean()) + 0.5)
+    c_ref = (float(xb.mean()) + 0.5, float(yb.mean()) + 0.5)
+    s0 = math.sqrt(len(xb) / float(len(xs)))
+    am = a_mask.astype(np.float64)
+    tried = [0]
+
+    def score(t, sc, tx, ty, m):
+        tried[0] += 1
+        sx, sy = _rigid_map(np, b_mask.shape, c_img, c_ref, math.radians(t), sc, tx, ty, m)
+        moved = _rigid_sample(np, am, sx, sy) > 0.5
+        u = int((moved | b_mask).sum())
+        return (float((moved & b_mask).sum()) / u) if u else 0.0
+    lo, hi = fit["rotation"]
+    mirrors = {"auto": (False, True), True: (True,), False: (False,)}[fit["mirror"]]
+    steps = max(2, int(math.ceil((hi - lo) / 2.0)) + 1)
+    best = None
+    for m in mirrors:
+        for i in range(steps):
+            t = lo + (hi - lo) * i / float(steps - 1)
+            sc = score(t, s0, 0.0, 0.0, m)
+            if best is None or sc > best[0]:
+                best = (sc, t, s0, 0.0, 0.0, m)
+    # PATTERN SEARCH on angle, scale and shift from the best grid point; the angle stays in its range
+    st = [1.0, 0.02, 1.0, 1.0]
+    while st[0] >= 0.06:
+        improved = False
+        for k in range(4):
+            for sgn in (1.0, -1.0):
+                cand = list(best[1:5])
+                cand[k] = cand[k] + sgn * (st[k] * (cand[1] if k == 1 else 1.0))
+                if not lo - 1e-9 <= cand[0] <= hi + 1e-9 or cand[1] <= 0:
+                    continue
+                sc = score(cand[0], cand[1], cand[2], cand[3], best[5])
+                if sc > best[0] + 1e-9:
+                    best = (sc, cand[0], cand[1], cand[2], cand[3], best[5])
+                    improved = True
+        if not improved:
+            st = [v / 2.0 for v in st]
+    _sc, t, sc, tx, ty, m = best
+    edge = (abs(t - lo) < 0.5 or abs(t - hi) < 0.5) and hi > lo
+    return {"angle": round(t, 2), "scale": round(sc, 4), "shift": [round(tx, 2), round(-ty, 2)], "mirrored": m,
+            "centroidImage": [round(c_img[0], 2), round(a_mask.shape[0] - c_img[1], 2)],
+            "centroidReference": [round(c_ref[0], 2), round(b_mask.shape[0] - c_ref[1], 2)],
+            "rotationRange": [lo, hi], "mirror": fit["mirror"], "evaluations": tried[0],
+            "angleOnRangeEdge": edge,
+            "_m": (c_img, c_ref, math.radians(t), sc, tx, ty, m)}, best[0]
+
+
 def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, key, img_key=None, regions=None,
-                 rows=None):
+                 rows=None, normalize="frame", edge_band=2, fit=None):
     """One image against one reference: the scores, the masks and the RGB, for the reply and the overlay.
 
     key keys the reference's background and img_key the image's (False: that side is not keyed); regions are scored
-    one by one beside the whole frame; rows reports each asked row's subject runs."""
+    one by one beside the whole frame; rows reports each asked row's subject runs. normalize 'bbox' crops each side to
+    its subject's box and pads it to a square before scoring, so a render and a sheet thumbnail compare as shapes."""
     import numpy as np                                   # noqa: PLC0415
-    orig = []
+    orig, ref_orig = [], []
     a, aw, ah = _load_scaled(img_path, px, orig)
-    b, bw, bh = _load_scaled(ref_path, px)
+    b, bw, bh = _load_scaled(ref_path, px, ref_orig)
+    enlarge = False
+    if (aw, ah) != (bw, bh) and max(aw, ah, bw, bh) <= px and min(max(aw, ah), max(bw, bh)) < px:
+        # BOTH SIDES TO comparePx, UP AS WELL AS DOWN, WHEN THEIR SIZES DIFFER (FOUND 2026-12-02): only shrinking left a
+        # 99 px sheet thumbnail at 99 px against a 128 px render, and two squares were refused as "different aspect
+        # ratios". A pair already the same size is compared as it is, so its pixel counts keep their meaning.
+        enlarge = True
+        orig, ref_orig = [], []
+        a, aw, ah = _load_scaled(img_path, px, orig, enlarge=True)
+        b, bw, bh = _load_scaled(ref_path, px, ref_orig, enlarge=True)
     # DIFFERENT ASPECT RATIOS ARE NOT COMPARED PIXEL-FOR-PIXEL. Two images scaled to the same longest edge can still
     # differ in the other dimension, and lining those up by index would compare a pixel against whatever happened to
-    # land at the same offset - a number that looks like a measurement and means nothing.
-    if (aw, ah) != (bw, bh):
+    # land at the same offset - a number that looks like a measurement and means nothing. normalize 'bbox' compares
+    # the subjects instead, each cut to its own box.
+    if (aw, ah) != (bw, bh) and normalize != "bbox":
         # NO GLOBAL CLAIM ABOUT STATE: both images were loaded and removed again before this (audit_mutate_then_deny)
+        (ow, oh), (rw, rh) = orig[0], ref_orig[0]
         raise MifOpError(
-            "the two images have different aspect ratios (%dx%d vs %dx%d after scaling), so a "
-            "pixel-for-pixel comparison would be meaningless. No comparison was performed. Render "
-            "at the reference's aspect ratio first - set_render_settings resolutionX/resolutionY."
-            % (aw, ah, bw, bh))
-    n = aw * ah
+            "the image is %dx%d and the reference %dx%d: their aspects differ (%.4f vs %.4f; %dx%d vs %dx%d at "
+            "comparePx), so they do not line up pixel for pixel. No comparison was performed. Render at the "
+            "reference's aspect (set_render_settings resolutionX/resolutionY), or pass normalize 'bbox' to compare "
+            "the two subjects as shapes, each cut to its own box and padded to a square."
+            % (ow, oh, rw, rh, ow / float(oh), rw / float(rh), aw, ah, bw, bh))
     a_luma, b_luma = _luma(a), _luma(b)
     a_has_alpha = bool((a[..., 3] < 0.999).any())
     b_has_alpha = bool((b[..., 3] < 0.999).any())
@@ -701,7 +862,7 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
     # are for (2026-11-15).
     opaque = [label for label, has in (("image", a_has_alpha), ("reference", b_has_alpha)) if not has]
     if ref_mask_path:
-        b_mask, b_src = _mask_from_file(ref_mask_path, aw, ah, "")
+        b_mask, b_src = _mask_from_file(ref_mask_path, bw, bh, "", enlarge=enlarge)
     elif key:
         b_mask, key_report = _key_mask(b, key)
         b_src = "subjectKey (%s distance from the background over %g)" % (key["mode"], key["tolerance"])
@@ -716,7 +877,7 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
     # threshold.
     img_key_report = None
     if img_mask_path:
-        a_mask, a_src = _mask_from_file(img_mask_path, aw, ah, "")
+        a_mask, a_src = _mask_from_file(img_mask_path, aw, ah, "", enlarge=enlarge)
     elif a_has_alpha:
         a_mask, a_src = a[..., 3] > 0.5, "alpha"
     elif img_key:
@@ -740,6 +901,44 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
                        "keeps a real silhouette in its alpha only when it is rendered with a transparent film AND saved "
                        "with alpha: set_render_settings filmTransparent true and colorMode 'RGBA' (a PNG saved RGB "
                        "drops it)." % thresh)
+    # COVERAGE IS READ IN EACH SIDE'S OWN FRAME, before any normalizing: a subject cut to its own box fills that box
+    a_cover = float(a_mask.mean()) if a_mask.size else 0.0
+    b_cover = float(b_mask.mean()) if b_mask.size else 0.0
+    norm_report = None
+    if normalize == "bbox":
+        empty = [label for label, m in (("image", a_mask), ("reference", b_mask)) if not m.any()]
+        if empty:
+            raise MifOpError("normalize 'bbox' cuts each side to its subject's box, and the %s's mask is empty (%s) - "
+                             "there is no subject to cut. No comparison was performed."
+                             % (" and the ".join(empty), "; ".join(a_src if e == "image" else b_src for e in empty)))
+        a, a_mask, a_box = _bbox_square(np, a, a_mask, px)
+        b, b_mask, b_box = _bbox_square(np, b, b_mask, px)
+        norm_report = {"mode": "bbox", "imageBox": a_box, "imageScaledSize": [aw, ah], "referenceBox": b_box,
+                       "referenceScaledSize": [bw, bh],
+                       "note": "each side cut to its subject's box (x0, y0, x1, y1 from the top left, in its own "
+                               "pixels at comparePx) and padded to a square around the box's centre: the score is "
+                               "shape against shape, and says nothing about where either subject sat in its frame"}
+        aw = ah = bw = bh = px
+        a_luma, b_luma = _luma(a), _luma(b)
+    n = aw * ah
+    fit_report = None
+    if fit is not None:
+        if not a_mask.any() or not b_mask.any():
+            raise MifOpError("fit 'rigid' places the image's subject on the reference's, and the %s's mask is empty. No "
+                             "comparison was performed." % ("image" if not a_mask.any() else "reference"))
+        u0 = int((a_mask | b_mask).sum())
+        before = float((a_mask & b_mask).sum()) / u0 if u0 else None
+        fit_report, _after = _rigid_fit(np, a_mask, b_mask, fit)
+        c_img, c_ref, th, sc_, tx, ty, mir = fit_report.pop("_m")
+        sx, sy = _rigid_map(np, b_mask.shape, c_img, c_ref, th, sc_, tx, ty, mir)
+        a_mask = _rigid_sample(np, a_mask.astype(np.float64), sx, sy) > 0.5
+        a = _rigid_sample(np, a, sx, sy)
+        a_luma = _luma(a)
+        fit_report["iouBefore"] = round(before, 4) if before is not None else None
+        fit_report["note"] = ("the image turned by angle degrees (counter-clockwise positive, about its subject's "
+                              "centroid), scaled by scale, mirrored left-right when mirrored, and shifted by shift "
+                              "[x right, y down] px at comparedAt onto the reference; every score in this row is "
+                              "after the fit. An angle of more than a few degrees says the cameras do not match")
 
     inter = int((a_mask & b_mask).sum())
     union = int((a_mask | b_mask).sum())
@@ -750,8 +949,6 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
     # cube at 0.3x scale both scored IoU 1.0, because the opaque grey world background is brighter than the
     # threshold, so every pixel counted as subject. A degenerate mask returns NULL rather than a number: a null cannot
     # be optimised against by mistake.
-    a_cover = float(a_mask.mean()) if n else 0.0
-    b_cover = float(b_mask.mean()) if n else 0.0
     degenerate = None
     if max(a_cover, b_cover) > 0.95:
         degenerate = ("the %s's subject mask covers %.0f%% of the frame, so it is not separating a "
@@ -772,7 +969,7 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
         iou = None
     warnings = []
     ys, xs = np.nonzero(b_mask)
-    if len(xs):
+    if len(xs) and normalize != "bbox":
         box_w = (int(xs.max()) - int(xs.min()) + 1) / float(aw)
         box_h = (int(ys.max()) - int(ys.min()) + 1) / float(ah)
         if box_w >= 0.98 and box_h >= 0.98:
@@ -795,6 +992,7 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
                     % (small, min(sa, sb), max(sa, sb), hint))
     row = {
         "image": img_path, "reference": ref_path, "comparedAt": [aw, ah],
+        "sourceSizes": {"image": list(orig[0]), "reference": list(ref_orig[0])},
         "silhouetteIoU": round(iou, 4) if iou is not None else None,
         "meanAbsDiff": round(mad, 4) if mad is not None else None,
         "maskSource": mask_source,
@@ -811,6 +1009,10 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
                           "undefined rather than 0 - raise threshold, or check the render is not "
                           "blank."),
     }
+    if norm_report is not None:
+        row["normalize"] = norm_report
+    if fit_report is not None:
+        row["fit"] = fit_report
     if ref_mask_path:
         row["referenceMask"] = ref_mask_path
     if img_mask_path:
@@ -823,6 +1025,8 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
         row["maskWarnings"] = warnings
     if rows:
         row["rows"] = _rows_report(a_mask, b_mask, rows, aw, ah)
+    if edge_band is not None and b_mask.any():
+        row["edgeNoise"] = _edge_noise(np, a_mask, b_mask, edge_band)
     # NAMED REGIONS (2026-12-02): a whole-frame IoU of 0.988 hid joins that were wrong in kind - an arch's tip and the
     # roof it sits on. Each region is scored on its own: IoU, missing and extra pixels inside its box.
     rects = _region_rects(regions, aw, ah, orig[0], "No comparison was performed.")
@@ -842,9 +1046,11 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
     return row, (a, b, a_mask, b_mask, [r[3] for r in rects])
 
 
-def _write_overlay(path, tiles):
+def _write_overlay(path, tiles, style="side", opacity=0.5):
     """One row per view, top to bottom: the image, the reference, and the overlay - both gray, missing (in the
-    reference, not the image) red, extra (in the image, not the reference) cyan."""
+    reference, not the image) red, extra (in the image, not the reference) cyan. style 'over' (2026-12-11): the image
+    drawn ON the reference at opacity with the reference's outline orange and the image's green, beside the overlay -
+    a reviewer sees the model on the art, not beside it."""
     import numpy as np                                   # noqa: PLC0415
     rows = []
     gap = 4
@@ -853,6 +1059,14 @@ def _write_overlay(path, tiles):
         def over_dark(x):
             alpha = x[..., 3:4]
             return x[..., :3] * alpha + 0.12 * (1.0 - alpha)
+        if style == "over":
+            comp = over_dark(b).astype(np.float32)
+            ia = (a[..., 3:4] * opacity).astype(np.float32)
+            comp = comp * (1.0 - ia) + a[..., :3] * ia
+            b_edge, a_edge = bm & ~_erode(bm, 1), am & ~_erode(am, 1)
+            comp[b_edge] = (1.0, 0.55, 0.0)
+            comp[a_edge] = (0.2, 1.0, 0.35)
+            comp[a_edge & b_edge] = (1.0, 1.0, 1.0)       # where they meet, neither outline hides the other
         ov = np.zeros((h, w, 3), dtype=np.float32)
         ov[am & bm] = (0.78, 0.78, 0.78)
         ov[bm & ~am] = (1.0, 0.18, 0.18)
@@ -862,7 +1076,10 @@ def _write_overlay(path, tiles):
             ov[bot:top + 1, c0] = ov[bot:top + 1, c1 - 1] = (1.0, 0.9, 0.1)
             ov[top, c0:c1] = ov[bot, c0:c1] = (1.0, 0.9, 0.1)
         sep = np.full((h, gap, 3), 0.5, dtype=np.float32)
-        rows.append(np.concatenate([over_dark(a), sep, over_dark(b), sep, ov], axis=1))
+        if style == "over":
+            rows.append(np.concatenate([comp, sep, ov], axis=1))
+        else:
+            rows.append(np.concatenate([over_dark(a), sep, over_dark(b), sep, ov], axis=1))
     width = max(r.shape[1] for r in rows)
     padded = []
     for r in rows:
@@ -891,16 +1108,71 @@ def _write_overlay(path, tiles):
     finally:
         bpy.data.images.remove(img)
     return {"path": path, "width": ww, "height": hh, "bytes": os.path.getsize(path) if os.path.isfile(path) else 0,
-            "layout": "one row per view, top to bottom: image | reference | overlay",
-            "legend": {"gray": "in both", "red": "missing - in the reference, not the image",
-                       "cyan": "extra - in the image, not the reference", "yellow": "a region's box"}}
+            "layout": ("one row per view, top to bottom: the image at %g opacity on the reference | overlay" % opacity
+                       if style == "over" else "one row per view, top to bottom: image | reference | overlay"),
+            "style": style,
+            "legend": dict({"gray": "in both", "red": "missing - in the reference, not the image",
+                            "cyan": "extra - in the image, not the reference", "yellow": "a region's box"},
+                           **({"orange": "the reference's outline", "green": "the image's outline",
+                               "white": "both outlines on the same pixel"}
+                              if style == "over" else {}))}
 
 
 _COMPARE_KEYS = {"image", "reference", "comparePx", "threshold", "referenceMask", "imageMask", "subjectKey", "views",
                  "overlay", "overwrite", "imageSubjectKey", "referenceSubjectKey", "regions", "fullResolution",
-                 "differenceImage", "rows"}
+                 "differenceImage", "rows", "normalize", "edgeBand", "candidates", "fit", "overlayStyle",
+                 "overlayOpacity", "landmarks"}
 _VIEW_KEYS = {"name", "image", "reference", "referenceMask", "imageMask", "subjectKey", "threshold", "imageSubjectKey",
-              "referenceSubjectKey", "regions", "rows"}
+              "referenceSubjectKey", "regions", "rows", "normalize", "weight", "fit"}
+_FIT_KEYS = {"mode", "rotation", "mirror"}
+_CANDIDATE_KEYS = {"name", "views"}
+_CANDIDATE_VIEW_KEYS = {"name", "image", "imageMask", "imageSubjectKey"}
+_NORMALIZE = ("frame", "bbox")
+
+
+def _parse_fit(raw, tail, where="fit"):
+    """None (no fit) or {rotation: [lo, hi] degrees, mirror: 'auto' | true | false}."""
+    if raw is None or raw is False or raw == "none":
+        return None
+    spec = {"mode": "rigid"} if raw == "rigid" else raw
+    if not isinstance(spec, dict) or spec.get("mode", "rigid") != "rigid":
+        raise MifOpError("%s is 'rigid' (rotation, one uniform scale, a shift and a mirror - never an affine, which would "
+                         "bend the reference toward the image and hide the gaps), {mode: 'rigid', rotation, mirror}, or "
+                         "'none', got %r. %s" % (where, raw, tail))
+    bad = sorted(k for k in spec if k not in _FIT_KEYS)
+    if bad:
+        raise MifOpError("%s takes %s; %s is not one. %s" % (where, ", ".join(sorted(_FIT_KEYS)), ", ".join(bad), tail))
+    rot = spec.get("rotation", 20)
+    if isinstance(rot, (int, float)) and not isinstance(rot, bool):
+        rot = [-abs(float(rot)), abs(float(rot))]
+    if not isinstance(rot, (list, tuple)) or len(rot) != 2:
+        raise MifOpError("%s.rotation is a half-range in degrees or [lo, hi], got %r. %s" % (where, rot, tail))
+    lo, hi = finite_floats(list(rot), "%s.rotation" % where)
+    if not -180.0 <= lo <= hi <= 180.0:
+        raise MifOpError("%s.rotation [lo, hi] runs -180 to 180 with lo <= hi, got %r. %s" % (where, rot, tail))
+    mirror = spec.get("mirror", "auto")
+    if mirror not in ("auto", True, False):
+        raise MifOpError("%s.mirror is 'auto' (try both and keep the better), true or false, got %r. %s"
+                         % (where, mirror, tail))
+    return {"rotation": [lo, hi], "mirror": mirror}
+
+
+def _parse_weight(raw, i, tail):
+    if raw is None:
+        return 1.0
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0.0 < raw <= 1000.0:
+        raise MifOpError("views[%d].weight is a number above 0 (how much this view counts in weightedIoU, default 1), "
+                         "got %r. %s" % (i, raw, tail))
+    return finite_float(raw, "views[%d].weight" % i)
+
+
+def _parse_normalize(raw, tail, where="normalize"):
+    if raw is None:
+        return "frame"
+    if raw not in _NORMALIZE:
+        raise MifOpError("%s is 'frame' (pixel for pixel, the default) or 'bbox' (each side cut to its subject's box "
+                         "and padded to a square: shape against shape), got %r. %s" % (where, raw, tail))
+    return raw
 _REGION_KEYS = {"name", "box", "units"}
 _FULLRES_MAX_PIXELS = 64 * 1024 * 1024     # a design choice: two RGBA float64 copies of this are 4 GB
 
@@ -964,6 +1236,208 @@ def _full_resolution(img_path, ref_path, tail):
     return out, d
 
 
+# ---------------------------------------------------------------------------------------------- traced landmarks
+# PARTS, NOT THE WHOLE (FOUND 2026-12-10): a whole-silhouette IoU went up while the parts inside it were wrong - two
+# shoulder plates read as one, spikes blunt, a trim with the wrong point count. What judged the parts was a script:
+# each object drawn alone through the scoring camera (the body held out), every traced outline point's distance to
+# that object's own outline, and every traced tip (a point and the way it points) against the drawn extreme within a
+# window. Each object is projected and rasterized here in numpy, as solve_camera_from_reference draws its silhouettes:
+# no render, and nothing else in the scene can hide it.
+
+_LM_KEYS = {"camera", "objects", "window", "resolution"}
+_LM_OBJ_KEYS = {"object", "points"}
+_LM_PT_KEYS = {"name", "x", "z", "point", "direction"}
+_LM_DIRS = {"down": (0.0, -1.0), "up": (0.0, 1.0), "left": (-1.0, 0.0), "right": (1.0, 0.0)}
+
+
+def _lm_score(np, tris2, points, window, res):
+    """tris2 (T, 3, 2) triangles and points [{name, xy, dir}] in the frame plane's world units (x right, y up).
+    Returns rows: an outline point's distance to the drawn outline; a tip's drawn extreme within window along dir."""
+    allxy = np.concatenate([tris2.reshape(-1, 2), np.array([p["xy"] for p in points])])
+    pad = (window or 0.0) + 1e-6
+    lo, hi = allxy.min(axis=0) - pad, allxy.max(axis=0) + pad
+    cell = float(max(hi - lo)) / float(res)
+    w, h = int(math.ceil((hi[0] - lo[0]) / cell)) + 2, int(math.ceil((hi[1] - lo[1]) / cell)) + 2
+    from .ops_uv import _raster_triangles
+    cov = np.zeros((h, w), dtype=bool)
+    _raster_triangles(cov, (tris2 - lo) / cell)
+    edge = cov & ~_erode(cov, 1)
+    ey, ex = np.nonzero(edge)
+    edge_xy = np.stack([ex + 0.5, ey + 0.5], axis=1) * cell + lo
+    my, mx = np.nonzero(cov)
+    fill_xy = np.stack([mx + 0.5, my + 0.5], axis=1) * cell + lo
+    rows = []
+    for p in points:
+        xy = np.array(p["xy"])
+        row = {"name": p["name"], "traced": [round(float(v), 5) for v in xy]}
+        if p["dir"] is None:
+            if not len(edge_xy):
+                row.update({"deviation": None, "note": "the object draws no outline"})
+            else:
+                d = np.hypot(*(edge_xy - xy).T)
+                i = int(d.argmin())
+                ins = bool(cov[min(h - 1, max(0, int((xy[1] - lo[1]) / cell))), min(w - 1, max(0, int((xy[0] - lo[0])
+                                                                                                     / cell)))])
+                row.update({"kind": "outline", "deviation": round(float(d[i]), 5),
+                            "nearest": [round(float(v), 5) for v in edge_xy[i]],
+                            "side": "inside" if ins else "outside"})
+        else:
+            dv = np.array(p["dir"], dtype=np.float64)
+            dv /= np.linalg.norm(dv)
+            near = np.hypot(*(fill_xy - xy).T) <= window
+            if not near.any():
+                row.update({"kind": "tip", "deviation": None, "direction": [round(float(v), 4) for v in dv],
+                            "note": "nothing of the object is drawn within the window of this tip - the tip is "
+                                    "missing, or further off than window"})
+            else:
+                cand = fill_xy[near]
+                along = (cand - xy) @ dv
+                top = along.max()
+                pick = cand[along >= top - cell * 0.5]
+                q = pick[int(np.hypot(*(pick - xy).T).argmin())]
+                q = q + dv * cell * 0.5                       # the drawn edge, not the last pixel's centre
+                row.update({"kind": "tip", "deviation": round(float(np.hypot(*(q - xy))), 5),
+                            "along": round(float((q - xy) @ dv), 5),
+                            "drawn": [round(float(v), 5) for v in q], "direction": [round(float(v), 4) for v in dv]})
+        rows.append(row)
+    return rows, cell
+
+
+def _lm_parse(raw, tail):
+    if not isinstance(raw, dict):
+        raise MifOpError("landmarks is {camera, objects: [{object, points: [{name, x, z | point, direction}]}], "
+                         "window, resolution}. %s" % tail)
+    bad = sorted(k for k in raw if k not in _LM_KEYS)
+    if bad:
+        raise MifOpError("landmarks takes %s; %s is not one. %s" % (", ".join(sorted(_LM_KEYS)), ", ".join(bad), tail))
+    objs = raw.get("objects")
+    if not isinstance(objs, list) or not 1 <= len(objs) <= 64:
+        raise MifOpError("landmarks.objects is a list of 1-64 {object, points}. %s" % tail)
+    res = raw.get("resolution", 1024)
+    if isinstance(res, bool) or not isinstance(res, int) or not 64 <= res <= 4096:
+        raise MifOpError("landmarks.resolution is the cells across each object's drawing, 64-4096 (default 1024), "
+                         "got %r. %s" % (res, tail))
+    window = raw.get("window")
+    if window is not None:
+        window = finite_float(window, "landmarks.window")
+        if window <= 0:
+            raise MifOpError("landmarks.window is a distance in world units above 0. %s" % tail)
+    out = []
+    for i, o in enumerate(objs):
+        if not isinstance(o, dict) or not isinstance(o.get("object"), str) or not isinstance(o.get("points"), list) \
+                or not o["points"]:
+            raise MifOpError("landmarks.objects[%d] is {object, points: [...]} with at least one point. %s" % (i, tail))
+        bad = sorted(k for k in o if k not in _LM_OBJ_KEYS)
+        if bad:
+            raise MifOpError("landmarks.objects[%d] takes object and points; %s is not one. %s"
+                             % (i, ", ".join(bad), tail))
+        pts = []
+        for j, p in enumerate(o["points"]):
+            where = "landmarks.objects[%d].points[%d]" % (i, j)
+            if not isinstance(p, dict):
+                raise MifOpError("%s is {name, x, z | point, direction}. %s" % (where, tail))
+            bad = sorted(k for k in p if k not in _LM_PT_KEYS)
+            if bad:
+                raise MifOpError("%s takes %s; %s is not one. %s" % (where, ", ".join(sorted(_LM_PT_KEYS)),
+                                                                   ", ".join(bad), tail))
+            if p.get("point") is not None:
+                pt = finite_floats(list(p["point"]), where + ".point")
+                if len(pt) != 3:
+                    raise MifOpError("%s.point is [x, y, z]. %s" % (where, tail))
+                spec = ("point", pt)
+            elif p.get("x") is not None and p.get("z") is not None:
+                spec = ("xz", (finite_float(p["x"], where + ".x"), finite_float(p["z"], where + ".z")))
+            else:
+                raise MifOpError("%s needs x and z (world, at the object's centre depth) or point [x, y, z]. %s"
+                                 % (where, tail))
+            d = p.get("direction")
+            if d is not None:
+                if isinstance(d, str) and d in _LM_DIRS:
+                    d = _LM_DIRS[d]
+                elif isinstance(d, (list, tuple)) and len(d) == 2:
+                    d = tuple(finite_floats(list(d), where + ".direction"))
+                    if math.hypot(*d) < 1e-9:
+                        raise MifOpError("%s.direction has no length. %s" % (where, tail))
+                else:
+                    raise MifOpError("%s.direction is down, up, left, right or [right, up] on the frame, got %r. %s"
+                                     % (where, d, tail))
+                if window is None:
+                    raise MifOpError("%s is a tip (it has a direction), and a tip is looked for within window: pass "
+                                     "landmarks.window in world units - under half the spacing of neighbouring tips, so "
+                                     "two are never confused. %s" % (where, tail))
+            pts.append({"name": str(p.get("name") or "p%d" % j), "spec": spec, "dir": d})
+        out.append({"object": o["object"], "points": pts})
+    return {"camera": raw.get("camera"), "objects": out, "window": window, "resolution": res}
+
+
+def _lm_run(lm, tail):
+    import numpy as np                                   # noqa: PLC0415
+    sc = bpy.context.scene
+    cam = get_object(lm["camera"]) if lm["camera"] else sc.camera
+    if cam is None or cam.type != "CAMERA":
+        raise MifOpError("landmarks.camera %s is not a camera%s. %s" % (
+            repr(lm["camera"]) if lm["camera"] else "(the scene's)", "" if lm["camera"] else " - pass one", tail))
+    mw = np.array(cam.matrix_world, dtype=np.float64)
+    rot = mw[:3, :3] / np.linalg.norm(mw[:3, :3], axis=0)
+    loc = mw[:3, 3]
+    ortho = cam.data.type == "ORTHO"
+    bpy.context.view_layer.update()
+    out = []
+    for o in lm["objects"]:
+        obj = get_object(o["object"])
+        if obj.type not in ("MESH", "CURVE", "FONT", "SURFACE"):
+            raise MifOpError("%s is a %s - it has no surface to draw. %s" % (obj.name, obj.type, tail))
+        verts, tris = _sc_geometry([obj])
+        if not len(tris):
+            raise MifOpError("%s evaluates to no faces, so it draws no outline. %s" % (obj.name, tail))
+        centre = (verts.min(axis=0) + verts.max(axis=0)) / 2.0
+        cq = (centre - loc) @ rot
+        if not ortho and cq[2] >= 0:
+            raise MifOpError("%s is behind the camera %s. %s" % (obj.name, cam.name, tail))
+        d0 = -cq[2]
+
+        def plane(pts):
+            q = (np.atleast_2d(pts) - loc) @ rot
+            if ortho:
+                return q[:, :2]
+            if (q[:, 2] >= -1e-9).any():
+                raise MifOpError("part of %s is behind the lens of %s - a perspective drawing of it is undefined. %s"
+                                 % (obj.name, cam.name, tail))
+            return q[:, :2] / -q[:, 2:3] * d0
+        pts = []
+        for p in o["points"]:
+            kind, v = p["spec"]
+            world = np.array(v) if kind == "point" else np.array([v[0], centre[1], v[1]])
+            pts.append({"name": p["name"], "xy": plane(world)[0], "dir": p["dir"]})
+        rows, cell = _lm_score(np, plane(verts)[tris], pts, lm["window"], lm["resolution"])
+        # REPORTED IN WORLD: a frame-plane point at the object's centre depth is (x, y, cq_z) in camera space, for both
+        # an orthographic and a perspective camera (the plane coordinates were scaled to that depth)
+        for r_ in rows:
+            for k in ("traced", "drawn", "nearest"):
+                if r_.get(k) is not None:
+                    r_[k] = [round(float(c), 5) for c in loc + rot @ np.array([r_[k][0], r_[k][1], cq[2]])]
+        outl = [r["deviation"] for r in rows if r.get("kind") == "outline" and r["deviation"] is not None]
+        tips = [r for r in rows if r.get("kind") == "tip"]
+        worst = max((r for r in rows if r.get("deviation") is not None), key=lambda r: r["deviation"], default=None)
+        out.append({"object": obj.name, "points": rows, "cell": round(cell, 6),
+                    "outline": {"count": len(outl), "mean": round(sum(outl) / len(outl), 5) if outl else None,
+                                "max": round(max(outl), 5) if outl else None},
+                    "tips": {"count": len(tips), "max": max((r["deviation"] for r in tips
+                                                             if r["deviation"] is not None), default=None),
+                             "missing": [r["name"] for r in tips if r["deviation"] is None]},
+                    "worst": worst["name"] if worst else None})
+    return {"camera": cam.name, "type": cam.data.type, "window": lm["window"], "resolution": lm["resolution"],
+            "objects": out,
+            "units": "deviations in world units in the frame's plane; traced, drawn and nearest are world points on "
+                     "the plane through each object's centre facing the camera; direction is [right, up] on the frame%s"
+                     % (
+                "" if ortho else ", at each object's centre depth - a perspective camera shrinks what is further"),
+            "note": "each object is drawn alone through the camera from its evaluated mesh (no render; nothing else can "
+                    "hide it). An outline point's deviation is its distance to the object's own drawn outline; a tip's "
+                    "is the distance to the drawn extreme along its direction within window (along: how far past (+) "
+                    "or short of (-) the traced tip). Precision is one cell"}
+
+
 def op_compare_to_reference(params):
     """How close is an image to a reference? Two numbers, because they fail differently.
 
@@ -979,8 +1453,13 @@ def op_compare_to_reference(params):
       subjectKey (dict)          {background 'auto' | [r, g, b], tolerance, mode rgb | chroma, close, minSpeck}: build
                                  the reference's mask by keying its background off by color, closing small gaps and
                                  dropping specks - for a painted sheet a threshold cannot separate
-      views (list)               [{name, image, reference, referenceMask, imageMask, subjectKey, threshold}, ...]: one
-                                 row per view and a total, in one call; the top-level keys are each view's defaults
+      views (list)               [{name, image, reference, referenceMask, imageMask, subjectKey, threshold, weight},
+                                 ...]: one row per view and a total, in one call; the top-level keys are each view's
+                                 defaults. weight (default 1, 2026-12-11) is how much a view counts in total.weightedIoU
+      candidates (list)          (2026-12-11) [{name, views: [{name, image, imageMask, imageSubjectKey}]}] (1-16): each
+                                 model scored against the same views (which then carry the references, not images),
+                                 ranked complete-first by weightedIoU then minIoU; best names the first, and the overlay
+                                 draws it
       overlay (str)              a .png path: image | reference | overlay per view (gray both, red missing, cyan extra,
                                  yellow each region's box)
       rows (list)                (2026-12-02) [y, ...]: fractions 0-1 of the height from the top, or pixel rows of the
@@ -999,6 +1478,25 @@ def op_compare_to_reference(params):
                                  mse, maxAbsDiff and where, per channel, meanAbsDiff, differingTexels
       differenceImage (str)      a float Non-Color image datablock made with |image - reference| per channel at full
                                  size (one image and one reference; implies fullResolution)
+      normalize (str)            (2026-12-11) 'frame' (default): pixel for pixel; two sides of different sizes are
+                                 both scaled to comparePx (the smaller enlarged), and two aspects that differ are refused. 'bbox': each side's
+                                 mask cut to its subject's box and padded to a square, so a render and a sheet
+                                 thumbnail compare as shapes; rows then count in that square, and regions are refused
+      fit (str|dict)             (2026-12-11) 'rigid' or {mode: 'rigid', rotation: half-range or [lo, hi] degrees (default
+                                 20), mirror: 'auto' (default) | true | false}: the image is turned, scaled uniformly,
+                                 shifted and (mirror) flipped onto the reference for the best IoU before scoring - never
+                                 an affine. The row's fit gives angle, scale, shift, mirrored and iouBefore; per view too
+      overlayStyle (str)         'side' (default) or 'over': the image at overlayOpacity (default 0.5) drawn on the
+                                 reference with both outlines, beside the missing / extra map
+      landmarks (dict)           (2026-12-11) {camera, objects: [{object, points: [{name, x, z | point, direction}]}],
+                                 window, resolution}: each object drawn alone through the camera (no render), every
+                                 traced outline point's distance to its own outline, every tip (a point with a
+                                 direction down/up/left/right or [right, up]) against the drawn extreme within window.
+                                 Alone, image and reference are not needed
+      edgeBand (int|false)       (2026-12-11) default 2: each row's edgeNoise - selfShiftIoU (the reference mask against
+                                 itself grown and shrunk by 1 px: the score its own outline noise already costs), the
+                                 error split inBand / offBand of an edgeBand px band round the reference's outline, and
+                                 the largest off-band error blobs (kind, pixels, centre, box). false leaves it out
     """
     reject_unknown(params, _COMPARE_KEYS, "compare_to_reference")
     tail = "NOTHING was compared."
@@ -1020,6 +1518,28 @@ def op_compare_to_reference(params):
     if params.get("fullResolution") is False and diff_name is not None:
         raise MifOpError("differenceImage is made at full resolution, and fullResolution is false. %s" % tail)
     full = take_bool(params, "fullResolution", default=False) or diff_name is not None
+    norm = _parse_normalize(params.get("normalize"), tail)
+    fit = _parse_fit(params.get("fit"), tail)
+    style = params.get("overlayStyle", "side")
+    if style not in ("side", "over"):
+        raise MifOpError("overlayStyle is 'side' (image | reference | difference, the default) or 'over' (the image "
+                         "drawn on the reference at overlayOpacity with both outlines, beside the difference), got %r. %s"
+                         % (style, tail))
+    opacity = finite_float(take_float(params, "overlayOpacity", default=0.5), "overlayOpacity")
+    if not 0.0 <= opacity <= 1.0:
+        raise MifOpError("overlayOpacity is 0-1, got %g. %s" % (opacity, tail))
+    if params.get("overlay") is None and (params.get("overlayStyle") is not None
+                                          or params.get("overlayOpacity") is not None):
+        raise MifOpError("overlayStyle and overlayOpacity shape the overlay picture, and no overlay path was given. %s"
+                         % tail)
+    band_raw = params.get("edgeBand", 2)
+    if band_raw is False:
+        edge_band = None
+    elif isinstance(band_raw, bool) or not isinstance(band_raw, int) or not 0 <= band_raw <= 16:
+        raise MifOpError("edgeBand is the band round the reference's outline, whole pixels 0-16 at comparePx (default "
+                         "2), or false for no edgeNoise block, got %r. %s" % (band_raw, tail))
+    else:
+        edge_band = band_raw
 
     def _keys(v):
         """(reference key, image key) for one view: its own over the call's, each side's own over subjectKey."""
@@ -1030,6 +1550,12 @@ def op_compare_to_reference(params):
               if v.get("imageSubjectKey") is not None else img_key)
         return (k if rk is None else rk), (k if ik is None else ik)
     views = params.get("views")
+    lm = _lm_parse(params["landmarks"], tail) if params.get("landmarks") is not None else None
+    if lm is not None and views is None and params.get("image") is None and params.get("reference") is None:
+        if params.get("candidates") is not None or params.get("overlay") is not None:
+            raise MifOpError("landmarks alone draws no picture and scores no candidates - pass image and reference (or "
+                             "views) beside it, or leave overlay and candidates out. %s" % tail)
+        return {"landmarks": _lm_run(lm, tail)}
     if views is not None:
         if params.get("image") is not None or params.get("reference") is not None:
             raise MifOpError("views lists every image and reference; image and reference go inside it. %s" % tail)
@@ -1054,14 +1580,80 @@ def op_compare_to_reference(params):
                                       if v.get("regions") is not None else regions),
                           "threshold": finite_float(v["threshold"], "views[%d].threshold" % i)
                           if v.get("threshold") is not None else thresh,
-                          "rows": parse_rows(v["rows"], tail) if v.get("rows") is not None else top_rows})
+                          "rows": parse_rows(v["rows"], tail) if v.get("rows") is not None else top_rows,
+                          "normalize": (_parse_normalize(v["normalize"], tail, "views[%d].normalize" % i)
+                                        if v.get("normalize") is not None else norm),
+                          "weight": _parse_weight(v.get("weight"), i, tail),
+                          "fit": (_parse_fit(v["fit"], tail, "views[%d].fit" % i) if "fit" in v else fit)})
+        names = [s["name"] for s in specs]
+        if len(set(names)) != len(names):
+            raise MifOpError("views names %s more than once - each view is one name. %s"
+                             % (sorted({n for n in names if names.count(n) > 1}), tail))
     else:
         rk, ik = _keys({})
         specs = [{"name": None, "image": take(params, "image", required=True, kind=str),
                   "reference": take(params, "reference", required=True, kind=str),
                   "referenceMask": params.get("referenceMask"), "imageMask": params.get("imageMask"),
-                  "subjectKey": rk, "imageSubjectKey": ik, "regions": regions, "threshold": thresh, "rows": top_rows}]
+                  "subjectKey": rk, "imageSubjectKey": ik, "regions": regions, "threshold": thresh, "rows": top_rows,
+                  "normalize": norm, "weight": 1.0, "fit": fit}]
+    # CANDIDATES (2026-12-11): several models scored against one set of reference views and ranked, so the best is kept
+    # and not the newest - five candidates against seven views took a hand-written loop. views give each view's
+    # reference, masks and weight; each candidate gives an image per view.
+    cand_raw = params.get("candidates")
+    cand_specs = None
+    if cand_raw is not None:
+        if views is None:
+            raise MifOpError("candidates are scored against views: pass views [{name, reference, weight, ...}] and each "
+                             "candidate's views [{name, image}]. %s" % tail)
+        if not isinstance(cand_raw, list) or not 1 <= len(cand_raw) <= 16:
+            raise MifOpError("candidates is a list of 1-16 {name, views: [{name, image}]}. %s" % tail)
+        given = [s["name"] for s in specs if s["image"] is not None]
+        if given:
+            raise MifOpError("with candidates, views carry the references and each candidate the images; views %s give "
+                             "an image. %s" % (given, tail))
+        cand_specs, seen = [], set()
+        for ci, c in enumerate(cand_raw):
+            if not isinstance(c, dict) or not isinstance(c.get("views"), list):
+                raise MifOpError("candidates[%d] is {name, views: [{name, image}]}. %s" % (ci, tail))
+            bad = sorted(k for k in c if k not in _CANDIDATE_KEYS)
+            if bad:
+                raise MifOpError("candidates[%d] takes name and views; %s is not one. %s" % (ci, ", ".join(bad), tail))
+            cname = str(c.get("name") or "candidate%d" % ci)
+            if cname in seen:
+                raise MifOpError("candidates name '%s' twice. %s" % (cname, tail))
+            seen.add(cname)
+            by_view = {}
+            for vi, cv in enumerate(c["views"]):
+                if not isinstance(cv, dict):
+                    raise MifOpError("candidates[%d].views[%d] is {name, image}. %s" % (ci, vi, tail))
+                bad = sorted(k for k in cv if k not in _CANDIDATE_VIEW_KEYS)
+                if bad:
+                    raise MifOpError("candidates[%d].views[%d] takes %s; %s is not one. %s"
+                                     % (ci, vi, ", ".join(sorted(_CANDIDATE_VIEW_KEYS)), ", ".join(bad), tail))
+                by_view[str(cv.get("name"))] = cv
+            unknown = sorted(set(by_view) - {s["name"] for s in specs})
+            missing = [s["name"] for s in specs if s["name"] not in by_view]
+            if unknown or missing:
+                raise MifOpError("candidate '%s' gives an image for every view and only those: %s%s. %s"
+                                 % (cname, "missing %s" % missing if missing else "",
+                                    ("; unknown %s" % unknown) if unknown else "", tail))
+            cs = []
+            for s in specs:
+                cv = by_view[s["name"]]
+                one = dict(s, image=cv.get("image"))
+                if cv.get("imageMask") is not None:
+                    one["imageMask"] = cv["imageMask"]
+                if cv.get("imageSubjectKey") is not None:
+                    ik2 = _parse_key(cv["imageSubjectKey"], tail, True, "imageSubjectKey")
+                    one["imageSubjectKey"] = ik2
+                cs.append(one)
+            cand_specs.append((cname, cs))
     for s in specs:
+        if s["normalize"] == "bbox" and s["regions"]:
+            raise MifOpError("%sregions are boxes in the image's frame, and normalize 'bbox' scores a square cut to each "
+                             "subject's box, where those boxes do not land - score regions with normalize 'frame'. %s"
+                             % ("%s: " % s["name"] if s["name"] else "", tail))
+    for s in (specs if cand_specs is None else [one for _n, cs in cand_specs for one in cs]):
         for label in ("image", "reference", "referenceMask", "imageMask"):
             raw = s[label]
             if raw is None:
@@ -1089,31 +1681,70 @@ def op_compare_to_reference(params):
         if parent and not os.path.isdir(parent):
             os.makedirs(parent, exist_ok=True)
 
-    rows, tiles = [], []
-    for s in specs:
-        row, tile = _compare_one(s["image"], s["reference"], px, s["threshold"], s["referenceMask"], s["imageMask"],
-                                 s["subjectKey"], s["imageSubjectKey"], s["regions"], s["rows"])
-        if s["name"] is not None:
-            row = dict({"name": s["name"]}, **row)
-        if full:
-            # FULL RESOLUTION (2026-12-02): the scores above are at comparePx; a texture check wants the difference at
-            # the files' own size - PSNR, the largest texel difference - and, asked for, the difference as an image
-            row["fullResolution"], diff = _full_resolution(s["image"], s["reference"], tail)
-            if diff_name is not None:
-                import numpy as np                       # noqa: PLC0415
-                fw, fh = row["fullResolution"]["size"]
-                dimg = bpy.data.images.new(diff_name, fw, fh, alpha=True, float_buffer=True)
-                set_data_colorspace(dimg.colorspace_settings)
-                diff[..., 3] = 1.0
-                dimg.pixels.foreach_set(diff.astype(np.float32).ravel())
-                dimg.update()
-                row["differenceImage"] = {"image": dimg.name, "size": [fw, fh], "requestedName": diff_name,
-                                          "nameWasSuffixed": dimg.name != diff_name,
-                                          "holds": "|image - reference| per R, G, B at full size, float, Non-Color; "
-                                                   "alpha 1. No fake user: save_image keeps it, a purge drops it"}
-            del diff
-        rows.append(row)
-        tiles.append(tile)
+    def run(specs):
+        rows, tiles = [], []
+        for s in specs:
+            row, tile = _compare_one(s["image"], s["reference"], px, s["threshold"], s["referenceMask"], s["imageMask"],
+                                     s["subjectKey"], s["imageSubjectKey"], s["regions"], s["rows"], s["normalize"],
+                                     edge_band, s["fit"])
+            if s["name"] is not None:
+                row = dict({"name": s["name"]}, **row)
+            if full:
+                # FULL RESOLUTION (2026-12-02): the scores above are at comparePx; a texture check wants the difference at
+                # the files' own size - PSNR, the largest texel difference - and, asked for, the difference as an image
+                row["fullResolution"], diff = _full_resolution(s["image"], s["reference"], tail)
+                if diff_name is not None:
+                    import numpy as np                       # noqa: PLC0415
+                    fw, fh = row["fullResolution"]["size"]
+                    dimg = bpy.data.images.new(diff_name, fw, fh, alpha=True, float_buffer=True)
+                    set_data_colorspace(dimg.colorspace_settings)
+                    diff[..., 3] = 1.0
+                    dimg.pixels.foreach_set(diff.astype(np.float32).ravel())
+                    dimg.update()
+                    row["differenceImage"] = {"image": dimg.name, "size": [fw, fh], "requestedName": diff_name,
+                                              "nameWasSuffixed": dimg.name != diff_name,
+                                              "holds": "|image - reference| per R, G, B at full size, float, Non-Color; "
+                                                       "alpha 1. No fake user: save_image keeps it, a purge drops it"}
+                del diff
+            rows.append(row)
+            tiles.append(tile)
+        return rows, tiles
+
+    def total_of(rows):
+        scored = [r for r in rows if r["silhouetteIoU"] is not None]
+        worst = min(scored, key=lambda r: r["silhouetteIoU"]) if scored else None
+        wsum = sum(r["weight"] for r in scored)
+        # WEIGHTED (2026-12-11): a view the build leans on counts more; an unscored view leaves weightedIoU null and
+        # complete false rather than a total that silently dropped it
+        return {"meanIoU": round(sum(r["silhouetteIoU"] for r in scored) / len(scored), 4) if scored else None,
+                "weightedIoU": (round(sum(r["silhouetteIoU"] * r["weight"] for r in scored) / wsum, 4)
+                                if scored and wsum > 0 and len(scored) == len(rows) else None),
+                "weights": {r["name"]: r["weight"] for r in rows}, "complete": len(scored) == len(rows),
+                "minIoU": worst["silhouetteIoU"] if worst else None,
+                "worstView": worst["name"] if worst else None,
+                "scored": len(scored), "unscored": [r["name"] for r in rows if r["silhouetteIoU"] is None],
+                "meanAbsDiff": round(sum(r["meanAbsDiff"] for r in rows) / len(rows), 4),
+                **({"minPsnr": min((r["fullResolution"]["psnr"] for r in rows
+                                    if r["fullResolution"]["psnr"] is not None), default=None)} if full else {})}
+
+    if cand_specs is not None:
+        ranked = []
+        for cname, cs in cand_specs:
+            crows, ctiles = run(cs)
+            for r, sp in zip(crows, cs):
+                r["weight"] = sp["weight"]
+            ranked.append({"name": cname, "total": total_of(crows), "views": crows, "_tiles": ctiles})
+        # BEST, NOT NEWEST: complete candidates by weightedIoU, then minIoU; one with an unscored view ranks after them
+        ranked.sort(key=lambda c: (not c["total"]["complete"], -(c["total"]["weightedIoU"] or 0.0),
+                                   -(c["total"]["minIoU"] or 0.0)))
+        rows, tiles = ranked[0]["views"], ranked[0]["_tiles"]
+        for c in ranked:
+            c.pop("_tiles")
+    else:
+        rows, tiles = run(specs)
+        if views is not None:
+            for r, sp in zip(rows, specs):
+                r["weight"] = sp["weight"]
     notes = {
         "iouNote": ("silhouetteIoU ignores colour and lighting and asks only whether the subject "
                     "occupies the same space in frame - it is the number for matching a blockout. "
@@ -1126,27 +1757,35 @@ def op_compare_to_reference(params):
     overlay_out = None
     if out_path is not None:
         before = file_before(out_path)
-        overlay_out = _write_overlay(out_path, tiles)
+        overlay_out = _write_overlay(out_path, tiles, style, opacity)
         overlay_out.update(replaced_fields(before))
     if views is None:
         out = dict(rows[0], **notes)
         if overlay_out is not None:
             out["overlay"] = overlay_out
+        if lm is not None:
+            out["landmarks"] = _lm_run(lm, tail)
         return out
-    scored = [r for r in rows if r["silhouetteIoU"] is not None]
-    worst = min(scored, key=lambda r: r["silhouetteIoU"]) if scored else None
-    out = {"views": rows, "viewCount": len(rows),
-           "total": {"meanIoU": round(sum(r["silhouetteIoU"] for r in scored) / len(scored), 4) if scored else None,
-                     "minIoU": worst["silhouetteIoU"] if worst else None,
-                     "worstView": worst["name"] if worst else None,
-                     "scored": len(scored), "unscored": [r["name"] for r in rows if r["silhouetteIoU"] is None],
-                     "meanAbsDiff": round(sum(r["meanAbsDiff"] for r in rows) / len(rows), 4),
-                     **({"minPsnr": min((r["fullResolution"]["psnr"] for r in rows
-                                         if r["fullResolution"]["psnr"] is not None), default=None)} if full else {})},
-           "comparedAt": rows[0]["comparedAt"]}
+    if cand_specs is not None:
+        out = {"candidates": ranked, "candidateCount": len(ranked), "best": ranked[0]["name"],
+               "ranking": [{"rank": i + 1, "name": c["name"], "weightedIoU": c["total"]["weightedIoU"],
+                            "minIoU": c["total"]["minIoU"], "worstView": c["total"]["worstView"],
+                            "complete": c["total"]["complete"]} for i, c in enumerate(ranked)],
+               "rankedBy": "complete candidates first, then weightedIoU, then minIoU",
+               "viewCount": len(rows), "comparedAt": rows[0]["comparedAt"]}
+        out.update(notes)
+        if overlay_out is not None:
+            overlay_out["candidate"] = ranked[0]["name"]
+            out["overlay"] = overlay_out
+        if lm is not None:
+            out["landmarks"] = _lm_run(lm, tail)
+        return out
+    out = {"views": rows, "viewCount": len(rows), "total": total_of(rows), "comparedAt": rows[0]["comparedAt"]}
     out.update(notes)
     if overlay_out is not None:
         out["overlay"] = overlay_out
+    if lm is not None:
+        out["landmarks"] = _lm_run(lm, tail)
     return out
 
 
@@ -1284,13 +1923,32 @@ def _sc_fit(px, tris, ref, w, h):
     return _sc_iou(fitted, ref["mask"]), s, ref["centroid"] - s * c_sil, fitted
 
 
-def _sc_solve_view(verts, tris, center, radius, ref, az0, el0, lenses, window, w, h, fixed_az=None):
-    """Grid then pattern search over azimuth, elevation and lens; returns the best candidate's numbers."""
+def _sc_offsets(half, step):
+    """The grid's offsets over [-half, half]: 0, both edges, and every multiple of step between (FOUND 2026-12-02: a
+    range(-3, 4, 10) grid tried only -3, so a [3, 3] window never tried the direction it was given)."""
+    out = {0.0, -float(half), float(half)}
+    k = 1
+    while k * step < half:
+        out.update((k * step, -k * step))
+        k += 1
+    return sorted(out)
+
+
+def _sc_solve_view(verts, tris, center, radius, ref, az0, el0, lenses, window, w, h, fixed_az=None, bounds=None):
+    """Grid then pattern search over azimuth, elevation and lens; returns the best candidate's numbers. bounds
+    (az_lo, az_hi, el_lo, el_hi) holds the whole search - grid and refinement - inside the caller's own window when
+    this search is centred elsewhere (the views' joint pass)."""
     best = None
     tried = 0
     aw, ew = window
-    az_steps = [az0] if fixed_az is not None else [az0 + d for d in range(-int(aw), int(aw) + 1, 15)]
-    el_steps = [max(-85.0, min(85.0, el0 + d)) for d in range(-int(ew), int(ew) + 1, 10)]
+    lo_az, hi_az, lo_el, hi_el = bounds if bounds is not None else (az0 - aw, az0 + aw, el0 - ew, el0 + ew)
+    lo_el, hi_el = max(-85.0, lo_el), min(85.0, hi_el)
+
+    def inside(az, el):
+        return (lo_az - 1e-9 <= az <= hi_az + 1e-9 and lo_el - 1e-9 <= el <= hi_el + 1e-9
+                and abs(az - az0) <= aw + 1e-9 and abs(el - el0) <= ew + 1e-9)
+    az_steps = [az0] if fixed_az is not None else [az0 + d for d in _sc_offsets(aw, 15)]
+    el_steps = [max(lo_el, min(hi_el, el0 + d)) for d in _sc_offsets(ew, 10)]
     for lens in lenses:
         for az in az_steps:
             for el in sorted(set(el_steps)):
@@ -1311,7 +1969,7 @@ def _sc_solve_view(verts, tris, center, radius, ref, az0, el0, lenses, window, w
             # THE WINDOW HOLDS THE REFINEMENT TOO (FOUND 2026-12-06): it bounded only the coarse grid, so searchDegrees
             # [20, 0] - a level side sheet - came back at elevation 13.1 on a near-ellipsoid head, whose silhouette
             # barely constrains a side view's tilt, and two solved views then disagreed by 10 px at the mouth
-            if abs(az - az0) > aw + 1e-9 or abs(el - el0) > ew + 1e-9:
+            if not inside(az, el):
                 continue
             pos, rot, dist, ortho = _sc_camera(center, radius, az, el, best[3])
             px = _sc_project(verts, pos, rot, best[3], ortho, (0.0, 0.0), w, h)
@@ -1370,7 +2028,9 @@ def op_solve_camera_from_reference(params):
       views (list)                    [{name, reference, referenceMask, subjectKey, threshold, direction}]: views of the
                                       same model; the yaw each needs off its nominal direction is compared
       lens                            mm (a fixed perspective), "ortho", or "search" (default: 18-200 mm and ortho)
-      searchDegrees                   [azimuth, elevation] half-windows, default [45, 30]
+      searchDegrees                   [azimuth, elevation] half-windows, default [45, 30]. Nothing searched leaves them
+                                      (grid, refinement, the views' joint pass); an answer within a degree of an edge,
+                                      or at the lens search's 18 or 200 mm, is flagged per view in checkThis
       comparePx (int)                 the silhouette size the search works at, default 96 (32-256)
       apply (bool)                    set a camera to the solution (the first view's), default false: report only
       camera (str)                    the camera to set or create, default "SolvedCamera"
@@ -1481,6 +2141,19 @@ def op_solve_camera_from_reference(params):
         az0, el0, asked = s["direction"]
         best, coarse, tried = _sc_solve_view(verts, tris, center, radius, ref, az0, el0, lenses, window, w, h)
         placed = _sc_place(verts, tris, center, radius, ref, best[1], best[2], best[3], w, h)
+        # A SOLUTION ON THE WINDOW'S EDGE OR THE LENS SEARCH'S LIMIT IS A QUESTION, NOT AN ANSWER (FOUND 2026-12-02): the
+        # search stopped there because it was told to, and the best camera may lie past it; an 18 mm lens at 20
+        # degrees of yaw (0.847) fitted a blockout by bending it with perspective, hiding its shape error
+        check = []
+        # within a degree: the refinement's last step is 0.94, so an answer that close stopped at the edge
+        if window[0] > 0 and abs(abs(best[1] - az0) - window[0]) < 1.0:
+            check.append("azimuth %.2f is on the window's edge (%g +- %g)" % (best[1], az0, window[0]))
+        if window[1] > 0 and abs(abs(best[2] - el0) - window[1]) < 1.0:
+            check.append("elevation %.2f is on the window's edge (%g +- %g)" % (best[2], el0, window[1]))
+        if lens_raw == "search" and best[3] is not None and best[3] in (_SC_LENSES[0], _SC_LENSES[-1]):
+            check.append("lens %g mm is the lens search's %s - perspective may be bending the mesh to fit, hiding "
+                         "shape error; try the next lens in or a fixed one" % (best[3], "shortest" if best[3] ==
+                                                                                _SC_LENSES[0] else "longest"))
         rows.append({"name": s["name"], "reference": s["reference"], "maskSource": src, "comparedAt": [w, h],
                      "asked": asked, "nominalAzimuth": az0, "score": round(placed["score"], 4),
                      "searchScore": round(best[0], 4), "coarseBest": {"score": round(coarse[0], 4),
@@ -1492,7 +2165,10 @@ def op_solve_camera_from_reference(params):
                      "distance": round(placed["distance"], 5),
                      "shiftX": round(-float(placed["shift"][0]), 5), "shiftY": round(-float(placed["shift"][1]), 5),
                      "yawOffset": round(((best[1] - az0 + 180.0) % 360.0) - 180.0, 2),
-                     "_placed": placed, "_ref": ref, "_wh": (w, h)})
+                     "window": {"azimuth": [az0 - window[0], az0 + window[0]],
+                                "elevation": [max(-85.0, el0 - window[1]), min(85.0, el0 + window[1])]},
+                     "checkThis": check or None,
+                     "_placed": placed, "_ref": ref, "_wh": (w, h), "_el0": el0})
 
     out = {"objects": names, "views": None, "frameAspect": None}
     if len(rows) > 1:
@@ -1503,11 +2179,17 @@ def op_solve_camera_from_reference(params):
         joint = []
         for r in rows:
             w, h = r["_wh"]
+            # THE JOINT PASS STAYS IN THE CALLER'S WINDOW (FOUND 2026-12-04): it searched +-20 degrees round each
+            # view's own solved elevation, so a turntable sheet given searchDegrees [30, 6] round elevation 0 could
+            # be scored at 26 degrees
             jb, _c, _t = _sc_solve_view(verts, tris, center, radius, r["_ref"], r["nominalAzimuth"] + mean,
                                         r["elevation"], [r["lens"]] if r["type"] == "PERSP" else [None], (0, 20), w, h,
-                                        fixed_az=True)
+                                        fixed_az=True, bounds=(r["nominalAzimuth"] - window[0],
+                                                               r["nominalAzimuth"] + window[0],
+                                                               r["_el0"] - window[1], r["_el0"] + window[1]))
             jp = _sc_place(verts, tris, center, radius, r["_ref"], jb[1], jb[2], jb[3], w, h)
-            joint.append({"name": r["name"], "score": round(jp["score"], 4), "alone": r["score"]})
+            joint.append({"name": r["name"], "score": round(jp["score"], 4), "alone": r["score"],
+                          "elevation": round(jb[2], 2)})
         out["consistency"] = {
             "yawOffsets": {r["name"]: r["yawOffset"] for r in rows}, "commonYaw": round(mean, 2),
             "spread": round(spread, 2), "viewsDisagree": spread > 10.0,
@@ -1573,15 +2255,684 @@ def op_solve_camera_from_reference(params):
                                 "camera frames differently from the solve. Pass setResolution with apply, or set "
                                 "the resolution to the reference's aspect." % (scene_aspect, out["frameAspect"]))
     for r in rows:
-        for k in ("_placed", "_ref", "_wh"):
+        for k in ("_placed", "_ref", "_wh", "_el0"):
             r.pop(k, None)
     out["views"] = rows
     out["best"] = max(rows, key=lambda r: r["score"])["name"]
+    flagged = [r["name"] for r in rows if r["checkThis"]]
+    if flagged:
+        out["checkThis"] = ("%s solved on the edge of what was searched - each view's checkThis says where. The search "
+                            "never leaves the window, so a view whose answer sits on its edge may belong outside it: "
+                            "check that view's direction, or widen searchDegrees on purpose." % ", ".join(flagged))
     out["note"] = ("score is silhouetteIoU at the solved camera, drawn from the mesh (not rendered): what "
                    "compare_to_reference reports for a transparent-film render of it, within a pixel's edge. Lens is "
                    "searched over 18-200 mm and orthographic unless given; an unknown perspective is a real "
                    "ambiguity, and two lenses scoring alike are reported by the best only.")
     return out
+
+
+# ---------------------------------------------------------------------------
+# reference_sheet
+# ---------------------------------------------------------------------------
+# A TURNAROUND SHEET, READ THE SAME WAY EVERY TIME (2026-12-11). Two scripts kept being written by hand:
+#   crop (FOUND 2026-11-29): every build began by cropping the sheet's views at ONE shared pixel band (the same height for
+#        all views), reading a landmark table in metres from a known scale, and making orthographic cameras whose frames
+#        match each crop exactly, so overlays line up pixel for pixel;
+#   mask (FOUND 2026-12-10): scoring a garment against a painted sheet meant keying the view cell's glowing outline,
+#        filling the interior it encloses, and warping the cell into the scoring camera's frame piecewise by landmarks -
+#        feet, hips, shoulders, arm span - because the drawn body is not to scale. Two registration slips (one view's
+#        span read 9% narrow) moved the score by 0.04 each and were found only by comparing the views' widths row by row.
+
+_RS_KEYS = {"action", "sheet", "views", "scale", "floorY", "band", "outDir", "cameraPrefix", "distance", "landmarkNames",
+            "overwrite", "key", "groupTolerance", "heights"}
+_RS_CROP_VIEW_KEYS = {"name", "box", "centerX", "direction"}
+_RS_MASK_VIEW_KEYS = {"name", "box", "vertical", "horizontal", "camera", "out", "size", "group"}
+_RS_DIRS = {"front": (0.0, -1.0, 0.0), "back": (0.0, 1.0, 0.0), "right": (1.0, 0.0, 0.0), "left": (-1.0, 0.0, 0.0),
+            "side": (1.0, 0.0, 0.0)}
+_RS_LANDMARKS = ("eye_line", "chin", "shoulder", "belt", "hems", "boot_tops")
+
+
+def _rs_box(raw, size, where, tail):
+    """[x0, y0, x1, y1] whole pixels from the top left, inside the sheet."""
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        raise MifOpError("%s is [x0, y0, x1, y1] pixels from the sheet's top left, got %r. %s" % (where, raw, tail))
+    x0, y0, x1, y1 = [int(round(v)) for v in finite_floats(list(raw), where)]
+    if not (0 <= x0 < x1 <= size[0] and 0 <= y0 < y1 <= size[1]):
+        raise MifOpError("%s %s is not inside the %dx%d sheet with x0 < x1 and y0 < y1. %s"
+                         % (where, raw, size[0], size[1], tail))
+    return [x0, y0, x1, y1]
+
+
+def _rs_crop_plan(boxes, band):
+    """Each view's crop: its own columns, and rows of the band - 'shared' (every view the union of their rows, so the
+    crops have one height and one pixel is one height in all of them) or 'own'."""
+    if band == "shared":
+        y0, y1 = min(b[1] for b in boxes), max(b[3] for b in boxes)
+        return [[b[0], y0, b[2], y1] for b in boxes]
+    return [list(b) for b in boxes]
+
+
+def _rs_scale(raw, floor_y, tail):
+    """(metres per pixel, floor row): from {metresPerPixel} or {heights: [[y_px, z], [y_px, z]]} (two known heights;
+    they give the floor row too)."""
+    if not isinstance(raw, dict) or not raw:
+        raise MifOpError("scale is {metresPerPixel} or {heights: [[y_px, z_world], [y_px, z_world]]}, got %r. %s"
+                         % (raw, tail))
+    bad = sorted(k for k in raw if k not in ("metresPerPixel", "heights"))
+    if bad or len(raw) != 1:
+        raise MifOpError("scale takes ONE of metresPerPixel or heights, got %s. %s" % (sorted(raw), tail))
+    if "metresPerPixel" in raw:
+        mpp = finite_float(raw["metresPerPixel"], "scale.metresPerPixel")
+        if mpp <= 0:
+            raise MifOpError("scale.metresPerPixel is above 0. %s" % tail)
+        if floor_y is None:
+            raise MifOpError("with scale.metresPerPixel, floorY (the sheet row where z is 0) is needed. %s" % tail)
+        return mpp, floor_y
+    hs = raw["heights"]
+    if not isinstance(hs, list) or len(hs) != 2 or not all(isinstance(h, (list, tuple)) and len(h) == 2 for h in hs):
+        raise MifOpError("scale.heights is two [y_px, z_world] pairs. %s" % tail)
+    (ya, za), (yb, zb) = [finite_floats(list(h), "scale.heights") for h in hs]
+    if abs(ya - yb) < 1e-9 or abs(za - zb) < 1e-12 or (za - zb) * (ya - yb) > 0:
+        raise MifOpError("scale.heights must be two different rows whose z rises as the row goes UP the sheet (y "
+                         "counts down), got %r. %s" % (hs, tail))
+    mpp = (za - zb) / (yb - ya)
+    implied = ya + za / mpp
+    if floor_y is not None and abs(floor_y - implied) > 0.5:
+        raise MifOpError("floorY %g disagrees with scale.heights, which put z 0 at row %.2f - give one or the other. %s"
+                         % (floor_y, implied, tail))
+    return mpp, implied
+
+
+def _rs_piecewise(pairs, where, tail):
+    """A monotone piecewise-linear map sheet px -> world through landmark pairs [[sheet, world], ...] (2 or more),
+    extended past the ends along the end segments; with its inverse and each landmark's residual against one uniform
+    scale (least squares) - how far the drawing is from to scale at that landmark."""
+    import numpy as np                                   # noqa: PLC0415
+    if not isinstance(pairs, list) or len(pairs) < 2:
+        raise MifOpError("%s is 2 or more [sheet_px, world] pairs. %s" % (where, tail))
+    pts = sorted(tuple(finite_floats(list(p), where)) for p in pairs if isinstance(p, (list, tuple)) and len(p) == 2)
+    if len(pts) != len(pairs):
+        raise MifOpError("%s is a list of [sheet_px, world] pairs. %s" % (where, tail))
+    s = np.array([p[0] for p in pts])
+    w = np.array([p[1] for p in pts])
+    ds, dw = np.diff(s), np.diff(w)
+    if (ds <= 0).any() or not ((dw > 0).all() or (dw < 0).all()):
+        raise MifOpError("%s must run one way: distinct sheet pixels whose world values all rise or all fall, got %r. %s"
+                         % (where, pairs, tail))
+
+    def ext(x, xs, ys):
+        x = np.asarray(x, dtype=np.float64)
+        y = np.interp(x, xs, ys)
+        lo, hi = x < xs[0], x > xs[-1]
+        y = np.where(lo, ys[0] + (x - xs[0]) * (ys[1] - ys[0]) / (xs[1] - xs[0]), y)
+        return np.where(hi, ys[-1] + (x - xs[-1]) * (ys[-1] - ys[-2]) / (xs[-1] - xs[-2]), y)
+    order = np.argsort(w)
+    fwd = lambda x: ext(x, s, w)                         # noqa: E731
+    inv = lambda y: ext(y, w[order], s[order])           # noqa: E731
+    a, b = np.polyfit(s, w, 1)
+    resid = [{"sheet": float(si), "world": float(wi), "residual": round(float(wi - (a * si + b)), 5)}
+             for si, wi in zip(s, w)]
+    return fwd, inv, {"unitsPerPixel": round(float(a), 7), "landmarks": resid,
+                      "maxResidual": round(max(abs(r["residual"]) for r in resid), 5)}
+
+
+def _rs_fill(np, outline):
+    """The outline and everything it encloses: background not reachable from the cell's border is filled."""
+    bg = ~outline
+    lab, _sizes, _has_bg = _components(bg)
+    border = set(np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]])).tolist())
+    border.discard(0)
+    outside = np.isin(lab, list(border)) & bg
+    return ~outside
+
+
+def _rs_register(np, cell_mask, box, vmap_inv, hmap_inv, frame, size):
+    """The cell's mask (top row first, sheet pixels of box) drawn in a camera's frame: each output pixel's world
+    (u right, v up) taken back to the sheet through the landmark maps, nearest. frame (u0, u1, v0, v1) is the frame's
+    world extent along the camera's right and up axes. Returns the mask top row first."""
+    w, h = size
+    u0, u1, v0, v1 = frame
+    us = u0 + (np.arange(w) + 0.5) / w * (u1 - u0)
+    vs = v1 - (np.arange(h) + 0.5) / h * (v1 - v0)
+    sx = hmap_inv(us)
+    sy = vmap_inv(vs)
+    cx = np.floor(sx - box[0]).astype(np.int64)
+    cy = np.floor(sy - box[1]).astype(np.int64)
+    ch, cw = cell_mask.shape
+    okx, oky = (cx >= 0) & (cx < cw), (cy >= 0) & (cy < ch)
+    out = np.zeros((h, w), dtype=bool)
+    sub = cell_mask[np.clip(cy, 0, ch - 1)][:, np.clip(cx, 0, cw - 1)]
+    out[:] = sub & oky[:, None] & okx[None, :]
+    return out
+
+
+def _rs_widths(np, cell_mask, box, vmap_inv, hmap, heights):
+    """At each world height, the view's drawn span along its horizontal axis in world units (outermost left to
+    outermost right), or None where the row is empty or off the cell."""
+    out = []
+    ch = cell_mask.shape[0]
+    for z in heights:
+        r = int(np.floor(float(vmap_inv(z)) - box[1]))
+        if not 0 <= r < ch or not cell_mask[r].any():
+            out.append(None)
+            continue
+        cols = np.nonzero(cell_mask[r])[0]
+        a, b = float(hmap(box[0] + cols.min())), float(hmap(box[0] + cols.max() + 1))
+        out.append(round(abs(b - a), 5))
+    return out
+
+
+def _rs_disagreement(views, heights, tol):
+    """Per group of views that should share widths (front and back), each height's widths, spread, and the view
+    furthest from the group's median - named when there are 3 or more and it is over tol on average."""
+    import numpy as np                                   # noqa: PLC0415
+    groups = {}
+    for v in views:
+        if v["group"] is not None:
+            groups.setdefault(v["group"], []).append(v)
+    report = []
+    for g, vs in sorted(groups.items()):
+        if len(vs) < 2:
+            continue
+        rows, devs = [], {v["name"]: [] for v in vs}
+        for i, z in enumerate(heights):
+            ws = {v["name"]: v["widths"][i] for v in vs if v["widths"][i] is not None}
+            if len(ws) < 2:
+                continue
+            med = float(np.median(list(ws.values())))
+            for n, wv in ws.items():
+                devs[n].append((wv - med) / med if med > 0 else 0.0)
+            rows.append({"height": round(float(z), 5), "widths": ws,
+                         "spread": round(max(ws.values()) / min(ws.values()) - 1.0, 4) if min(ws.values()) > 0 else None})
+        mean_dev = {n: round(float(np.mean(d)), 4) for n, d in devs.items() if d}
+        entry = {"group": g, "views": [v["name"] for v in vs], "rows": rows, "meanRelativeWidth": mean_dev,
+                 "tolerance": tol}
+        off = {n: d for n, d in mean_dev.items() if abs(d) > tol}
+        if len(vs) >= 3 and off:
+            worst = max(off, key=lambda n: abs(off[n]))
+            entry["outlier"] = worst
+            entry["disagreement"] = ("%s reads %+.1f%% against the group's median width at the heights both are drawn - "
+                                     "check its horizontal landmarks (its span)" % (worst, off[worst] * 100.0))
+        elif len(vs) == 2 and rows and max(abs(d) for d in mean_dev.values()) > tol / 2.0:
+            entry["disagreement"] = ("the two views differ by %.1f%% in width on average; with two views which one is off "
+                                     "cannot be told - add a third view of the same widths, or check both spans"
+                                     % (abs(list(mean_dev.values())[0] - list(mean_dev.values())[1]) * 100.0))
+        report.append(entry)
+    return report
+
+
+def _rs_write_mask(np, path, mask_top):
+    """A mask as a PNG: subject white and opaque, the rest transparent (compare_to_reference reads its alpha)."""
+    h, w = mask_top.shape
+    rgba = np.zeros((h, w, 4), dtype=np.float32)
+    rgba[mask_top] = (1.0, 1.0, 1.0, 1.0)
+    _rs_write_png(np, path, rgba)
+
+
+def _rs_write_png(np, path, rgba_top):
+    path = abs_output_path(path)
+    h, w = rgba_top.shape[:2]
+    img = bpy.data.images.new("MifRefSheet", w, h, alpha=True)
+    try:
+        img.pixels.foreach_set(np.ascontiguousarray(rgba_top[::-1]).astype(np.float32).ravel())
+        img.filepath_raw = path
+        img.file_format = "PNG"
+        img.save()
+    finally:
+        bpy.data.images.remove(img)
+
+
+def _rs_out_path(raw, overwrite, tail, label):
+    if not isinstance(raw, str) or not raw.lower().endswith(".png"):
+        raise MifOpError("%s is a .png path, got %r. %s" % (label, raw, tail))
+    p = abs_output_path(raw)
+    check_output_path(raw, p, "written")
+    if os.path.exists(p) and not overwrite:
+        raise MifOpError("%s already exists and overwrite is false. %s" % (p, tail))
+    return p
+
+
+def _rs_cam_frame(cam, size):
+    """(u0, u1, v0, v1): an ORTHOGRAPHIC camera's frame at picture size [w, h], in world units along its right and up
+    axes (warp_to_reference's frame at that size: sensor fit and shift applied, the scene's resolution untouched)."""
+    import numpy as np                                   # noqa: PLC0415
+    tr, br, bl, tl = _wr_frame(cam, bpy.context.scene, size)
+    m = np.array(cam.matrix_world, dtype=np.float64)
+    rot = m[:3, :3] / np.linalg.norm(m[:3, :3], axis=0)
+    loc = m[:3, 3]
+    ou, ov = float(loc @ rot[:, 0]), float(loc @ rot[:, 1])
+    return (ou + bl.x, ou + br.x, ov + bl.y, ov + tl.y)
+
+
+def op_reference_sheet(params):
+    """Read a turnaround sheet's views the same way every time.
+
+    action 'crop' (L11355): sheet, views [{name, box [x0, y0, x1, y1], centerX, direction}], scale {metresPerPixel} |
+      {heights: [[y_px, z], [y_px, z]]}, floorY, band 'shared' (default) | 'own', outDir, cameraPrefix (default
+      'RefCam_'), distance (default 10), landmarkNames: writes each view's crop (outDir/<name>.png), an orthographic camera
+      whose frame is that crop exactly (ortho scale = the crop's longer side x metres per pixel; the model's centre line
+      centerX and the floor row on the world origin), and outDir/landmarks.json to fill in (z = (floorY - y) x mpp).
+    action 'mask' (L13907): sheet, views [{name, box, vertical [[sheetY, z], ...], horizontal [[sheetX, u], ...], camera,
+      out, size, group}], key (compare_to_reference's subjectKey: the outline is what differs from the background),
+      heights, groupTolerance: keys the cell's outline, fills what it encloses, registers it piecewise by the landmarks
+      into the orthographic camera's frame at size (default the scene's) and writes it to out; reports each landmark's
+      residual against one uniform scale and, per group of views that share widths, the width disagreement by height.
+    """
+    import numpy as np                                   # noqa: PLC0415
+    reject_unknown(params, _RS_KEYS, "reference_sheet")
+    tail = "NOTHING was written."
+    action = params.get("action")
+    if action not in ("crop", "mask"):
+        raise MifOpError("action is 'crop' (crops, orthographic cameras and a landmarks file) or 'mask' (a reference mask "
+                         "registered by landmarks into a scoring camera's frame), got %r. %s" % (action, tail))
+    allowed = ({"action", "sheet", "views", "scale", "floorY", "band", "outDir", "cameraPrefix", "distance",
+                "landmarkNames", "overwrite"} if action == "crop" else
+               {"action", "sheet", "views", "key", "overwrite", "groupTolerance", "heights"})
+    stray = sorted(k for k in params if k not in allowed)
+    if stray:
+        raise MifOpError("action %s takes %s; %s belongs to the other action. %s"
+                         % (action, ", ".join(sorted(allowed)), ", ".join(stray), tail))
+    sheet = take(params, "sheet", required=True, kind=str)
+    sheet = bpy.path.abspath(sheet)
+    if not os.path.isfile(sheet):
+        raise MifOpError("sheet '%s' does not exist. %s" % (sheet, tail))
+    overwrite = take_bool(params, "overwrite", default=True)
+    views = params.get("views")
+    if not isinstance(views, list) or not 1 <= len(views) <= 16:
+        raise MifOpError("views is a list of 1-16 {name, box, ...}. %s" % tail)
+    rgba, sw, sh = _load_scaled(sheet, 1 << 20)
+    top = rgba[::-1]                                     # top row first from here: sheet pixels count from the top
+    keys = _RS_CROP_VIEW_KEYS if action == "crop" else _RS_MASK_VIEW_KEYS
+    specs, seen = [], set()
+    for i, v in enumerate(views):
+        if not isinstance(v, dict):
+            raise MifOpError("views[%d] is {name, box, ...}. %s" % (i, tail))
+        bad = sorted(k for k in v if k not in keys)
+        if bad:
+            raise MifOpError("views[%d] takes %s with action %s; %s is not one. %s"
+                             % (i, ", ".join(sorted(keys)), action, ", ".join(bad), tail))
+        name = str(v.get("name") or "view%d" % i)
+        if name in seen or not re.match(r"^[A-Za-z0-9_.-]+$", name):
+            raise MifOpError("views[%d].name %r is a duplicate or not a plain file name (letters, digits, _ . -). %s"
+                             % (i, name, tail))
+        seen.add(name)
+        specs.append(dict(v, name=name, box=_rs_box(v.get("box"), (sw, sh), "views[%d].box" % i, tail)))
+    if action == "crop":
+        return _rs_crop(np, params, specs, top, (sw, sh), sheet, overwrite, tail)
+    return _rs_mask(np, params, specs, top, (sw, sh), sheet, overwrite, tail)
+
+
+def _rs_crop(np, params, specs, top, sheet_size, sheet, overwrite, tail):
+    floor_y = take_float(params, "floorY", default=None)
+    mpp, floor_y = _rs_scale(params.get("scale"), finite_float(floor_y, "floorY") if floor_y is not None else None,
+                             tail)
+    band = params.get("band", "shared")
+    if band not in ("shared", "own"):
+        raise MifOpError("band is 'shared' (every crop the same rows, so a pixel is one height in all) or 'own', got "
+                         "%r. %s" % (band, tail))
+    out_dir = take(params, "outDir", required=True, kind=str)
+    out_dir = abs_output_path(out_dir)
+    try:
+        check_writable_dir(out_dir)
+    except OSError as exc:
+        raise MifOpError("outDir %s cannot be written (%s). %s" % (out_dir, exc, tail))
+    prefix = take(params, "cameraPrefix", default="RefCam_", kind=str)
+    dist = finite_float(take_float(params, "distance", default=10.0), "distance")
+    if dist <= 0:
+        raise MifOpError("distance is above 0. %s" % tail)
+    names = params.get("landmarkNames", list(_RS_LANDMARKS))
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
+        raise MifOpError("landmarkNames is a list of names. %s" % tail)
+    dirs = []
+    for s in specs:
+        if s.get("centerX") is not None:                  # checked before the first crop is written, like the rest
+            try:
+                s["centerX"] = finite_float(s["centerX"], "view %s's centerX" % s["name"])
+            except MifOpError as exc:
+                raise MifOpError("%s %s" % (exc, tail))
+        d = s.get("direction", s["name"] if s["name"] in _RS_DIRS else None)
+        if d not in _RS_DIRS:
+            raise MifOpError("view %s needs direction (front, back, left, right): its name is not one. %s"
+                             % (s["name"], tail))
+        dirs.append(d)
+        cam_name = prefix + s["name"]
+        ex = bpy.data.objects.get(cam_name)
+        if ex is not None and ex.type != "CAMERA":
+            raise MifOpError("'%s' is a %s, not a camera - pass another cameraPrefix. %s" % (cam_name, ex.type, tail))
+    crops = _rs_crop_plan([s["box"] for s in specs], band)
+    for s in specs:
+        p = os.path.join(out_dir, s["name"] + ".png")
+        if os.path.exists(p) and not overwrite:
+            raise MifOpError("%s already exists and overwrite is false. %s" % (p, tail))
+    from mathutils import Matrix as _M
+    rows = []
+    for s, crop, d in zip(specs, crops, dirs):
+        x0, y0, x1, y1 = crop
+        path = os.path.join(out_dir, s["name"] + ".png")
+        _rs_write_png(np, path, top[y0:y1, x0:x1])
+        cw, ch = x1 - x0, y1 - y0
+        cx_px = s["centerX"] if s.get("centerX") is not None else (s["box"][0] + s["box"][2]) / 2.0
+        # the crop's centre, in world: across from the model's centre line, up from the floor row
+        u = ((x0 + x1) / 2.0 - cx_px) * mpp
+        z = (floor_y - (y0 + y1) / 2.0) * mpp
+        off = np.array(_RS_DIRS[d])
+        fwd = -off
+        right = np.cross(fwd, [0.0, 0.0, 1.0])
+        right /= np.linalg.norm(right)
+        up = np.cross(right, fwd)
+        pos = off * dist + right * u + np.array([0.0, 0.0, z])
+        cam = bpy.data.objects.get(prefix + s["name"])
+        created = cam is None
+        if created:
+            cam = bpy.data.objects.new(prefix + s["name"], bpy.data.cameras.new(prefix + s["name"]))
+            bpy.context.scene.collection.objects.link(cam)
+        m = _M.Identity(4)
+        for i in range(3):
+            m[i][0], m[i][1], m[i][2], m[i][3] = float(right[i]), float(up[i]), float(-fwd[i]), float(pos[i])
+        cam.matrix_world = m
+        cd = cam.data
+        cd.type = "ORTHO"
+        cd.sensor_fit = "AUTO"
+        cd.ortho_scale = max(cw, ch) * mpp
+        cd.shift_x = cd.shift_y = 0.0
+        cd.clip_end = max(cd.clip_end, dist * 2.0)
+        rows.append({"name": s["name"], "crop": path, "box": crop, "size": [cw, ch], "camera": cam.name,
+                     "created": created, "direction": d, "orthoScale": round(cd.ortho_scale, 6),
+                     "location": [round(float(c), 5) for c in pos], "frameWorld": {
+                         "across": [round(u - cw * mpp / 2.0, 5), round(u + cw * mpp / 2.0, 5)],
+                         "z": [round(z - ch * mpp / 2.0, 5), round(z + ch * mpp / 2.0, 5)]}})
+    lm_path = os.path.join(out_dir, "landmarks.json")
+    import json                                          # noqa: PLC0415
+    doc = {"sheet": sheet, "metresPerPixel": mpp, "floorY": floor_y,
+           "formula": "z = (floorY - y_px) * metresPerPixel; y_px counts down from the sheet's top",
+           "views": {r["name"]: {"box": r["box"], "camera": r["camera"], "crop": r["crop"]} for r in rows},
+           "landmarks": [{"name": n, "y_px": None, "z": None} for n in names]}
+    with open(lm_path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=1)
+    cams = [bpy.data.objects[r["camera"]] for r in rows]
+    return {"readBack": {"crops": len([r for r in rows if os.path.isfile(r["crop"])]),
+                         "orthoScales": [round(c.data.ortho_scale, 6) for c in cams],
+                         "matches": all(os.path.isfile(r["crop"]) and c.data.type == "ORTHO"
+                                        and round(c.data.ortho_scale, 6) == r["orthoScale"] for r, c in zip(rows, cams))},
+            "action": "crop", "sheet": sheet, "sheetSize": list(sheet_size), "metresPerPixel": round(mpp, 8),
+            "floorY": round(floor_y, 3), "band": band, "views": rows, "landmarks": lm_path,
+            "note": "each camera's frame is its crop exactly when it renders at the crop's size: render (or pass to "
+                    "warp_to_reference / compare_to_reference) at views[].size; the scene's resolution was not touched"}
+
+
+def _rs_mask(np, params, specs, top, sheet_size, sheet, overwrite, tail):
+    key = _parse_key(params.get("key"), tail)
+    if key is None:
+        raise MifOpError("key is needed: {background, tolerance, mode, close, minSpeck} - the outline is every pixel "
+                         "the key does not call background. %s" % tail)
+    tol = finite_float(take_float(params, "groupTolerance", default=0.03), "groupTolerance")
+    heights = params.get("heights")
+    if heights is not None:                               # checked before the first mask is written
+        if not isinstance(heights, (list, tuple)):
+            raise MifOpError("heights is a list of world heights, got %r. %s" % (heights, tail))
+        try:
+            heights = finite_floats(list(heights), "heights")
+        except MifOpError as exc:
+            raise MifOpError("%s %s" % (exc, tail))
+    plans = []
+    for s in specs:
+        for k in ("vertical", "horizontal", "camera", "out"):
+            if s.get(k) is None:
+                raise MifOpError("view %s needs %s. %s" % (s["name"], k, tail))
+        vf, vi, vres = _rs_piecewise(s["vertical"], "%s.vertical" % s["name"], tail)
+        hf, hi, hres = _rs_piecewise(s["horizontal"], "%s.horizontal" % s["name"], tail)
+        cam = bpy.data.objects.get(str(s["camera"]))
+        if cam is None or cam.type != "CAMERA" or cam.data.type != "ORTHO":
+            raise MifOpError("view %s's camera %r is not an orthographic camera - a sheet's views are orthographic, and "
+                             "the mask is registered into one. %s" % (s["name"], s["camera"], tail))
+        if s.get("size") is not None:
+            size = [int(v) for v in finite_floats(list(s["size"]), "size")]
+            if len(size) != 2 or min(size) < 4:
+                raise MifOpError("view %s's size is [w, h] pixels. %s" % (s["name"], tail))
+        else:
+            r = bpy.context.scene.render
+            size = [max(4, int(r.resolution_x * r.resolution_percentage / 100)),
+                    max(4, int(r.resolution_y * r.resolution_percentage / 100))]
+        out = _rs_out_path(s["out"], overwrite, tail, "view %s's out" % s["name"])
+        plans.append((s, vf, vi, vres, hf, hi, hres, cam, size, out))
+    rows, wviews = [], []
+    for s, vf, vi, vres, hf, hi, hres, cam, size, out in plans:
+        x0, y0, x1, y1 = s["box"]
+        cell = top[y0:y1, x0:x1]
+        outline, krep = _key_mask(np.ascontiguousarray(cell[::-1]), key)
+        filled = _rs_fill(np, outline[::-1])
+        frame = _rs_cam_frame(cam, size)
+        mask = _rs_register(np, filled, s["box"], vi, hi, frame, size)
+        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)      # here, so a later view refused leaves no folder
+        _rs_write_mask(np, out, mask)
+        rows.append({"name": s["name"], "out": out, "size": size, "camera": cam.name, "cell": s["box"],
+                     "outlinePixels": int(outline.sum()), "filledPixels": int(filled.sum()),
+                     "maskCoverage": round(float(mask.mean()), 4), "vertical": vres, "horizontal": hres,
+                     "key": krep, "frameWorld": [round(v, 5) for v in frame]})
+        wviews.append({"name": s["name"], "group": s.get("group"), "cell": filled, "box": s["box"], "vi": vi, "hf": hf,
+                       "vf": vf})
+    if heights is None:
+        zs = [float(vf(y)) for s, vf, *_r in plans for y in (s["box"][1], s["box"][3])]
+        lo, hi_ = min(zs), max(zs)
+        heights = [lo + (hi_ - lo) * (i + 0.5) / 24.0 for i in range(24)]
+    for wv in wviews:
+        wv["widths"] = _rs_widths(np, wv["cell"], wv["box"], wv["vi"], wv["hf"], heights)
+    back = [list(_load_scaled(r["out"], 1 << 20)[1:]) for r in rows]
+    return {"readBack": {"maskSizes": back, "matches": back == [list(r["size"]) for r in rows]},
+            "action": "mask", "sheet": sheet, "views": rows,
+            "disagreement": _rs_disagreement(wviews, heights, tol),
+            "note": "each mask is the cell's keyed outline with what it encloses filled, warped into its camera's frame "
+                    "piecewise by its landmarks (the drawing need not be to scale); a landmark's residual is its "
+                    "distance from one uniform scale through all of them. disagreement compares, per group, each "
+                    "view's drawn width at each height: front and back of one object share widths"}
+
+
+# ---------------------------------------------------------------------------
+# clay_gate_sheet
+# ---------------------------------------------------------------------------
+# THE STAGE GATE AS ONE CALL (FOUND 2026-11-29): every stage gate (blockout, body, head and hair, outfit, look) was a
+# sheet built by a script - for each orthographic view framed exactly like its reference crop, the reference, the clay
+# render and a 50% overlay side by side, close-up tiles, and the date. Reviews judged from those sheets; colour too
+# early hid form faults for days. Each render is render_still's own (mode clay, the view's camera, the crop's size,
+# every setting put back), on a transparent film for this call only.
+
+_CG_KEYS = {"views", "tiles", "out", "date", "clayColor", "samples", "overlayOpacity", "tileSize", "overwrite"}
+_CG_VIEW_KEYS = {"name", "cropImage", "camera"}
+_CG_TILE_KEYS = {"name", "camera", "size"}
+# a 3 x 5 bitmap for the date line: digits, '-', ' ' and ':'
+_CG_FONT = {"0": "111101101101111", "1": "010110010010111", "2": "111001111100111", "3": "111001111001111",
+            "4": "101101111001001", "5": "111100111001111", "6": "111100111101111", "7": "111001001001001",
+            "8": "111101111101111", "9": "111101111001111", "-": "000000111000000", " ": "000000000000000",
+            ":": "000010000010000"}
+
+
+def _cg_text(np, text, scale):
+    """The text as a boolean picture (top row first), 3 x 5 cells at scale, one blank column between."""
+    cells = [c for c in text if c in _CG_FONT]
+    w = max(1, len(cells) * 4 - 1) * scale
+    out = np.zeros((5 * scale, w), dtype=bool)
+    for i, c in enumerate(cells):
+        g = np.array([int(b) for b in _CG_FONT[c]], dtype=bool).reshape(5, 3)
+        out[:, i * 4 * scale:(i * 4 + 3) * scale] = np.kron(g, np.ones((scale, scale), dtype=bool))
+    return out
+
+
+def _cg_over(np, rgba, bg):
+    """An RGBA picture flattened on a plain background colour."""
+    a = rgba[..., 3:4]
+    return rgba[..., :3] * a + np.array(bg)[None, None, :] * (1.0 - a)
+
+
+def _cg_compose(np, view_rows, tiles, date, opacity):
+    """The sheet, top row first: the date line; per view reference | clay | the clay at opacity over the reference;
+    then the close-up tiles side by side. view_rows: [(reference rgba, clay rgba)] top row first, one size per view."""
+    gap, grey, pad_c = 6, (0.18, 0.18, 0.18), (0.5, 0.5, 0.5)
+    rows = []
+    for ref, clay in view_rows:
+        r_flat = _cg_over(np, ref, grey)
+        c_flat = _cg_over(np, clay, grey)
+        ov = r_flat * (1.0 - clay[..., 3:4] * opacity) + clay[..., :3] * clay[..., 3:4] * opacity
+        h = ref.shape[0]
+        sep = np.full((h, gap, 3), pad_c)
+        rows.append(np.concatenate([r_flat, sep, c_flat, sep, ov], axis=1))
+    if tiles:
+        th = max(t.shape[0] for t in tiles)
+        parts = []
+        for i, t in enumerate(tiles):
+            f = _cg_over(np, t, grey)
+            if f.shape[0] < th:
+                f = np.concatenate([f, np.full((th - f.shape[0], f.shape[1], 3), pad_c)], axis=0)
+            if i:
+                parts.append(np.full((th, gap, 3), pad_c))
+            parts.append(f)
+        rows.append(np.concatenate(parts, axis=1))
+    width = max(r.shape[1] for r in rows)
+    scale = max(2, width // 240)
+    txt = _cg_text(np, date, scale)
+    band = np.full((txt.shape[0] + 2 * gap, width, 3), 0.08)
+    band[gap:gap + txt.shape[0], gap:gap + min(txt.shape[1], width - gap)][txt[:, :width - gap]] = (1.0, 1.0, 1.0)
+    stack = [band]
+    for r in rows:
+        if r.shape[1] < width:
+            r = np.concatenate([r, np.full((r.shape[0], width - r.shape[1], 3), pad_c)], axis=1)
+        stack += [np.full((gap, width, 3), pad_c), r]
+    pic = np.concatenate(stack, axis=0)
+    return np.concatenate([pic, np.ones(pic.shape[:2] + (1,))], axis=2)
+
+
+def _cg_dated(path, date):
+    """The sheet's path with the date in it: '{date}' replaced, else '_<date>' before the extension."""
+    if "{date}" in path:
+        return path.replace("{date}", date)
+    stem, ext = os.path.splitext(path)
+    return "%s_%s%s" % (stem, date, ext)
+
+
+def op_clay_gate_sheet(params):
+    """A dated stage-gate sheet: per orthographic view the reference crop, a clay render framed exactly like it and the
+    clay at overlayOpacity over the reference, close-up tiles, and the date.
+
+    params:
+      views (list)      [{name, cropImage, camera}] (1-8): the reference crop and the orthographic camera framed to it
+                        (reference_sheet crop makes both); the clay renders at the crop's size
+      tiles (list)      [{name, camera, size [w, h]}] (0-8): close-ups (a hand, an eye, a boot), clay, tileSize default
+      out (str)         the sheet's .png path; '{date}' in it is the date, else '_<date>' goes before .png
+      date (str)        default today, YYYY-MM-DD
+      clayColor         render_still's clay colour; samples default 16; overlayOpacity default 0.5; tileSize 256
+    Each render is kept beside the sheet (<sheet stem>_renders/<name>.png) and reported.
+    """
+    import datetime                                       # noqa: PLC0415
+    import numpy as np                                    # noqa: PLC0415
+    reject_unknown(params, _CG_KEYS, "clay_gate_sheet")
+    tail = "NOTHING was rendered."
+    views = params.get("views")
+    if not isinstance(views, list) or not 1 <= len(views) <= 8:
+        raise MifOpError("views is a list of 1-8 {name, cropImage, camera}. %s" % tail)
+    tiles = params.get("tiles") or []
+    if not isinstance(tiles, list) or len(tiles) > 8:
+        raise MifOpError("tiles is a list of up to 8 {name, camera, size}. %s" % tail)
+    date = take(params, "date", default=datetime.date.today().isoformat(), kind=str)
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+        raise MifOpError("date is YYYY-MM-DD, got %r. %s" % (date, tail))
+    opacity = finite_float(take_float(params, "overlayOpacity", default=0.5), "overlayOpacity")
+    if not 0.0 <= opacity <= 1.0:
+        raise MifOpError("overlayOpacity is 0-1. %s" % tail)
+    samples = finite_int(take_float(params, "samples", default=16), "samples")
+    if not 1 <= samples <= 4096:
+        raise MifOpError("samples is 1-4096. %s" % tail)
+    tile_px = finite_int(take_float(params, "tileSize", default=256), "tileSize")
+    if not 32 <= tile_px <= 2048:
+        raise MifOpError("tileSize is 32-2048. %s" % tail)
+    overwrite = take_bool(params, "overwrite", default=True)
+    raw_out = take(params, "out", required=True, kind=str)
+    if not raw_out.lower().endswith(".png"):
+        raise MifOpError("out is a .png path, got %r. %s" % (raw_out, tail))
+    out = abs_output_path(_cg_dated(raw_out, date))
+    check_output_path(raw_out, out, "rendered")
+    if os.path.exists(out) and not overwrite:
+        raise MifOpError("%s already exists and overwrite is false. %s" % (out, tail))
+    rdir = os.path.splitext(out)[0] + "_renders"
+    plan, seen = [], set()
+    for kind, lst, keys in (("view", views, _CG_VIEW_KEYS), ("tile", tiles, _CG_TILE_KEYS)):
+        for i, v in enumerate(lst):
+            if not isinstance(v, dict):
+                raise MifOpError("%ss[%d] is a dict. %s" % (kind, i, tail))
+            bad = sorted(k for k in v if k not in keys)
+            if bad:
+                raise MifOpError("%ss[%d] takes %s; %s is not one. %s" % (kind, i, ", ".join(sorted(keys)),
+                                                                        ", ".join(bad), tail))
+            name = str(v.get("name") or "%s%d" % (kind, i))
+            if name in seen or not re.match(r"^[A-Za-z0-9_.-]+$", name):
+                raise MifOpError("%s name %r is a duplicate or not a plain file name. %s" % (kind, name, tail))
+            seen.add(name)
+            cam = bpy.data.objects.get(str(v.get("camera") or ""))
+            if cam is None or cam.type != "CAMERA":
+                raise MifOpError("%s %s's camera %r is not a camera. %s" % (kind, name, v.get("camera"), tail))
+            if kind == "view":
+                if cam.data.type != "ORTHO":
+                    raise MifOpError("view %s's camera %s is %s - a gate view is orthographic, framed to its crop "
+                                     "(reference_sheet crop makes one). %s" % (name, cam.name, cam.data.type, tail))
+                crop = bpy.path.abspath(str(v.get("cropImage") or ""))
+                if not os.path.isfile(crop):
+                    raise MifOpError("view %s's cropImage %r does not exist. %s" % (name, v.get("cropImage"), tail))
+                img = bpy.data.images.load(crop)
+                try:
+                    size = [int(img.size[0]), int(img.size[1])]
+                finally:
+                    bpy.data.images.remove(img)
+            else:
+                crop = None
+                size = ([int(x) for x in finite_floats(list(v["size"]), "size")] if v.get("size") is not None
+                        else [tile_px, tile_px])
+                if len(size) != 2 or not all(16 <= x <= 4096 for x in size):
+                    raise MifOpError("tile %s's size is [w, h], 16-4096 px. %s" % (name, tail))
+            plan.append((kind, name, cam.name, crop, size))
+    os.makedirs(rdir, exist_ok=True)
+    sc = bpy.context.scene
+    was = (sc.render.film_transparent, sc.render.image_settings.file_format, sc.render.image_settings.color_mode)
+    renders = []
+    try:
+        sc.render.film_transparent = True
+        sc.render.image_settings.file_format = "PNG"
+        sc.render.image_settings.color_mode = "RGBA"
+        for kind, name, cam, crop, size in plan:
+            path = os.path.join(rdir, name + ".png")
+            rp = {"filePath": path, "camera": cam, "resolutionX": size[0], "resolutionY": size[1], "percentage": 100,
+                  "mode": "clay", "samples": samples}
+            if params.get("clayColor") is not None:
+                rp["clayColor"] = params["clayColor"]
+            r = op_render_still(rp)
+            if not os.path.isfile(path):
+                raise MifOpError("the clay render of %s wrote no file (%s). The sheet was not written."
+                                 % (name, str(r)[:200]))
+            renders.append({"kind": kind, "name": name, "camera": cam, "render": path, "size": size,
+                            "reference": crop})
+    finally:
+        sc.render.film_transparent = was[0]
+        sc.render.image_settings.file_format = was[1]
+        sc.render.image_settings.color_mode = was[2]
+    view_rows, tile_pics = [], []
+    for r in renders:
+        clay, cw, ch = _load_scaled(r["render"], 1 << 20)
+        if r["kind"] == "tile":
+            tile_pics.append(clay[::-1])
+            continue
+        ref, rw, rh = _load_scaled(r["reference"], 1 << 20)
+        if (rw, rh) != (cw, ch):
+            raise MifOpError("view %s rendered %dx%d against its %dx%d crop. The sheet was not written."
+                             % (r["name"], cw, ch, rw, rh))
+        view_rows.append((ref[::-1], clay[::-1]))
+    pic = _cg_compose(np, view_rows, tile_pics, date, opacity)
+    before = file_before(out)
+    _rs_write_png(np, out, pic)
+    _px, bw, bh = _load_scaled(out, 1 << 20)
+    res = {"readBack": {"size": [bw, bh], "matches": [bh, bw] == [int(n) for n in pic.shape[:2]]},
+           "sheet": out, "date": date, "size": [int(pic.shape[1]), int(pic.shape[0])], "renders": renders,
+           "layout": "the date line; one row per view: reference | clay | clay at %g over the reference; then the "
+                     "close-up tiles" % opacity,
+           "filmTransparent": "on for these renders only, put back after", "samples": samples}
+    res.update(replaced_fields(before))
+    return res
 
 
 def _engine_ids():
@@ -2031,6 +3382,11 @@ def op_set_render_settings(params):
     except MifOpError:
         _render_restore(snap)
         raise
+    # EVERY FIELD WRITTEN IS NAMED IN applied, READ BACK (2026-12-11, FOUND 2026-12-10): the output path and format were
+    # written - render_animation used them - while applied listed only resolution, percentage and samples, so the reply
+    # read as if the path had been ignored. engine, filePath, fileFormat, colorDepth, colorMode and filmTransparent too.
+    if engine:
+        applied["engine"] = sc.render.engine
 
     if resolved_path is not None:
         # Validated at the top. This op is where a bad path gets REMEMBERED and render_still is
@@ -2040,6 +3396,8 @@ def op_set_render_settings(params):
         # machine's folder (or, unsaved, lost its //). Blender resolves // itself at render time; the check above ran on
         # the resolved form, and the reply reports both.
         sc.render.filepath = str(out_path)
+        applied["filePath"] = sc.render.filepath
+        applied["filePathResolved"] = bpy.path.abspath(sc.render.filepath)
     fmt = take(params, "fileFormat", default=None, kind=str)
     # THE "BEFORE" IS THE SNAPSHOT, taken above every write. The first version of the colorDepth
     # rollback below read the "before" value AFTER this block had already changed it, so it
@@ -2062,6 +3420,7 @@ def op_set_render_settings(params):
                              "setting this call wrote was put back." % (fmt, bpy.app.version_string, exc))
         if took is not None and took != media_before:
             applied["mediaType"] = took
+        applied["fileFormat"] = img.file_format
     # COLOUR DEPTH, AND IT MUST BE WRITTEN AFTER file_format ABOVE. render_info has always
     # reported colorDepth and nothing could set it - an 8-bit normal map or HDR pass is
     # quantised, exists, and looks roughly right, which is the failure this repo is built
@@ -2094,6 +3453,7 @@ def op_set_render_settings(params):
                 "validates on assignment instead, so this is its own message. NOTHING was "
                 "changed - every setting this call wrote was put back."
                 % (depth, bad_fmt, exc))
+        applied["colorDepth"] = sc.render.image_settings.color_depth
     cm = take(params, "colorMode", default=None, kind=str)
     if cm:
         # VALIDATED BEFORE THE WRITE, and then the write is wrapped as well - this is the only enum
@@ -2121,8 +3481,10 @@ def op_set_render_settings(params):
                 "assignment, so this is its own message. NOTHING was changed - every setting "
                 "this call wrote was put back."
                 % (cm, bad_fmt, exc))
+        applied["colorMode"] = sc.render.image_settings.color_mode
     if want_film is not None:
         sc.render.film_transparent = want_film
+        applied["filmTransparent"] = bool(sc.render.film_transparent)
     if want_exposure is not None:
         sc.view_settings.exposure = want_exposure
         # READ BACK off the scene (1.5.4): applied was empty after an exposure-only call, so a write that landed read as
@@ -2271,6 +3633,104 @@ for sc in bpy.data.scenes:
 """
 
 
+# EEVEE'S SHADOW POOL, HEARD (1.5.6, L12846, FOUND 2026-12-05): on a 70-light scene Blender printed "Shadow buffer full,
+# may result in missing shadows" (2955 / 2048 pages) to stdout on nearly every render, and render_still answered ok -
+# while interior lights shone through a car body onto a wall and one patch read 72 or 88 between identical renders.
+# The line is printed by C code, so Python's sys.stdout never sees it: the process's own stdout (fd 1) is pointed at a
+# temp file for the render, read, written back to the real stdout so the console still shows it, and searched.
+_SHADOW_FULL = re.compile(r"shadow buffer full[^\r\n]*", re.IGNORECASE)
+# Blender 5.0.1 prints the counts with no unit, "(136 / 64)", so pagesUsed read null until 2026-12-14
+_PAGES = re.compile(r"(\d+)\s*/\s*(\d+)", re.IGNORECASE)
+
+
+def _c_fflush():
+    """Flush the C runtime's stdout buffer (printf from C), so a redirect catches what was printed before it ends."""
+    import ctypes                                            # noqa: PLC0415
+    for name in ("ucrtbase", "msvcrt", None):
+        try:
+            lib = ctypes.CDLL(name) if name else ctypes.CDLL(None)
+            lib.fflush(None)
+            return True
+        except (OSError, AttributeError, TypeError):
+            continue
+    return False
+
+
+class NativeStdout(object):
+    """Point fd 1 at a temp file for a block; .text is what was written there (C printf included), echoed to the real
+    stdout after. Any failure to redirect leaves stdout alone and .captured False - the render is never at risk."""
+
+    def __init__(self):
+        self.text, self.captured, self._saved, self._fh = "", False, None, None
+
+    def __enter__(self):
+        import sys                                           # noqa: PLC0415
+        try:
+            sys.stdout.flush()
+            _c_fflush()
+            self._fh = tempfile.TemporaryFile(mode="w+b")
+            self._saved = os.dup(1)
+            os.dup2(self._fh.fileno(), 1)
+            self.captured = True
+        except (OSError, ValueError, AttributeError):
+            self._close()
+        return self
+
+    def __exit__(self, *exc):
+        import sys                                           # noqa: PLC0415
+        if not self.captured:
+            return False
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
+        _c_fflush()
+        try:
+            os.dup2(self._saved, 1)
+        except OSError:
+            self.captured = False
+        try:
+            self._fh.seek(0)
+            raw = self._fh.read()
+            self.text = raw.decode("utf-8", "replace")
+            if raw:
+                os.write(1, raw)
+        except (OSError, ValueError):
+            pass
+        self._close()
+        return False
+
+    def _close(self):
+        for close in ((lambda: os.close(self._saved)) if self._saved is not None else None,
+                      (lambda: self._fh.close()) if self._fh is not None else None):
+            if close is not None:
+                try:
+                    close()
+                except OSError:
+                    pass
+        self._saved = self._fh = None
+
+
+def shadow_pool_warning(text, sc):
+    """A warning naming shadow_pool_size when the captured render output says EEVEE's shadow buffer was full, else
+    None: the count of such lines, the worst pages used against the pool, and the pool size the scene has."""
+    hits = _SHADOW_FULL.findall(text or "")
+    if not hits:
+        return None
+    worst = None
+    for line in hits:
+        m = _PAGES.search(line)
+        if m and (worst is None or int(m.group(1)) > worst[0]):
+            worst = (int(m.group(1)), int(m.group(2)))
+    pool = getattr(getattr(sc, "eevee", None), "shadow_pool_size", None)
+    return {"lines": len(hits), "pagesUsed": worst[0] if worst else None, "pagesInPool": worst[1] if worst else None,
+            "shadowPoolSize": pool,
+            "warning": ("EEVEE's shadow buffer was full (%s): shadows can be missing, so a light can shine through a "
+                        "solid onto what is behind it, and the result can change between identical renders. Raise "
+                        "eevee.shadow_pool_size (set_render_settings eevee {shadow_pool_size: ...}; it is %s) or cut the "
+                        "shadow-casting lights." % ("%d / %d pages" % worst if worst else hits[0].strip(), pool))}
+
+
 def sequencer_renders(sc):
     """True when the scene's render is its sequencer's picture, which needs no camera: post-processing's Sequencer on
     and a top-level strip that is not muted. MEASURED 2026-11-29 on 3.6.23, 4.2.17, 4.4.0, 5.0.1 and 5.2.1: a scene with
@@ -2283,8 +3743,98 @@ def sequencer_renders(sc):
     return any(not s.mute for s in strips)
 
 
+def _review_regions(path, regions, loaded=None):
+    """Use the saved display image, skipping transparent background pixels in each box."""
+    import numpy as np
+    sizes = []
+    if loaded is None:
+        rgba, w, h = _load_scaled(path, 2048, sizes)
+    else:
+        rgba, w, h = loaded
+        sizes.append((w, h))
+    rows = []
+    for name, _, _, _, slices in _region_rects(regions, w, h, sizes[0], "The still was rendered."):
+        crop = rgba[slices]
+        visible = crop[..., 3] > 0.5
+        rgb = crop[visible, :3]
+        row = {"name": name, "coverage": float(visible.mean()), "pixels": len(rgb), "warnings": []}
+        rows.append(row)
+        if not len(rgb):
+            row["warnings"].append("No opaque pixels in the selected region")
+            continue
+        y = _luma(rgb)
+        row.update(crushed=float((y < 0.005).mean()), clipped=float((rgb.max(axis=1) >= 0.995).mean()),
+                   histogram=np.histogram(np.clip(y, 0, 1), bins=16, range=(0, 1))[0].tolist())
+        if row["crushed"] > 0.15:
+            row["warnings"].append("Check shadow detail")
+        if row["clipped"] > 0.02:
+            row["warnings"].append("Check highlight or channel clipping")
+        if row["coverage"] < 0.1:
+            row["warnings"].append("Little visible coverage")
+    return rows
+
+
+def _asset_geometry(sc, options, region):
+    from .ops_lookdev import op_silhouette_stats
+    result = {"warnings": []}
+    try:
+        if options.get("groups"):
+            if region or sc.render.use_border or sequencer_renders(sc):
+                result["warnings"].append("Geometry review needs a full camera frame")
+                return result
+            stats = op_silhouette_stats({"groups": options["groups"], "resolution": 128}, review_edges=True)
+            result["groups"] = stats["groups"]
+            for row in stats["groups"]:
+                name = row["group"]
+                if name == options.get("ground"):
+                    if row["backgroundEdges"] >= 8:
+                        result["warnings"].append(name + ": check exposed ground boundary against background")
+                    continue
+                if not row["projectedPx"]:
+                    result["warnings"].append(name + ": missing from camera view")
+                elif row["occludedShare"] >= 0.3:
+                    result["warnings"].append(name + ": check foreground obstruction or camera placement")
+                if row["frameEdges"]:
+                    result["warnings"].append(name + ": touches " + ", ".join(row["frameEdges"]))
+    except Exception as exc:
+        result["warnings"].append("Geometry review unavailable: " + str(exc))
+    return result
+
+
+def _asset_image(out, result):
+    """Advisory only, including on a stale file or an unavailable decoder."""
+    out["reviewAsset"] = result
+    warnings = result["warnings"]
+    if not out["wroteFile"]:
+        warnings.append("No fresh file to analyse")
+        return
+    try:
+        import numpy as np
+        whole = _parse_regions([{"box": [0, 0, 1, 1]}], "")
+        pixels, w, h = _load_scaled(out["filePath"], 512)
+        row, = _review_regions(out["filePath"], whole, (pixels, w, h))
+        result["frame"] = row
+        warnings.extend(row["warnings"])
+        # Compare shifts against local contrast. Require repeated matches at two
+        # multiples of the period, with substantial variation halfway between.
+        y = _luma(pixels[..., :3])
+        for axis, label in enumerate(("vertical", "horizontal")):
+            a = np.moveaxis(y, axis, 0)
+            def error(k):
+                return float(np.mean(np.abs(a[k:] - a[:-k])))
+            for step in range(4, len(a) // 4 + 1):
+                if error(step) < 0.01 and error(step // 2) > 0.08 and error(2 * step) < 0.015:
+                    warnings.append("Check %s repetition every %d analysis pixels" % (label, step))
+                    result["analysisSize"] = [w, h]
+                    break
+    except Exception as exc:
+        warnings.append("Image review unavailable: " + str(exc))
+
+
 def op_render_still(params):
-    """Render the current frame to a file, and report whether a file actually appeared.
+    """Render the current frame and report whether a file actually appeared.
+
+    With writeStill false the frame stays in Render Result. There is no output path to check or file to preview.
 
     BLOCKS Blender for the whole render. Start with small resolution/samples; a heavy frame will
     exceed the addon's main-thread job timeout and read as a hung bridge.
@@ -2292,6 +3842,7 @@ def op_render_still(params):
     region [x0, y0, x1, y1] (0-1, origin bottom left) or regionPx (pixels, origin top left) renders only that box;
     crop (default true) writes the box alone. The scene's own border is put back after; the reply's region names the
     box in pixels.
+    reviewRegions [{name, box, units}] measures exposure and alpha coverage in top-left saved image boxes.
 
     camera (str) renders through that camera for this render only: scene.camera is put back after, a failed render
     included, and timeline markers bound to a camera are unbound for the render (they would switch it back). The reply's
@@ -2301,6 +3852,7 @@ def op_render_still(params):
     allowCpuFallback; every Cycles render's reply has `device` - the scene's device, the backend, the devices, rendersOn.
     """
     reject_unknown(params, _RENDER_KEYS, "render_still")
+    regions = _parse_regions(params.get("reviewRegions"), "NOTHING was rendered.", "reviewRegions")
     sc = bpy.context.scene
     # A NAMED CAMERA (1.5.2, FOUND in a user's error report: `camera` sent 15 times). Resolved before any write.
     cam_override = None
@@ -2322,28 +3874,28 @@ def op_render_still(params):
                          "with create_camera (makeActive defaults true) - or, to render the sequencer, add a strip "
                          "with post-processing's Sequencer on. NOTHING was rendered.")
 
-    # THE TARGET IS RESOLVED BEFORE ANYTHING IS WRITTEN. This used to assign sc.render.filepath and
-    # then check whether a path existed, so the settings _apply_common had already applied and the
-    # frame it had already stepped to were left behind by a refusal reading "NOTHING was rendered".
-    # True of the render and silent about the scene, which is the distinction the audit draws.
     out_path = take(params, "filePath", "output", default=None, kind=str)
-    target = bpy.path.abspath(str(out_path)) if out_path else bpy.path.abspath(sc.render.filepath)
-    if not target:
-        raise MifOpError("no output path is set - pass filePath, or set one with "
-                         "set_render_settings. NOTHING was rendered.")
+    write_still = take_bool(params, "writeStill", default=True)
+    # A Render Result alone has no output target, even when the scene has a default path.
+    target = None
+    if write_still:
+        target = bpy.path.abspath(str(out_path)) if out_path else bpy.path.abspath(sc.render.filepath)
+        if not target:
+            raise MifOpError("no output path is set - pass filePath, or set one with "
+                             "set_render_settings. NOTHING was rendered.")
 
-    check_output_path(out_path, target, "rendered")
+        check_output_path(out_path, target, "rendered")
 
-    # The directory too: it needs the target and the filesystem, nothing from the scene, and below
-    # the settings write it was refusing "NOTHING was rendered" with the render settings and the
-    # current frame already moved.
-    parent = os.path.dirname(target)
-    if parent and not os.path.isdir(parent):
-        try:
-            os.makedirs(parent, exist_ok=True)
-        except OSError as exc:
-            raise MifOpError("cannot create the output directory %s: %s. NOTHING was rendered."
-                             % (parent, exc))
+        # The directory too: it needs the target and the filesystem, nothing from the scene, and below
+        # the settings write it was refusing "NOTHING was rendered" with the render settings and the
+        # current frame already moved.
+        parent = os.path.dirname(target)
+        if parent and not os.path.isdir(parent):
+            try:
+                os.makedirs(parent, exist_ok=True)
+            except OSError as exc:
+                raise MifOpError("cannot create the output directory %s: %s. NOTHING was rendered."
+                                 % (parent, exc))
 
     # THE PREVIEW'S LIMITS ARE CHECKED BEFORE THE RENDER. They were read after it, so a bad previewMaxPx or
     # previewMaxBytes refused a call whose render had already run and written its file - ok:false for a success
@@ -2367,7 +3919,6 @@ def op_render_still(params):
     # rendered nothing.
     frame = take_float(params, "frame", default=None)
     frame_i = finite_int(frame, "frame") if frame is not None else None
-    write_still = take_bool(params, "writeStill", default=True)
     # A FRAME TO RENDER AT STEPS EVERY LIVE SIMULATION on the way (ops_common.simulation_guard).
     sim_reply = simulation_guard(params, [frame_i] if frame_i is not None else [], "render_still frame",
                                  tail="NOTHING was rendered, and the frame did not move.")
@@ -2394,26 +3945,27 @@ def op_render_still(params):
         raise
     if frame_i is not None:
         sc.frame_set(frame_i)
-    if out_path:
-        sc.render.filepath = target
-
-    # WHERE BLENDER SAYS IT WILL WRITE, asked rather than guessed. frame_path() applies the format
-    # extension, the frame numbering and any # padding in the path - all three of which make
-    # `target + file_extension` wrong, in both directions, for a path ending in a separator or
-    # carrying a # run. Kept as the first candidate with the guesses behind it.
     candidates = []
-    try:
-        fp = sc.render.frame_path(frame=sc.frame_current)
-        if fp:
-            candidates.append(fp)
-    except (AttributeError, TypeError, RuntimeError):
-        pass                      # older API or an unusual output path; the guesses still apply
-    candidates.append(target)
-    ext = sc.render.file_extension or ""
-    if ext and not target.lower().endswith(ext.lower()):
-        candidates.append(target + ext)
-    _seen = set()
-    candidates = [c for c in candidates if not (c in _seen or _seen.add(c))]
+    if write_still:
+        if out_path:
+            sc.render.filepath = target
+
+        # WHERE BLENDER SAYS IT WILL WRITE, asked rather than guessed. frame_path() applies the format
+        # extension, the frame numbering and any # padding in the path - all three of which make
+        # `target + file_extension` wrong, in both directions, for a path ending in a separator or
+        # carrying a # run. Kept as the first candidate with the guesses behind it.
+        try:
+            fp = sc.render.frame_path(frame=sc.frame_current)
+            if fp:
+                candidates.append(fp)
+        except (AttributeError, TypeError, RuntimeError):
+            pass                      # older API or an unusual output path; the guesses still apply
+        candidates.append(target)
+        ext = sc.render.file_extension or ""
+        if ext and not target.lower().endswith(ext.lower()):
+            candidates.append(target + ext)
+        _seen = set()
+        candidates = [c for c in candidates if not (c in _seen or _seen.add(c))]
 
     # EVERY CANDIDATE IS STAT'D BEFORE THE RENDER, not just `target`. The previous version captured
     # before_size for `target` alone and then tested `cand != target or st != before_size` - and
@@ -2447,6 +3999,8 @@ def op_render_still(params):
             cam_reply = {"camera": cam_override.name, "sceneCamera": scene_cam, "markersUnbound": unbound}
         if review["castThreshold"] is not None:
             cast_reply = cast_check(sc, review["castThreshold"])
+        asset = (_asset_geometry(sc, params["reviewAsset"], region)
+                 if params.get("reviewAsset") is not None else None)
         review_reply = review_apply(sc, review, review_undo)
     except Exception:
         review_restore(review_undo)
@@ -2458,8 +4012,13 @@ def op_render_still(params):
     device_state = cycles_device_state(sc) if "CYCLES" in render_engine else None
     settled = _settle_first_render(sc, render_engine)
     t0 = time.time()
+    heard = NativeStdout() if "EEVEE" in render_engine else None
     try:
-        bpy.ops.render.render(write_still=write_still)
+        if heard is not None:
+            with heard:
+                bpy.ops.render.render(write_still=write_still)
+        else:
+            bpy.ops.render.render(write_still=write_still)
     except Exception:
         _restore_still_settings(sc, still_before)
         raise
@@ -2496,7 +4055,9 @@ def op_render_still(params):
     # want_image, max_px and max_bytes were read and refused BEFORE the render - see the note there. Reading
     # returnImage again here would find it already taken and silently hand back no preview.
     if want_image:
-        if wrote and size > 0 and stale is False:
+        if not write_still:
+            result_preview = {"image": None, "imageError": "returnImage needs a file. Set writeStill to true."}
+        elif wrote and size > 0 and stale is False:
             result_preview = _encode_preview(wrote, max_px, max_bytes)
         else:
             # ASKED FOR AND NOT DELIVERABLE, said plainly. Silence here would read as "the render
@@ -2542,6 +4103,16 @@ def op_render_still(params):
     for k, v in result_preview.items():
         out.setdefault(k, v)
     out.update(sim_reply)
+    if asset is not None:
+        _asset_image(out, asset)
+    if regions:
+        if out["wroteFile"]:
+            try:
+                out["reviewRegions"] = _review_regions(wrote, regions)
+            except (RuntimeError, ValueError, OSError, MifOpError) as exc:
+                out["reviewRegionsError"] = str(exc)
+        else:
+            out["reviewRegionsError"] = "No fresh file to analyse"
     if region is not None:
         out["region"] = dict(region["pixels"], crop=region["crop"], border=[round(v, 6) for v in region["border"]],
                              sceneBorderRestored=True)
@@ -2563,6 +4134,13 @@ def op_render_still(params):
         out["review"] = dict(review_reply, sceneRestored=review_failed == 0)
     if cast_reply is not None:
         out["castCheck"] = cast_reply
+    if heard is not None:
+        shadow = shadow_pool_warning(heard.text, sc)
+        if shadow is not None:
+            out["shadowPool"] = shadow
+            out.setdefault("warnings", []).append(shadow["warning"])
+        elif not heard.captured:
+            out["shadowPoolNote"] = "Blender's console output could not be read here, so a full shadow buffer is unknown"
     # THE THREAD MODE (FOUND 2026-11-18): previews at 75 s each took 16 s with render threads FIXED 8 on a machine other
     # sessions were rendering on - AUTO takes every core and competes. Named so a slow render says where to look.
     out["threads"] = {"mode": sc.render.threads_mode, "count": int(sc.render.threads)}
@@ -2570,7 +4148,9 @@ def op_render_still(params):
         out["threadNote"] = ("render threads are AUTO (every core). On a machine other renders share, set_render_settings "
                              "render {threads_mode: 'FIXED', threads: N} measured about 4x faster (75 s -> 16 s a "
                              "preview, 2026-11-18); preview: true takes Bevel and AO nodes out for a draft.")
-    if result_preview:
+    if not write_still:
+        out["sizeNote"] = "writeStill is false. No still file was requested or checked."
+    if result_preview and write_still:
         out["previewNote"] = (
             "image is a compact base64 PNG preview, not the artifact. It is downscaled to "
             "previewMaxPx and omitted before base64 encoding when its PNG exceeds previewMaxBytes. "
@@ -2786,7 +4366,7 @@ def op_render_info(params):
 # typo would render the wrong scene and report success against paths taken from the right one,
 # which is the exact failure the missing output override exists to prevent.
 _ANIM_KEYS = {"frameStart", "frameEnd", "start", "end", "frameStep", "step", "scene", "gpu", "gpuBackend", "memoryLimitGB",
-              "region", "regionPx", "crop"}
+              "region", "regionPx", "crop", "listOverwritten"}
 _GPU_BACKENDS = ("OPTIX", "CUDA", "HIP", "METAL", "ONEAPI")
 
 # THE GPU, ASKED FOR BY NAME (2026-09-13). The spawned Blender starts with the user's preferences, where Cycles
@@ -2924,6 +4504,84 @@ def _out_of_process_sim_rows(sc, start):
     return rows
 
 
+def _overwritten_summary(before, full):
+    """{count, first, last, paths} of the output files that existed before the render (before: {path: mtime or
+    None}); paths is the whole sorted list only when full, else None."""
+    hit = sorted(p for p, m in before.items() if m is not None)
+    return {"count": len(hit), "first": hit[0] if hit else None, "last": hit[-1] if hit else None,
+            "paths": hit if full else None}
+
+
+# RESUME WITHOUT A BRIDGE (2026-12-11, audit): a frame-range render stopped half way was resumed by hand - the bridge was
+# not running, so render_animation had nothing to call, and the headless command it spawns had to be rebuilt from memory.
+# Each job now writes <jobId>_resume.py beside its frames: plain Python (no Blender, no bridge) that finds the first
+# frame not on disk and runs the same command from there. A movie container has no frames to count, so it gets none.
+_RESUME_SCRIPT = '''"""Resume render_animation job @@JOB@@ where its frames stop - no Blender session or bridge needed.
+
+    python "@@SELF@@"            render from the first frame not on disk to the end
+    python "@@SELF@@" --dry-run  print what it would run
+    python "@@SELF@@" --from N   start at frame N (re-render a frame the stop may have cut short)
+"""
+import os
+import subprocess
+import sys
+
+ARGV = @@ARGV@@
+FRAMES = @@FRAMES@@
+PATHS = @@PATHS@@
+LOG = @@LOG@@
+
+
+def first_missing():
+    for f, p in zip(FRAMES, PATHS):
+        if not os.path.isfile(p) or os.path.getsize(p) == 0:
+            return f
+    return None
+
+
+def main(args):
+    start = int(args[args.index("--from") + 1]) if "--from" in args else first_missing()
+    if start is None:
+        print("every frame of %d..%d is on disk - nothing to resume" % (FRAMES[0], FRAMES[-1]))
+        return 0
+    argv = list(ARGV)
+    argv[argv.index("-s") + 1] = str(start)
+    print("resume from frame %d of %d..%d:" % (start, FRAMES[0], FRAMES[-1]))
+    print(subprocess.list2cmdline(argv))
+    if "--dry-run" in args:
+        return 0
+    with open(LOG, "ab") as fh:
+        return subprocess.call(argv, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                               cwd=os.path.dirname(LOG))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+'''
+
+
+def _write_resume_script(job_id, outdir, argv, frames, paths, container):
+    """Write <jobId>_resume.py; the reply's resume block, or why there is none. Never raises: the render is running."""
+    if container:
+        return {"script": None, "reason": "a movie container is one file whose frames cannot be counted from outside, "
+                                          "so there is no frame to resume from - render frames, then encode"}
+    path = os.path.join(outdir, "%s_resume.py" % job_id)
+    text = (_RESUME_SCRIPT.replace("@@JOB@@", job_id).replace("@@SELF@@", path.replace("\\", "/"))
+            .replace("@@ARGV@@", repr(list(argv))).replace("@@FRAMES@@", repr(list(frames)))
+            .replace("@@PATHS@@", repr(list(paths))).replace("@@LOG@@", repr(os.path.join(outdir, "%s_resume.log" % job_id))))
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except OSError as exc:
+        return {"script": None, "reason": "could not write %s (%s)" % (path, exc)}
+    return {"script": path, "run": 'python "%s"' % path,
+            "note": "plain Python, no Blender session or bridge: renders from the first frame not on disk with this "
+                    "job's own command (--dry-run prints it, --from N starts at N)"}
+
+
+_ANIM_MAX_FRAMES = 100000
+
+
 def op_render_animation(params):
     """Render a frame RANGE out of process, and return immediately with a job to poll.
 
@@ -2979,6 +4637,7 @@ def op_render_animation(params):
     when none is free. It starts with no console window (CREATE_NO_WINDOW on Windows).
     """
     reject_unknown(params, _ANIM_KEYS, "render_animation")
+    list_over = take_bool(params, "listOverwritten", default=False)
     mem_gb = params.get("memoryLimitGB")
     if mem_gb is not None and (isinstance(mem_gb, bool) or not isinstance(mem_gb, (int, float))
                                or not math.isfinite(mem_gb) or mem_gb < 0):
@@ -3063,6 +4722,14 @@ def op_render_animation(params):
         raise MifOpError("frameEnd %d is before frameStart %d - that range renders nothing. "
                          "NOTHING was started." % (end, start))
 
+    # THE FRAME COUNT IS CAPPED BEFORE ANY LIST IS BUILT (1.5.6 audit, FOUND 2026-12-11): every frame and its output
+    # path are listed and stat'ed below, so a frameEnd of 1,000,000 spent minutes and memory inside the Blender session
+    # before a single frame rendered. Counted by arithmetic first.
+    count = (end - start) // step + 1
+    if count > _ANIM_MAX_FRAMES:
+        raise MifOpError("frameStart %d to frameEnd %d step %d is %d frames; one render_animation job takes at most %d. "
+                         "Split the range into jobs, or raise frameStep. NOTHING was started."
+                         % (start, end, step, count, _ANIM_MAX_FRAMES))
     # THE OUTPUT DIRECTORY IS CHECKED BY WRITING TO IT, not by asking os.access. On Windows access()
     # reports the DACL and not the effective permission, so it says yes for directories a write then
     # fails on. Minutes of render are the thing being protected here; one probe file is cheap.
@@ -3137,6 +4804,7 @@ def op_render_animation(params):
         "frames": frames, "before": before, "started": started, "blend": blend,
         "container": container, "argv": argv,
     }
+    resume = _write_resume_script(job_id, outdir, argv, frames, paths, container)
 
     # render_info's OTHER diagnoses are carried as warnings rather than refusals. A black render is
     # not the same failure as a render that cannot run, and refusing on "no world" would block the
@@ -3193,8 +4861,11 @@ def op_render_animation(params):
         # STATED, not implied. For a movie container there is one file and the frames inside it
         # cannot be counted from outside, so render_status will never report per-frame progress.
         "framesVerifiable": not container,
-        "existingFramesOverwritten": sorted(p for p, m in before.items() if m is not None),
+        # A COUNT, NOT A LIST (2026-12-11, FOUND 2026-12-06): re-rendering a 90-frame range listed all 90 paths, ~13k
+        # characters of reply. The count with the first and last path; every path only with listOverwritten.
+        "existingFramesOverwritten": _overwritten_summary(before, list_over),
         "log": log_path,
+        "resume": resume,
         "unbakedSimulations": sims or None,
         "region": (dict(region["pixels"], crop=region["crop"], border=[round(v, 6) for v in region["border"]],
                         setIn="the child process only") if region is not None else None),
@@ -3245,8 +4916,10 @@ def op_render_status(params):
 
     job = _JOBS.get(job_id)
     if job is None:
+        # ok:false (1.5.6, audit A-15): it answered ok:true beside an error. Failure is the presence of an error; the
+        # unknownJob flag still says this is not "unfinished".
         return {
-            "ok": True,
+            "ok": False,
             "unknownJob": True,
             "jobId": job_id,
             "knownJobs": sorted(_JOBS),
@@ -4573,7 +6246,8 @@ def op_map_review_marks(params):
     cam = get_object(take(params, "camera", required=True, kind=str))
     if cam.type != "CAMERA":
         raise MifOpError("'%s' is a %s, not a CAMERA. %s" % (cam.name, cam.type, tail))
-    col = finite_floats(list(params.get("color", [1.0, 0.0, 0.0])), "color")
+    from .ops_common import rgb3   # noqa: PLC0415 - RGBA read, alpha dropped and said in inputNotes
+    col = rgb3(params.get("color"), "color", tail, default=(1.0, 0.0, 0.0), lo=None, hi=None)
     tol = take_float(params, "tolerance", default=0.15)
     stride = take_int(params, "stride", default=1)
     margin = take_int(params, "margin", default=8)
@@ -5224,6 +6898,8 @@ def op_warp_to_reference(params):
 
 OPS = {
     "solve_camera_from_reference": op_solve_camera_from_reference,
+    "reference_sheet": op_reference_sheet,
+    "clay_gate_sheet": op_clay_gate_sheet,
     "set_stereo": op_set_stereo,
     "preview_garment": op_preview_garment,
     "set_render_settings": op_set_render_settings,

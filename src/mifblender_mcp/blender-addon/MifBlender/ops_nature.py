@@ -15,9 +15,9 @@ to the material. Tried and removed, each for reading false at some seed: round s
 (thumbprints, stamps), a V crack across a boulder (a mouth), an equal grid of joints (a brick wall), large facet planes
 across a cliff face (they cut every block back to one plane).
 
-The field is sampled on a grid in a narrow band round the surface and meshed by surface nets, the vertices are
-stepped back onto the field, and the mesh is reduced to the triangle budget by Blender's own collapse decimation, which
-keeps triangles on the edges and ledges and spends few on flat faces.
+The field is sampled on a grid in a narrow band round the surface and meshed by surface nets. A boulder's vertices
+step back onto the field. Layered rocks retain the grid's edge crossings to keep adjacent sheets separate. Blender's
+collapse decimation keeps triangles on the edges and ledges and spends few on flat faces.
 
 GROUND COVER IS REAL GEOMETRY (build_plant): a grass tuft is tapered, creased blades leaning out more the further
 from the center they rise; a fern is arching fronds with paired pinnae, longest a third of the way up; a broadleaf plant
@@ -45,14 +45,14 @@ except ImportError:                     # pragma: no cover - every Blender 3.6-5
 
 from .ops_common import remove_objects, MifOpError, finite_float, reject_unknown, take, take_bool, take_float, take_int
 from .ops_create import _created, _link_new, _place, _place_values, _resolve_collection
-from .ops_mesh import op_create_collision_hull, op_uv_unwrap, uv_degeneracy
+from .ops_mesh import _bvh_crossing_pairs, op_create_collision_hull, op_uv_unwrap, uv_degeneracy
 from .ops_tree import _materials as _tree_materials, _outline_leaf, _tube, bake_card_material, game_lods
 
 # MODULE-LEVEL AND PLAIN LITERALS: parity_check.py resolves an accepted-key expression statically.
 BUILD_ROCK_PARAMS = (
     "name", "kind", "seed", "size", "triangles", "sink", "weathering", "strata", "stoneColor", "stoneColor2",
     "moss", "collision", "location", "rotation", "collection", "noiseAmplitude", "noiseFrequency", "output",
-    "triangleBudget", "bake", "textureFolder", "textureSize", "lods",
+    "triangleBudget", "bake", "textureFolder", "textureSize", "lods", "exportPreset",
 )
 
 _ROCK_NOTES = {
@@ -96,7 +96,7 @@ _ROCK_OUTPUTS = ("geometry", "gameReady")
 _ROCK_BAKE = {"boulder": False, "slab": False, "cliff": True}
 _ROCK_BAKE_TYPES = ("BASE_COLOR", "NORMAL", "ROUGHNESS")
 _ROCK_DEFAULT_LODS = (0.5, 0.25)
-_ROCK_GAME_KEYS = ("triangleBudget", "bake", "textureFolder", "textureSize", "lods")
+_ROCK_GAME_KEYS = ("triangleBudget", "bake", "textureFolder", "textureSize", "lods", "exportPreset")
 # Per kind: the default size in cm [length, width, height], the triangle budget, the sink as a share of the height,
 # and whether strata show. The budgets sit in the large-mesh range a Nanite rock is built at; pass triangles for less.
 _ROCK_DEFAULTS = {
@@ -779,7 +779,7 @@ def _unambiguous(F, cell, passes=64):
     180x120x90 cm, 2 such edges; seed 23 at 2,500 and 90x80x60, 1; seed 1 at 8,000 as a 200x150x40 slab, 52 - each one
     already in surface nets' own output, before the decimation. One outside corner of each ambiguous face moves just
     inside, a millionth of a cell past zero, which moves the surface by less than that corner's distance to it; the
-    vertices are stepped back onto the field afterward anyway.
+    resulting sign pattern also keeps the layers separate during meshing.
 
     ALWAYS OUTSIDE TO INSIDE, the outside corner nearest the surface (smallest F). Flipping whichever corner was
     nearest, either way, oscillated - a cell's fix undid a face's - and did not settle within 8 passes in a seed sweep.
@@ -841,7 +841,11 @@ def _unambiguous(F, cell, passes=64):
 
 
 def _project(field, verts, cell, steps=1):
-    """Newton steps onto the field's zero set along its gradient (forward differences), each clamped to a cell."""
+    """Newton steps toward a boulder's zero set. On a slab or cliff the gradient sample can be on the
+    far side of a thin layer. A step of up to 0.75 cell then swaps the two sheets. Keep the mean of
+    the grid edge crossings in each cell there, including the signs corrected by _unambiguous."""
+    if field.kind in ("slab", "cliff"):
+        return verts
     eps = cell * 0.3
     for _ in range(steps):
         f = field.eval(verts)
@@ -873,6 +877,28 @@ def _decimate(mesh, target):
         remove_objects([tmp])
     bpy.data.meshes.remove(mesh)
     return reduced
+
+
+def _untangle_rock(mesh):
+    """Ease only faces pushed through a nearby layer by collapse. Recheck each pass since moving
+    one triangle moves its neighbors too. Keep every edge and vertex, and stop on a clean mesh."""
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        for step in range(13):
+            pairs = _bvh_crossing_pairs(bm, want_list=True)
+            if not pairs:
+                if step:
+                    bm.to_mesh(mesh)
+                    mesh.update()
+                return
+            if step == 12:
+                raise MifOpError("build_rock could not separate %d crossing face pairs after reduction." % len(pairs))
+            affected = {v for pair in pairs for i in pair for v in bm.faces[i].verts}
+            bmesh.ops.smooth_vert(bm, verts=sorted(affected, key=lambda v: v.index), factor=0.5,
+                                  use_axis_x=True, use_axis_y=True, use_axis_z=True)
+    finally:
+        bm.free()
 
 
 def _drop_crumbs(verts, quads):
@@ -1156,15 +1182,9 @@ def _rock_material(name, color, color2, moss, strata):
 
 
 def _color3(params, key, default):
-    v = params.get(key)
-    if v is None:
-        return tuple(default)
-    if not isinstance(v, (list, tuple)) or len(v) != 3:
-        raise MifOpError("'%s' takes [r, g, b] (linear, 0-1), got %r. NOTHING was created." % (key, v))
-    for c in v:
-        if isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(c) or not 0.0 <= c <= 1.0:
-            raise MifOpError("'%s' components must be numbers from 0 to 1, got %r. NOTHING was created." % (key, v))
-    return tuple(float(c) for c in v)
+    # [r, g, b] or RGBA: a fourth number (alpha) is dropped and the reply's inputNotes say so (ops_common.rgb3)
+    from .ops_common import rgb3   # noqa: PLC0415
+    return tuple(rgb3(params.get(key), "'%s'" % key, "NOTHING was created.", default=default))
 
 
 def _check_name(params, default, want_hull):
@@ -1320,7 +1340,10 @@ def _rock_game_plan(params, output, kind, name, size, triangles):
     """output gameReady's own values, every one checked before anything is made. Returns the plan _rock_game_ready
     builds from."""
     from .ops_mesh import _CONV_TRIS, _conv_size_class                   # noqa: PLC0415
-    bake = take_bool(params, "bake", default=_ROCK_BAKE[kind])
+    preset = take(params, "exportPreset", default=None, kind=str)
+    bake = take_bool(params, "bake", default=True if preset else _ROCK_BAKE[kind])
+    if preset is not None and (preset != "baked" or not bake):
+        raise MifOpError("exportPreset baked needs bake true and textureFolder. NOTHING was created.")
     size_class = _conv_size_class(max(size))
     if params.get("triangleBudget") is None:
         budget = _CONV_TRIS[size_class][1]
@@ -1591,6 +1614,12 @@ def op_build_rock(params):
     mesh.from_pydata(verts.tolist(), [], quads.tolist())
     mesh.update()
     mesh = _decimate(mesh, triangles)
+    if kind in ("slab", "cliff"):
+        try:
+            _untangle_rock(mesh)
+        except Exception:
+            bpy.data.meshes.remove(mesh)
+            raise
     n = len(mesh.vertices)
     fv = np.empty(n * 3)
     mesh.vertices.foreach_get("co", fv)
@@ -1618,6 +1647,13 @@ def op_build_rock(params):
     mesh.materials.append(mat)
     uv_note = _world_uvs(obj)
     folds_eased = _ease_folds(mesh, "UVMap") if uv_note is None else 0
+    # Both cleanup passes can move a vertex after the reduction check.
+    if kind in ("slab", "cliff") and (slivers_cleared or folds_eased):
+        try:
+            _untangle_rock(mesh)
+        except Exception:
+            _remove_rock(obj)
+            raise
 
     hull, hull_note = None, None
     if want_hull:
@@ -1661,7 +1697,7 @@ def op_build_rock(params):
 BUILD_PLANT_PARAMS = (
     "name", "kind", "seed", "height", "width", "count", "bare", "weeds", "weedMix", "flowers", "length", "ends", "shag",
     "leafLength", "leafColor", "leafColor2", "location", "rotation", "collection", "output", "textureFolder",
-    "textureSize", "slices", "lods",
+    "textureSize", "slices", "lods", "bark",
 )
 
 _PLANT_NOTES = {
@@ -1733,7 +1769,8 @@ _PLANT_DEFAULTS = {
 class _Geo:
     """Triangles accumulated with their per-corner UV and color and a material index each."""
 
-    def __init__(self):
+    def __init__(self, bark_tile=None):
+        self.bark_tile = bark_tile
         self.verts, self.tris, self.uv, self.col, self.mat = [], [], [], [], []
 
     def add(self, verts, tris, uv, col, mat):
@@ -2021,7 +2058,18 @@ def _plant_bush(geo, rng, H, Wd, count):
         uv = [((j % sides) / sides, i / (m - 1)) for i in range(m) for j in range(sides)]
         phase = rng.random()
         col = [(0.5, 0.15 + 0.35 * i / (m - 1), phase, 1.0) for i in range(m) for _ in range(sides)]
-        geo.add(np.array(rings), tris, uv, col, 0)
+        if geo.bark_tile is not None:
+            # Split the seam per loop without changing the stem topology.
+            circumference = 2 * math.pi * rad[0]
+            wraps = max(1, round(circumference / geo.bark_tile))
+            along = np.r_[0., np.cumsum(np.linalg.norm(np.diff(spine, axis=0), axis=1))] * wraps / circumference
+            loops = np.asarray(tris).ravel()
+            around = loops % sides
+            around = np.where((around == 0) & ((np.arange(len(loops)) // 6) % sides == sides-1), sides, around)
+            geo.add_bulk(rings, np.asarray(tris), np.column_stack([around * wraps / sides, along[loops // sides]]),
+                         np.asarray(col)[loops], 0)
+        else:
+            geo.add(np.array(rings), tris, uv, col, 0)
     # leaves: on the outer twigs, more of them the nearer a tip, on every node down to the skirt
     segs = [i for i in range(n) if parent[i] >= 0 and order[i] <= 4]
     weights = np.array([1.0 / (1.0 + 0.5 * order[i]) for i in segs])
@@ -2733,7 +2781,8 @@ def _hedge_tubes(geo, tubes, shape):
     """The stems as 5- and 3-sided tubes (ops_tree's, so bark tiles at the trees' scale), slot 0. Vertex alpha is how
     open each corner lies, from its depth under the clipped face."""
     for pts, radii, sides, w0, w1, phase in tubes:
-        verts, quads, quad_uv, quad_col, tris, tri_uv, tri_col = _tube(pts, radii, sides, None, 0.0, w0, w1, phase)
+        verts, quads, quad_uv, quad_col, tris, tri_uv, tri_col = _tube(
+            pts, radii, sides, None, 0.0, w0, w1, phase, **({"tile": geo.bark_tile} if geo.bark_tile is not None else {}))
         split = np.array((0, 1, 2, 0, 2, 3))
         # each quad as two triangles, in the corner order of `split`, so the per-corner UVs and colors follow
         all_tris = np.concatenate((quads[:, split].reshape(-1, 3), tris))
@@ -3152,6 +3201,8 @@ def op_build_plant(params):
     reject_unknown(params, BUILD_PLANT_PARAMS, "build_plant", _PLANT_NOTES)
     started = time.perf_counter()
     kind = take(params, "kind", default="grass", kind=str)
+    from .ops_material import _bark_options
+    bark = _bark_options(params, kind in ("bush", "hedge"))
     if kind not in _PLANT_KINDS:
         raise MifOpError("kind must be one of %s, got '%s'. NOTHING was created." % (", ".join(_PLANT_KINDS), kind))
     cfg = _PLANT_DEFAULTS[kind]
@@ -3269,7 +3320,7 @@ def op_build_plant(params):
         raise MifOpError("this Blender's Python has no numpy, which build_plant builds with. NOTHING was created.")
 
     rng = random.Random(seed)
-    geo = _Geo()
+    geo = _Geo(bark["barkTileMeters"] if bark else None)
     H, Wd = height / 100.0, width / 100.0
     # the weeds' slots after the blades', in a fixed order: each weed of the mix with a share, then the flowers
     weed_slots = {}
@@ -3326,7 +3377,7 @@ def op_build_plant(params):
         _place(obj, placed)
     # THE SAME MATERIALS build_tree makes, so a plant previews the way a tree's leaves do
     bark_color = tuple(0.5 * a + 0.1 for a in (0.3, 0.2, 0.12))
-    bark_m, leaf_m = _tree_materials(obj.name, bark_color, color, color2)
+    bark_m, leaf_m = _tree_materials(obj.name, bark_color, color, color2, bark)
     if two_slots:
         mesh.materials.append(bark_m)
     else:
@@ -3346,6 +3397,8 @@ def op_build_plant(params):
         mesh.materials.append(lm)
 
     out = _created(obj, coll, "MESH", "build_plant", name)
+    if bark:
+        out["bark"] = bark
     n_bark = int(np.count_nonzero(mats == 0)) if two_slots else 0
     out.update({
         "kind": kind, "seed": seed, "count": count,

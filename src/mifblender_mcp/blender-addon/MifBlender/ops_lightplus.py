@@ -1600,7 +1600,7 @@ def op_world_hdri_adjust(params):
 
 # ================================================================================================ world_fog_volume
 
-WORLD_FOG_VOLUME_PARAMS = ("world", "density", "color", "anisotropy", "absorptionColor", "clear")
+WORLD_FOG_VOLUME_PARAMS = ("world", "density", "color", "anisotropy", "absorptionColor", "clear", "densityField")
 
 
 def _fog_state(world):
@@ -1619,7 +1619,119 @@ def _fog_state(world):
                    "color": _r(list(n.inputs["Color"].default_value)[:3]),
                    "anisotropy": round(float(n.inputs["Anisotropy"].default_value), 6),
                    "absorptionColor": _r(list(n.inputs["Absorption Color"].default_value)[:3])})
+        from .ops_world import fog_field_state                 # noqa: PLC0415
+        st["densityField"] = fog_field_state(tree) if n.label == _FOG else None
     return st
+
+
+_FIELD_KEYS = {"heightFalloff": ("from", "to"), "noise": ("scale", "stretch", "strength")}
+
+
+def _parse_density_field(params, tail):
+    """densityField {heightFalloff: {from, to}, noise: {scale, stretch [x, y, z], strength}} checked before a write
+    (L12893). heightFalloff: full density at or below `from` (world z), none at or above `to`, linear between.
+    noise: a Noise Texture at `scale` over world position divided by `stretch` per axis (default [1, 1, 1]: a stretch
+    of 10 on x draws features ten times as long along x), scaling the density between 1 - strength and 1 + strength
+    (default 0.5, 0 to 1), so the mean density stays the one given."""
+    raw = params.get("densityField")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not raw:
+        raise MifOpError("densityField is {heightFalloff: {from, to}, noise: {scale, stretch, strength}} with at least "
+                         "one of the two, not %r. %s" % (raw, tail))
+    bad = sorted(set(raw) - set(_FIELD_KEYS))
+    if bad:
+        raise MifOpError("densityField takes heightFalloff and noise, not %s. %s" % (", ".join(bad), tail))
+    out = {}
+    for key, allowed in _FIELD_KEYS.items():
+        sub = raw.get(key)
+        if sub is None:
+            continue
+        if not isinstance(sub, dict):
+            raise MifOpError("densityField.%s is an object of %s, not %r. %s" % (key, ", ".join(allowed), sub, tail))
+        extra = sorted(set(sub) - set(allowed))
+        if extra:
+            raise MifOpError("densityField.%s takes %s, not %s. %s" % (key, ", ".join(allowed), ", ".join(extra),
+                                                                       tail))
+        out[key] = sub
+    hf = out.get("heightFalloff")
+    if hf is not None:
+        if hf.get("from") is None or hf.get("to") is None:
+            raise MifOpError("densityField.heightFalloff needs from and to (world z: full density at from, none at "
+                             "to). %s" % tail)
+        a, b = finite_floats([hf["from"], hf["to"]], "densityField.heightFalloff")
+        if a == b:
+            raise MifOpError("densityField.heightFalloff from and to are both %g - the fall needs a height. %s"
+                             % (a, tail))
+        out["heightFalloff"] = {"from": a, "to": b}
+    nz = out.get("noise")
+    if nz is not None:
+        scale = nz.get("scale", 1.0)
+        stretch = nz.get("stretch", [1.0, 1.0, 1.0])
+        strength = nz.get("strength", 0.5)
+        if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not (math.isfinite(scale) and scale > 0):
+            raise MifOpError("densityField.noise.scale is above 0, not %r. %s" % (scale, tail))
+        if (not isinstance(stretch, (list, tuple)) or len(stretch) != 3
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(v) and v > 0)
+                       for v in stretch)):
+            raise MifOpError("densityField.noise.stretch is [x, y, z], each above 0, not %r. %s" % (stretch, tail))
+        if (isinstance(strength, bool) or not isinstance(strength, (int, float))
+                or not (math.isfinite(strength) and 0.0 <= strength <= 1.0)):
+            raise MifOpError("densityField.noise.strength is 0 to 1, not %r. %s" % (strength, tail))
+        out["noise"] = {"scale": float(scale), "stretch": [float(v) for v in stretch], "strength": float(strength)}
+    return out
+
+
+def _build_density_field(tree, pv, density, field):
+    """The density field's nodes, labelled _FOG so clear takes them, named per ops_world.FOG_FIELD_NODES so world_info
+    reads them back: density x the height factor x the noise factor into the Principled Volume's Density."""
+    from .ops_world import FOG_FIELD_NODES as NAMES             # noqa: PLC0415
+    x, y = pv.location[0], pv.location[1]
+    geo = _node(tree, "ShaderNodeNewGeometry", _FOG, (x - 1100, y))
+    factors = []
+    hf = field.get("heightFalloff")
+    if hf is not None:
+        sep = _node(tree, "ShaderNodeSeparateXYZ", _FOG, (x - 900, y + 150))
+        tree.links.new(geo.outputs["Position"], sep.inputs[0])
+        h = _node(tree, "ShaderNodeMapRange", _FOG, (x - 700, y + 150))
+        h.name = NAMES["height"]
+        h.clamp = True
+        h.inputs["From Min"].default_value = hf["from"]
+        h.inputs["From Max"].default_value = hf["to"]
+        h.inputs["To Min"].default_value = 1.0
+        h.inputs["To Max"].default_value = 0.0
+        tree.links.new(sep.outputs["Z"], h.inputs["Value"])
+        factors.append(h.outputs["Result"])
+    nz = field.get("noise")
+    if nz is not None:
+        mp = _node(tree, "ShaderNodeMapping", _FOG, (x - 900, y - 150))
+        mp.name = NAMES["stretch"]
+        mp.inputs["Scale"].default_value = tuple(1.0 / v for v in nz["stretch"])
+        tree.links.new(geo.outputs["Position"], mp.inputs["Vector"])
+        tx = _node(tree, "ShaderNodeTexNoise", _FOG, (x - 700, y - 150))
+        tx.name = NAMES["noise"]
+        tx.inputs["Scale"].default_value = nz["scale"]
+        tree.links.new(mp.outputs["Vector"], tx.inputs["Vector"])
+        st = _node(tree, "ShaderNodeMapRange", _FOG, (x - 500, y - 150))
+        st.name = NAMES["strength"]
+        st.clamp = True
+        st.inputs["From Min"].default_value = 0.0
+        st.inputs["From Max"].default_value = 1.0
+        st.inputs["To Min"].default_value = 1.0 - nz["strength"]
+        st.inputs["To Max"].default_value = 1.0 + nz["strength"]
+        tree.links.new(tx.outputs["Fac"], st.inputs["Value"])
+        factors.append(st.outputs["Result"])
+    prev = None
+    for i, f in enumerate(factors):
+        m = _node(tree, "ShaderNodeMath", _FOG, (x - 300, y - 100 * i))
+        m.operation = "MULTIPLY"
+        if prev is None:
+            m.inputs[0].default_value = density
+        else:
+            tree.links.new(prev, m.inputs[0])
+        tree.links.new(f, m.inputs[1])
+        prev = m.outputs[0]
+    tree.links.new(prev, pv.inputs["Density"])
 
 
 def op_world_fog_volume(params):
@@ -1632,6 +1744,12 @@ def op_world_fog_volume(params):
       color [r, g, b]           the scattering colour, default white
       anisotropy (float)        -1 (back) to 1 (forward scattering), default 0
       absorptionColor [r, g, b] default black
+      densityField {heightFalloff: {from, to}, noise: {scale, stretch [x, y, z], strength}}
+                                (1.5.6, L12893) density varies through space: full at or below world z `from`, none at
+                                or above `to`; a Noise Texture over position / stretch scales it 1 - strength to
+                                1 + strength. Built in this call, labelled as the fog, read back in fog.densityField
+                                (and world_info's volume). Measured on 5.0.1: EEVEE evaluates a world volume's density
+                                per position
       clear (bool)              remove this op's fog
     A world volume has no edge: Cycles marches it along every ray (slow), EEVEE renders it between its volumetric
     start and end. Refused when another node already drives the Volume socket.
@@ -1640,7 +1758,8 @@ def op_world_fog_volume(params):
     tail = "NOTHING was changed."
     world, _made = _scene_world(take(params, "world", kind=str), tail)
     clear = take_bool(params, "clear", default=False)
-    keys = [k for k in ("density", "color", "anisotropy", "absorptionColor") if params.get(k) is not None]
+    keys = [k for k in ("density", "color", "anisotropy", "absorptionColor", "densityField")
+            if params.get(k) is not None]
     if clear and keys:
         raise MifOpError("clear removes the fog, and %s would set it - send one or the other. %s"
                          % (", ".join(keys), tail))
@@ -1652,6 +1771,7 @@ def op_world_fog_volume(params):
     if not (math.isfinite(aniso) and -1.0 <= aniso <= 1.0):
         raise MifOpError("anisotropy is -1 to 1, not %r. %s" % (aniso, tail))
     absorb = _rgb(params, "absorptionColor", tail, [0.0, 0.0, 0.0])
+    field = _parse_density_field(params, tail)
     if world.use_nodes and world.node_tree is not None:
         out0 = _world_output(world.node_tree)
         lk = _linked_from(world.node_tree, out0.inputs["Volume"]) if out0 is not None else None
@@ -1673,6 +1793,8 @@ def op_world_fog_volume(params):
     pv.inputs["Color"].default_value = tuple(color) + (1.0,)
     pv.inputs["Anisotropy"].default_value = aniso
     pv.inputs["Absorption Color"].default_value = tuple(absorb) + (1.0,)
+    if field is not None:
+        _build_density_field(tree, pv, density, field)
     tree.links.new(pv.outputs["Volume"], out_node.inputs["Volume"])
     return {"world": world.name, "fog": _fog_state(world),
             "note": "a world volume fills every ray: EEVEE draws it between eeveeVolumeStart and eeveeVolumeEnd, "

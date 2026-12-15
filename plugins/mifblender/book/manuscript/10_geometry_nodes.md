@@ -21,7 +21,7 @@ A geometry-nodes group is a small program that builds or changes geometry. An ob
 - `bl_list_group_nodes` reads the group back.
 - `bl_remove_node` deletes a node and returns every link that died with it, enough to rebuild them. It refuses an output node unless told otherwise, and `dissolve` keeps the link through the node.
 
-The same tools build shader graphs and, addressed by a reserved tree name in `group`, the world's node tree and the scene's compositor: `material:<name>`, `world:<name>`, `scene:world` or `scene:compositor`. A material's graph is read with `bl_list_group_nodes` and group `material:<name>`.
+The same tools build shader graphs and, addressed by a reserved tree name in `group`, the world's node tree and the scene's compositor: `material:<name>`, `world:<name>`, `scene:world` or `scene:compositor`. A material's graph is read with `bl_list_group_nodes` and group `material:<name>`. Its links are cut and rewired the same way: `bl_link_group_nodes` and `bl_remove_node` take group `material:<name>`. From 1.5.6 `bl_set_node_property` also takes `material: <name>` to set a node in a material's tree, and a tree tool given a material's bare name says to address it as `material:<name>`.
 
 ## The object that vanishes
 
@@ -87,7 +87,7 @@ Two traps on the way:
 
 ## Mesh attributes
 
-Geometry nodes read named attributes on a mesh. `bl_set_mesh_attribute` writes one. It took a value for each of 910,104 vertices in about 4 to 10 seconds, without disturbing the vertex order. That makes "compute it outside, write it as an attribute, read it in the group or the shader" a practical pattern. Chapter 6 used it for a painted edge sharper than the mesh.
+Geometry nodes read named attributes on a mesh. `bl_set_mesh_attribute` writes one. It took a value for each of 910,104 vertices in about 4 to 10 seconds, without disturbing the vertex order. That makes "compute it outside, write it as an attribute, read it in the group or the shader" a practical pattern. Chapter 6 used it for a painted edge sharper than the mesh. Don't give an attribute a vertex group's name. From 1.5.6 the reply carries `nameClash` and a warning when you do: a shader Attribute node and a Named Attribute node read one of the two, and which one hasn't been measured, so name them apart.
 
 **Points with no mesh.** A point cloud object holds points with a radius each and no edges or faces. From MifBlender 1.5.1, `bl_point_cloud_points` fills one with points you give, with a mesh's vertices, or with points sampled at random over a mesh's surface by area from a seed, and reads them back in world space. It replaces the points or appends after them, and an append keeps the old points' radii. Python can't resize a point cloud before Blender 5.2, so the tool builds a new one of the right size through a scratch Points node and swaps it in, keeping the object's materials, modifiers and transform. In the test, three points of radius 0.2 read back exactly, and 500 points sampled over a 2 by 2 plane all landed on it.
 

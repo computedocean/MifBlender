@@ -328,6 +328,8 @@ def upload(file, display_name, user_id, description="", asset_type=None, poll_ti
                "creationContext": {"creator": {"userId": str(user_id)}}}
         body, ctype = multipart(req, file, content_type, data)
         del data
+        # Inventory can include a manual upload within CLOCK_SLACK that our local log has never seen.
+        before = recent_creations(user_id, asset_type)
         t0 = time.time()
         status, created, waited = _call("POST", "/assets/v1/assets", key, body, ctype, timeout=120)
         out = {"request": req, "file": file, "bytes": size, "contentType": content_type, "createStatus": status,
@@ -335,7 +337,7 @@ def upload(file, display_name, user_id, description="", asset_type=None, poll_ti
         if outcome_unknown(status):
             # Sent once, never again (_call): Roblox may have taken it. Settle it from the creator's inventory; anything
             # but a listed asset is unknown, so the upload log's made "unknown" holds a retry back until it is checked.
-            found = settle_by_listing(user_id, asset_type, display_name, t0)
+            found = settle_by_listing(user_id, asset_type, display_name, t0, before=before)
             out["listing"] = found
             if found.get("made") == "yes":
                 out.update(ok=True, ran=True, made="yes", madeOnListing=True, assetId=str(found["assetId"]),
@@ -397,7 +399,7 @@ def upload(file, display_name, user_id, description="", asset_type=None, poll_ti
                     out["madeOnRecheck"] = True
                     break
         if not resp:
-            found = settle_by_listing(user_id, asset_type, display_name, t0)
+            found = settle_by_listing(user_id, asset_type, display_name, t0, before=before)
             out["listing"] = found
             if found.get("made") == "yes":
                 out.update(ok=True, ran=True, made="yes", madeOnListing=True, assetId=str(found["assetId"]),
@@ -470,17 +472,21 @@ LIST_EVERY = 10.0
 CLOCK_SLACK = 120.0     # seconds an asset's created time may read before this machine's clock at the upload's start
 
 
-def settle_by_listing(user_id, asset_type, display_name, started, known_ids=None):
+def settle_by_listing(user_id, asset_type, display_name, started, known_ids=None, before=None):
     """Was an asset made by an upload whose operation gave no answer? -> {made yes, assetId} when the creator's inventory
-    lists one named display_name created after the upload began (less CLOCK_SLACK), {made no, afterSeconds} when
+    lists one new id named display_name created after the upload began (less CLOCK_SLACK), {made no, afterSeconds} when
     LIST_RECHECKS reads LIST_EVERY seconds apart list none, {made unknown, error} when the list cannot be read.
     Measured 2026-11-20: an upload is in the list at once (its created time 0.2 s after the operation's
     revisionCreateTime), newest first."""
     out = {"made": "unknown", "reads": 0}
     # an asset of the same name already logged as made by an earlier upload is not this one's (found 2026-11-22: a
     # same-named asset made inside the clock slack was taken for the upload whose answer was lost)
-    known = {str(i) for i in (known_ids if known_ids is not None else
-                              [r.get("assetId") for r in _rows() if r.get("made") == "yes" and r.get("assetId")])}
+    known = {str(r["assetId"]) for r in _rows() if r.get("made") == "yes" and r.get("assetId")}
+    known.update(str(i) for i in known_ids or [])
+    if before is not None:
+        if not before.get("ok") or any(not r.get("assetId") for r in before.get("rows", [])):
+            return dict(out, error="no reliable inventory snapshot before upload")
+        known.update(str(r["assetId"]) for r in before["rows"])
     for i in range(LIST_RECHECKS):
         if i:
             time.sleep(LIST_EVERY)
@@ -489,12 +495,20 @@ def settle_by_listing(user_id, asset_type, display_name, started, known_ids=None
         if not got.get("ok"):
             out.update(made="unknown", error=got.get("error"))
             return out
+        candidates = {}
         for r in got["rows"]:
+            if r.get("assetName") != display_name or str(r.get("assetId")) in known:
+                continue
             c = _iso_seconds(r.get("created"))
-            if r.get("assetName") == display_name and c is not None and c >= started - CLOCK_SLACK \
-                    and str(r.get("assetId")) not in known:
-                out.update(made="yes", assetId=r.get("assetId"), created=r.get("created"))
-                return out
+            if not r.get("assetId") or c is None:
+                return dict(out, error="incomplete inventory match")
+            if c >= started - CLOCK_SLACK:
+                candidates[str(r["assetId"])] = r
+        if len(candidates) > 1:
+            return dict(out, error="multiple new assets with the requested name")
+        if candidates:
+            match = next(iter(candidates.values()))
+            return dict(out, made="yes", assetId=match["assetId"], created=match["created"])
     out.update(made="no", afterSeconds=round(time.time() - started, 1))
     return out
 
@@ -553,8 +567,12 @@ def read_log():
     return rows, bad, None
 
 
+# A failed append must still protect retries in this process. Keep each log's rows separate.
+_UNLOGGED = {}
+
+
 def _rows():
-    return read_log()[0]
+    return read_log()[0] + list(_UNLOGGED.get(uploads_log(), {}).values())
 
 
 def log_damage():
@@ -691,12 +709,18 @@ def log_upload(digest, display_name, out, mesh_hash=None, asset_type=None, route
         row["creator"] = creator
     if route:
         row["route"] = route
+    path = uploads_log()
+    key = (route, creator, asset_type, digest, display_name)
     try:
-        os.makedirs(os.path.dirname(uploads_log()), exist_ok=True)
-        with open(uploads_log(), "a", encoding="utf-8") as fh:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(row) + "\n")
     except OSError:
-        pass
+        out["logWriteFailed"] = True
+        if made != "no":
+            _UNLOGGED.setdefault(path, {})[key] = row
+    else:
+        _UNLOGGED.get(path, {}).pop(key, None)
 
 
 def introspect():

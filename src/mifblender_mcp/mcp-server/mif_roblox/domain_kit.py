@@ -1443,6 +1443,8 @@ def rbx_asset_upload_batch(manifest: str, confirm: bool = False, dry_run: bool =
             up = T.rbx_asset_upload(path, e["displayName"], confirm=True, description=e.get("description") or "",
                                     asset_type=e.get("assetType"), accept_shrink=accept_shrink)
             status = up.get("createStatus")
+            if up.get("logWriteFailed"):
+                row["logWriteFailed"] = True
             if up.get("ran") is False and not up.get("unchanged"):
                 # refused before anything was sent (not full mode, no signed-in user, ...): every other entry would be
                 # refused the same way, so the run stops here and this entry is left as it was

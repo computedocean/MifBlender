@@ -58,7 +58,30 @@ MIRROR_OBJECT_PARAMS = ("objects", "object", "axis", "origin", "about", "copy", 
 RESCALE_SCENE_PARAMS = ("factor", "pivot", "cameras", "lightPower", "dryRun", "lightRadius")
 SNAP_OBJECTS_TO_GRID_PARAMS = ("objects", "object", "step", "offset", "by", "axes", "rotationStepDeg", "dryRun")
 ORIENT_TO_SURFACE_PARAMS = ("objects", "object", "target", "axis", "direction", "place", "offset", "maxDistance")
-LINK_COLLECTION_PARAMS = ("collection", "mode", "parent", "scene", "order", "before", "after")
+LINK_COLLECTION_PARAMS = ("collection", "mode", "parent", "scene", "order", "before", "after", "collectionFrom",
+                          "parentFrom")
+
+
+def _named_collection(name, which, key, tail):
+    """The collection `name` names - or a refusal when a linked one and a local one (an override) share the name.
+
+    ONE NAME, TWO DATABLOCKS (FOUND 2026-12-06): after an override the linked original and the override are both called
+    'Train', and collections.get('Train') picks one without saying which. `which` ('LOCAL', or a library's name as
+    list_libraries gives it) says; without it a name held twice is refused, naming both."""
+    hits = [c for c in bpy.data.collections if c.name == name]
+    if which is not None:
+        want = str(which)
+        hits = [c for c in hits if (c.library is None if want.upper() == "LOCAL"
+                                    else c.library is not None and want in (c.library.name, c.library.filepath))]
+        if not hits:
+            raise MifOpError("no collection '%s' %s. %s" % (
+                name, "in this file" if want.upper() == "LOCAL" else "linked from %r" % want, tail))
+    if len(hits) > 1:
+        raise MifOpError("'%s' names %d collections: %s - pass %s 'LOCAL' or the library's name. %s" % (
+            name, len(hits), ", ".join("the override (local)" if c.library is None and c.override_library
+                                       else "a local one" if c.library is None
+                                       else "the linked one from %s" % c.library.name for c in hits), key, tail))
+    return hits[0] if hits else None
 SOLVE_EXPOSURE_PARAMS = ("target", "region", "resolution", "samples", "apply")
 
 _CHANGED = "NOTHING was changed."
@@ -928,8 +951,12 @@ def op_link_collection(params):
       parent (str) / scene (str)   the parent: a collection, or a scene's root collection (default this scene's)
       order (list[str])       ORDER: the parent's children listed first in this order, the rest after as they were
       before / after (str)    ORDER: put collection just before or after this sibling
+      collectionFrom / parentFrom (str)   which of two collections sharing a name (a linked one and its override):
+                              'LOCAL' or the library's name (list_libraries). A name held twice is refused without it
     Refused: a link that would make a cycle (the parent is the collection or inside it), a link already there, an
-    UNLINK that would leave the collection in no parent (delete_collection removes one). Each view layer's exclude,
+    UNLINK that would leave the collection in no parent (delete_collection removes one), any change under a parent linked
+    from a library (its children are the library's; a linked collection under a LOCAL parent can be linked, unlinked and
+    moved), and a MOVE that would unlink it from a linked parent. Each view layer's exclude,
     hide in viewport, holdout and indirect-only flags are kept through the relink (viewLayerFlagsRestored counts what
     had to be put back). A collection is linked by reference: every parent shows the same collection.
     Reply: collection, mode, parentsBefore / After ("scene:<name>" for a scene's root), childrenBefore / After (the
@@ -942,10 +969,13 @@ def op_link_collection(params):
         raise MifOpError("mode is LINK, UNLINK, MOVE or ORDER, not %r. %s" % (params.get("mode"), tail))
     pname = take(params, "parent", kind=str)
     sname = take(params, "scene", kind=str)
+    for key, named in (("collectionFrom", "collection"), ("parentFrom", "parent")):
+        if params.get(key) is not None and params.get(named) is None:
+            raise MifOpError("%s says which '%s' is meant, and no %s was given. %s" % (key, named, named, tail))
     if pname is not None and sname is not None:
         raise MifOpError("pass parent or scene, not both - they are two parents. %s" % tail)
     if pname is not None:
-        parent = bpy.data.collections.get(pname)
+        parent = _named_collection(pname, params.get("parentFrom"), "parentFrom", tail)
         if parent is None:
             raise MifOpError("no collection named '%s'. %s" % (pname, tail))
     elif sname is not None:
@@ -959,7 +989,7 @@ def op_link_collection(params):
     cname = take(params, "collection", kind=str)
     coll = None
     if cname is not None:
-        coll = bpy.data.collections.get(cname)
+        coll = _named_collection(cname, params.get("collectionFrom"), "collectionFrom", tail)
         if coll is None:
             raise MifOpError("no collection named '%s'. %s" % (cname, tail))
     elif not (mode == "ORDER" and params.get("order") is not None):
@@ -968,9 +998,21 @@ def op_link_collection(params):
         if params.get(key) is not None and mode != "ORDER":
             raise MifOpError("%s is for mode ORDER. %s" % (key, tail))
     kids0 = [c.name for c in parent.children]
-    if coll is not None:
-        if getattr(coll, "library", None) is not None or getattr(parent, "library", None) is not None:
-            raise MifOpError("a linked collection's children belong to its library file. %s" % tail)
+    # ONLY A LINKED PARENT IS THE LIBRARY'S (FOUND 2026-12-06): a linked collection under this file's own scene root
+    # was refused "a linked collection's children belong to its library file", though linking or unlinking it from a
+    # LOCAL parent is an edit of this file that Blender allows - and the duplicates an append had placed at the root
+    # could only be removed by script. The children of a LINKED parent are the library's; those stay refused, and a
+    # MOVE that would unlink it from a linked parent too.
+    if getattr(parent, "library", None) is not None:
+        raise MifOpError("'%s' is linked from %s: its children belong to that library file, and only a local parent "
+                         "(a collection of this file, or a scene's root) can be changed here. %s"
+                         % (parent.name, getattr(parent.library, "filepath", "a library"), tail))
+    if coll is not None and mode == "MOVE":
+        held = [c.name for c in _parents(coll) if c != parent and getattr(c, "library", None) is not None]
+        if held:
+            raise MifOpError("'%s' is also a child of %s, linked from a library: a MOVE would unlink it there, and that "
+                             "parent's children belong to its library file. LINK it to the new parent instead. %s"
+                             % (coll.name, ", ".join(held), tail))
     parents0 = [_parent_label(c) for c in _parents(coll)] if coll is not None else None
     if mode in ("LINK", "MOVE"):
         roots = [s.collection for s in bpy.data.scenes]

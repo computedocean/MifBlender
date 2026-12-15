@@ -78,6 +78,30 @@ def relative_links(markdown):
     return sorted(set(u for u in found if not re.match(r"(?i)(https?:|mailto:|#)", u)))
 
 
+AI_INSTALL_HEADING = "### Or: let your AI install it"
+AI_INSTALL_LINK = 'href="#or-let-your-ai-install-it"'
+
+
+def ai_install_problems(readme):
+    """What is missing from the README's "let your AI install it" section, as a list. A page rewrite once dropped the
+    section unseen, and its first prompt ran `setup` with no options, which stops at a question an AI cannot answer."""
+    lines = readme.splitlines()
+    if AI_INSTALL_HEADING not in lines:
+        return ["README.md has no '%s' section" % AI_INSTALL_HEADING]
+    out = []
+    section = []
+    for line in lines[lines.index(AI_INSTALL_HEADING) + 1:]:
+        if re.match(r"#{1,3} ", line):
+            break
+        section.append(line)
+    if not any(re.search(r"mifblender-mcp setup .*--blender \S+ .*--yes\b", s) for s in section):
+        out.append("README.md's '%s' section has no setup command with --blender and --yes, so setup would stop at a "
+                   "question" % AI_INSTALL_HEADING)
+    if AI_INSTALL_LINK not in readme:
+        out.append("README.md's top row has no link to '%s'" % AI_INSTALL_HEADING)
+    return out
+
+
 def content_problems(version, repo="."):
     """What in the tree at `repo` says it is not the gated build of `version`, as a list (empty when it is)."""
     out = []
@@ -131,7 +155,14 @@ def content_problems(version, repo="."):
         other = sorted(set(v for v in re.findall(r"mifblender-mcp==([0-9][0-9A-Za-z.]*)", text) if v.rstrip(".") != version))
         if other:
             out.append("%s's setup command names mifblender-mcp==%s, not %s" % (rel, ", ".join(other), version))
-    rel_links = relative_links(_read(repo, "README.md") or "")
+    changelog = _read(repo, "CHANGELOG.md")
+    if changelog is None:
+        out.append("CHANGELOG.md is missing: the public tree carries every release's notes there")
+    elif not re.search(r"^## %s\b" % re.escape(version), changelog, re.M):
+        out.append("CHANGELOG.md has no section for %s (a line '## %s (date)')" % (version, version))
+    readme = _read(repo, "README.md") or ""
+    out.extend(ai_install_problems(readme))
+    rel_links = relative_links(readme)
     if rel_links:
         out.append("README.md links relative path(s) PyPI cannot resolve: %s" % ", ".join(rel_links[:8]))
     return out

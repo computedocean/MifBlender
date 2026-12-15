@@ -31,7 +31,7 @@ Before you use a pack's tools for the first time, read that pack's traps in `TRA
 
 ## Tools
 
-Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. `mif_call('mif_enable_pack', {'pack': '<pack>'})` puts a whole pack in every later request; only do that for a pack you will use many times.
+Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. No pack needs enabling first: `mif_enable_pack` only adds a pack's tools to your own list, which rewrites the cached prompt on the next request.
 
 ### Blender: Simulation Checks (`blender_sim`, 9 tools)
 
@@ -45,7 +45,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_sim_cache_report`: List every Blender simulation cache and where it lives
 - `bl_sim_stability_check`: Check a Blender simulation for what blows it up in its first steps
 
-### Blender: Physics & Particles (`blender_physics`, 34 tools)
+### Blender: Physics & Particles (`blender_physics`, 35 tools)
 
 - `bl_add_accessory_physics`: Simulate a Blender chain, necklace or lace through a low-poly cage
 - `bl_add_cloth`: Add a cloth simulation to a Blender mesh
@@ -61,6 +61,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_attach_sleeve`: Cut a round armhole in a Blender garment where an arm bone's line meets it and ...
 - `bl_bake_physics`: Bake Blender's physics point caches so a given frame shows the simulated state ...
 - `bl_build_applique`: Lay a patch on a Blender surface where a ray meets it
+- `bl_build_armor_plate`: Build a thin curved Blender plate over a limb
 - `bl_build_band`: A stiff Blender band round a body from z0 to z1
 - `bl_build_collar`: A Blender shirt collar
 - `bl_build_rib`: Grow a band off a Blender mesh's open boundary loop along a bone or axis

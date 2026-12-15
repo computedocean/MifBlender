@@ -1151,9 +1151,55 @@ _RT_DATA = ("meshes", "materials", "images", "actions", "armatures", "textures",
             "cameras", "lights", "curves")
 
 
+def _rt_action(owner):
+    """Snapshot plain values while the imported action and its slot still exist."""
+    from .ops_anim3 import _object_slot_curves  # noqa: PLC0415
+    ad = getattr(owner, "animation_data", None)
+    if not ad or not ad.action:
+        return None
+    act = ad.action
+    start, end = map(float, act.frame_range)
+    frames = [start + (end - start) * i / 4 for i in range(5)] if start != end else [start]
+    channels = {}
+    for fc in _object_slot_curves(owner, act):
+        key = (fc.data_path, fc.array_index)
+        channels.setdefault(key, []).append([float(fc.evaluate(t)) for t in frames])
+    return {"action": act.name, "range": [start, end], "frames": frames, "channels": channels}
+
+
+def _rt_compare_action(out, prop, a, b, tol):
+    if not a:
+        return
+    same_range = b is not None and all(abs(x - y) <= tol for x, y in zip(a["range"], b["range"]))
+    out.append({"property": prop + "Range", "source": a["range"], "imported": b["range"] if b else None,
+                "kept": same_range})
+    # Exporters can bake additional channels. Compare each original channel, including repeated paths
+    # in a layered action. Report the first difference without returning every curve of a large rig.
+    other = b["channels"] if b else {}
+    failures = []
+    for key, curves in a["channels"].items():
+        got = other.get(key, [])
+        if len(curves) != len(got) or any(
+                len(xs) != len(ys) or any(not math.isclose(x, y, abs_tol=tol, rel_tol=tol) for x, y in zip(xs, ys))
+                for xs, ys in zip(curves, got)):
+            failures.append(key)
+    example = failures[0] if failures else next(iter(a["channels"]), None)
+
+    def summary(action):
+        if action is None:
+            return None
+        row = {"action": action["action"], "frames": action["frames"], "channels": len(action["channels"])}
+        if example is not None:
+            row.update(dataPath=example[0], index=example[1], values=action["channels"].get(example))
+        return row
+
+    out.append({"property": prop + "Samples", "source": summary(a), "imported": summary(b),
+                "differentChannels": len(failures), "kept": b is not None and not failures})
+
+
 def _rt_measure(obj, deps):
     """What a round trip compares, off the EVALUATED object in world space (what an exporter writes)."""
-    row = {"type": obj.type}
+    row = {"type": obj.type, "animation": _rt_action(obj)}
     if obj.type == "ARMATURE":
         row["bones"] = len(obj.data.bones)
         row["boneNames"] = sorted(b.name for b in obj.data.bones)
@@ -1177,6 +1223,7 @@ def _rt_measure(obj, deps):
         ev.to_mesh_clear()
     keys = obj.data.shape_keys
     row["shapeKeys"] = [k.name for k in keys.key_blocks][1:] if keys else []
+    row["shapeKeyAnimation"] = _rt_action(keys) if keys else None
     row["vertexGroups"] = sorted(g.name for g in obj.vertex_groups)
     row["armature"] = next((m.object.name for m in obj.modifiers if m.type == "ARMATURE" and m.object), None)
     return row
@@ -1184,7 +1231,7 @@ def _rt_measure(obj, deps):
 
 def op_io_roundtrip_check(params):
     """Export objects to a format, import the file back into this scene, and compare each object with what came back -
-    size and position, triangles, UV layers, materials, shape keys, vertex groups and bones - then remove everything
+    size and position, triangles, UV layers, materials, shape keys, vertex groups, bones and active actions - then remove everything
     the import added. FBX goes through export_mesh and import_mesh, every other format through export_scene and
     import_scene, so the file is the one those ops write.
 
@@ -1193,7 +1240,9 @@ def op_io_roundtrip_check(params):
       format (str)                   fbx (default), glb, gltf, obj, usd, usda, usdc, abc, ply or stl
       file (str)                     where to write it and keep it (default a temporary file, removed after)
       tolerance (float)              how much of an object's largest side its size or center may move (default 1e-4,
-                                     a design choice)
+                                     a design choice). Active object, pose and shape-key actions are compared by
+                                     frame range (absolute tolerance) and channel values at five equally spaced times
+                                     including both ends (absolute and relative tolerance).
     """
     tail = "NOTHING was written."
     reject_unknown(params, IO_ROUNDTRIP_CHECK_PARAMS, "io_roundtrip_check")
@@ -1231,21 +1280,29 @@ def op_io_roundtrip_check(params):
         tmp = tempfile.mkdtemp(prefix="mif_roundtrip_")
         path = os.path.join(tmp, "roundtrip" + ext)
     deps = bpy.context.evaluated_depsgraph_get()
-    source = {o.name: _rt_measure(o, deps) for o in objs}
     from .ops_io import op_export_scene, op_import_scene       # noqa: PLC0415
     from .ops_mesh import op_export_mesh, op_import_mesh        # noqa: PLC0415
     try:
+        source = {o.name: _rt_measure(o, deps) for o in objs}
+        animated = any(s["animation"] or s.get("shapeKeyAnimation") for s in source.values())
         if ext == ".fbx":
             types = ["MESH", "ARMATURE"] if any(o.type == "ARMATURE" or source[o.name].get("armature")
                                                 for o in objs) else ["MESH"]
-            wrote = op_export_mesh({"objects": [o.name for o in objs], "file": path, "objectTypes": types})
+            rigs = tuple(dict.fromkeys(o for o in objs if o.type == "ARMATURE"))
+            export = {"objects": [o.name for o in objs if o.type == "MESH"], "file": path, "objectTypes": types}
+            if animated:
+                export.update(bakeAnim=True, bakeAnimAllActions=False, bakeAnimNla=False)
+            wrote = op_export_mesh(export, _roundtrip_rigs=rigs)
         else:
             wrote = op_export_scene({"file": path, "objects": [o.name for o in objs]})
         bytes_ = os.path.getsize(path) if os.path.isfile(path) else 0
         objs_before, data_before = set(bpy.data.objects), {k: set(getattr(bpy.data, k)) for k in _RT_DATA}
         try:
             if ext in (".fbx", ".glb", ".gltf"):
-                op_import_mesh({"file": path, "clearScene": False})
+                request = {"file": path, "clearScene": False}
+                if animated and ext == ".fbx":
+                    request["importAnimation"] = True
+                op_import_mesh(request)
             else:
                 op_import_scene({"file": path})
             created = [o for o in bpy.data.objects if o not in objs_before]
@@ -1285,11 +1342,14 @@ def op_io_roundtrip_check(params):
             or None, "cleanup": cleanup,
             "rule": "each property is read off the evaluated object in world space before the export and off the "
                     "imported copy after; a property the source has and the copy lacks is lost; a vertex count is not "
-                    "compared (formats split vertices at seams), triangles are"}
+                    "compared (formats split vertices at seams), triangles are. Active actions compare frame ranges "
+                    "and F-curve samples at corresponding quarters of each range, by RNA path and index."}
 
 
 def _rt_compare(src, imp, tol):
     out = []
+    for prop in ("animation", "shapeKeyAnimation"):
+        _rt_compare_action(out, prop, src.get(prop), imp.get(prop), tol)
     if src["type"] == "ARMATURE" or imp["type"] == "ARMATURE":
         out.append({"property": "bones", "source": src.get("bones"), "imported": imp.get("bones"),
                     "kept": src.get("boneNames") == imp.get("boneNames")})
@@ -1316,6 +1376,7 @@ def _rt_compare(src, imp, tol):
 
 def _rt_cleanup(objs_before, data_before):
     """Delete every object and datablock the import added; read the counts back."""
+    from .ops_anim3 import _real_users                          # noqa: PLC0415
     from .ops_scene import _delete                              # noqa: PLC0415 - the rigid-body-safe delete
     created = [o for o in bpy.data.objects if o not in objs_before]
     removed = len(created)
@@ -1326,7 +1387,8 @@ def _rt_cleanup(objs_before, data_before):
         for k in _RT_DATA:
             coll = getattr(bpy.data, k)
             for idb in [x for x in coll if x not in data_before[k]]:
-                if idb.users == 0 or k == "collections":
+                # FBX can retain a new take with a fake user after the imported object is gone.
+                if idb.users == 0 or k == "collections" or (k == "actions" and _real_users(idb) == 0):
                     try:
                         coll.remove(idb)
                     except (ReferenceError, RuntimeError):

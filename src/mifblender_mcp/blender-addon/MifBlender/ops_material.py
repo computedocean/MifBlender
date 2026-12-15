@@ -51,7 +51,7 @@ from .ops_common import (set_data_colorspace, colorspace_set, abs_output_path, M
 # ops_nodes reaches BACK for principled_socket, and does it with a deferred import inside the one
 # function that needs it, so the module-level direction stays one way.
 from .ops_nodes import (_socket_value, _tree, _write_node_property, color_ramp_stops,
-                        node_readback, resolve_node_type, usable_sockets)
+                        factor_alias, factor_resolved_from, node_readback, resolve_node_type, usable_sockets)
 
 # Requested name -> the socket names it may be called on some supported Blender.
 # Order matters only for reporting; the first that EXISTS on this build wins.
@@ -204,6 +204,22 @@ def _resolve_input(node, prop):
     return None
 
 
+def _input_key(name):
+    return str(name).strip().casefold().replace("_", "").replace(" ", "")
+
+
+def _input_property(requested, extra=()):
+    """Keep the canonical key for colour space, alpha and relief decisions."""
+    want = _input_key(requested)
+    matches = {prop for prop, names in PRINCIPLED_ALIASES.items()
+               if any(_input_key(name) == want for name in (prop,) + names)}
+    matches.update(name for name in extra if _input_key(name) == want)
+    if len(matches) > 1:
+        raise MifOpError("ambiguous input '%s' matches %s. NOTHING was changed."
+                         % (requested, ", ".join(sorted(matches))))
+    return next(iter(matches), None)
+
+
 def principled_socket(node, requested):
     """A Principled input named ANY of the three ways, resolved to this build's socket, or None.
 
@@ -215,26 +231,19 @@ def principled_socket(node, requested):
     branch on bpy.app.version. Now the table serves both halves and the same call works on every
     supported build.
 
-    Accepted spellings, in the order they are tried:
-      1. the socket name THIS build uses            "Emission Color" on 4.x
-      2. this addon's property name                 "emissive"
-      3. the socket name ANOTHER supported build uses, mapped through the alias table
-                                                    "Emission" on 4.x -> "Emission Color"
-
-    Returns None rather than raising, because "no such input" is a different sentence in every
-    caller and only the caller knows what it has already built.
+    Match display, camel and snake spellings of live sockets and version aliases.
+    Return None for unknown inputs. Refuse collisions before editing the graph.
     """
     if node.type != "BSDF_PRINCIPLED":
         return None
-    if requested in node.inputs:
-        return node.inputs[requested]
-    want = str(requested).strip().lower()
-    for prop, aliases in PRINCIPLED_ALIASES.items():
-        if prop.lower() == want or any(a.lower() == want for a in aliases):
-            sock = _resolve_input(node, prop)
-            if sock is not None:
-                return sock
-    return None
+    prop = _input_property(requested)
+    aliases = PRINCIPLED_ALIASES.get(prop, ())
+    want = _input_key(requested)
+    matches = [sock for sock in node.inputs if sock.name in aliases or _input_key(sock.name) == want]
+    if len(matches) > 1:
+        raise MifOpError("ambiguous Principled input '%s' matches %s. NOTHING was changed."
+                         % (requested, ", ".join(s.name for s in matches)))
+    return matches[0] if matches else node.inputs.get(requested)
 
 
 def _material_json(mat, deep=False, nodes=False):
@@ -413,8 +422,234 @@ def _material_json(mat, deep=False, nodes=False):
 
 
 # ---------------------------------------------------------------------------
+# Object-space wavelengths in metres, relief in mm, roughness endpoints and linear tint.
+_SURFACE_PRESETS = {
+    "automotivePaint": ((1.2, 0.025, 0.0008), 0.05, (0.20, 0.35), (0.04, 0.12, 0.32)),
+    "paintedSteel": ((1.5, 0.08, 0.002), 0.25, (0.35, 0.65), (0.38, 0.16, 0.04)),
+    "roughTimber": ((0.8, 0.035, 0.003), 1.5, (0.55, 0.82), (0.34, 0.18, 0.07)),
+    "concrete": ((2.0, 0.12, 0.005), 2.0, (0.65, 0.90), (0.42, 0.40, 0.36)),
+    "pineBark": ((1.8, 0.09, 0.002), 7.0, (0.65, 0.95), (0.16, 0.08, 0.035)),
+}
+
+
+def _bark_options(params, allowed=True):
+    raw = params.get("bark")
+    if raw is None:
+        return None
+    if not allowed or not isinstance(raw, dict):
+        raise MifOpError("bark takes a settings object on pineBark, trees, bushes or hedges. NOTHING was created.")
+    ranges = {"barkTileMeters": (.6, .2, 2), "plateScale": (.09, .04, .18),
+              "fractureScale": (.016, .005, .03), "fibreScale": (.002, .0005, .003),
+              "variationScale": (1.8, .5, 3), "fissureDepth": (.007, 0, .03),
+              "mossAmount": (0, 0, 1), "baseDarkening": (.35, 0, 1)}
+    reject_unknown(raw, set(ranges) | {"textureSize", "textureFolder", "prefix"}, "bark")
+    opts = {}
+    for key, (default, lo, hi) in ranges.items():
+        v = take_float(raw, key, default=default)
+        if not lo <= v <= hi:
+            raise MifOpError("bark.%s must be %g to %g. NOTHING was created." % (key, lo, hi))
+        opts[key] = v
+    size = take_int(raw, "textureSize", default=512)
+    if size not in (256, 512, 1024, 2048):
+        raise MifOpError("bark.textureSize must be 256, 512, 1024 or 2048.")
+    opts["textureSize"] = size
+    if raw.get("textureFolder") is not None:
+        from .ops_gamebake import _folder
+        prefix = take(raw, "prefix", default="PineBark", kind=str)
+        if not prefix or not all(c.isalnum() or c in "-_" for c in prefix):
+            raise MifOpError("bark.prefix takes letters, digits, underscores and hyphens.")
+        folder = _folder({"folder": raw["textureFolder"]}, "NOTHING was created.")
+        paths = {key: os.path.join(folder, prefix + "_" + key + ".png")
+                 for key in ("BaseColor", "Normal", "Roughness", "Variation")}
+        if any(os.path.exists(p) for p in paths.values()):
+            raise MifOpError("A bark texture exists. Choose a fresh prefix or folder.")
+        opts["files"] = paths
+    elif raw.get("prefix") is not None:
+        raise MifOpError("bark.prefix needs bark.textureFolder.")
+    return opts
+
+
+def _bark_maps(opts, tint):
+    """Torus-wrapped feature points and noise. Work in horizontal strips to bound temporary arrays."""
+    import numpy as np
+    size, tile = opts["textureSize"], opts["barkTileMeters"]
+    rng = np.random.default_rng(37)
+    plates = max(2, round(tile / opts["plateScale"]))
+    cracks = round(tile / opts["fractureScale"])
+    fibres = min(size // 2, round(tile / opts["fibreScale"]))
+    def field(nx, ny, channels=1):
+        return rng.random((ny, nx, channels), dtype=np.float32)
+    def noise(grid, u, v):
+        h, w = grid.shape[:2]
+        x, y = u * w, v * h
+        i, j = np.floor(x).astype(int), np.floor(y).astype(int)
+        a, b = x - i, y - j
+        def row(k):
+            return (1-a) * grid[k % h, i % w, 0] + a * grid[k % h, (i+1) % w, 0]
+        return row(j) * (1-b) + row(j+1) * b
+    cells = field(plates, max(2, plates // 2), 2)
+    warp, fracture = field(plates*2, plates), field(cracks, max(2, cracks//2))
+    grain, age = field(fibres, max(2, fibres//12)), field(4, 4)
+    height, macro, rough = [np.empty((size, size), np.float32) for _ in range(3)]
+    color = np.empty((size, size, 3), np.float32)
+    u = (np.arange(size)[None, :] + .5) / size
+    for start in range(0, size, 64):
+        rows = slice(start, start+64)
+        v = (np.arange(start, start+64)[:, None] + .5) / size
+        fine = noise(fracture, u, v)
+        x = u * plates + .42 * noise(warp, u, v) + .12 * fine
+        y = v * len(cells) + .18 * noise(warp, u + .37, v)
+        i, j = np.floor(x).astype(int), np.floor(y).astype(int)
+        first = second = np.full_like(x, np.inf)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                point = .2 + .6 * cells[(j+dy) % len(cells), (i+dx) % plates]
+                dist = np.hypot(x-i-dx-point[..., 0], y-j-dy-point[..., 1])
+                second = np.minimum(second, np.maximum(first, dist))
+                first = np.minimum(first, dist)
+        depth = np.exp(-12 * (second-first))
+        split = np.exp(-35 * np.abs(fine-.52))
+        fibre = noise(grain, u, v) - .5
+        relief = .8 * depth + .15 * split - .05 * fibre
+        height[rows] = -relief * opts["fissureDepth"]
+        rough[rows] = np.clip(.68 + .26 * depth + .06 * split + .08 * fibre, 0, 1)
+        moss = opts["mossAmount"] * np.clip((noise(warp, u, v)-.45)*3 + .25*depth, 0, 1)
+        color[rows] = ((1 - .85 * relief)[..., None] *
+                       ((1-moss[..., None])*np.asarray(tint[:3]) + moss[..., None]*[.055, .105, .021]))
+        macro[rows] = noise(age, u, v)
+    normal = np.ones_like(color)
+    for k, axis in enumerate((1, 0)):
+        normal[..., k] = (np.roll(height, 1, axis) - np.roll(height, -1, axis)) * size / (2 * tile)
+    normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
+    return {"BaseColor": np.clip(color, 0, 1), "Normal": .5 + .5*normal,
+            "Roughness": rough, "Variation": macro}
+
+
+def _bark_images(opts, tint):
+    import numpy as np
+    from .ops_common import set_data_colorspace
+    images = {}
+    try:
+        for key, data in _bark_maps(opts, tint).items():
+            n = len(data)
+            img = bpy.data.images.new("Bark_" + key, n, n, alpha=True)
+            images[key] = img
+            if key != "BaseColor":
+                set_data_colorspace(img.colorspace_settings)
+            else:
+                # Byte image buffers store encoded RGB.
+                data = np.where(data <= .0031308, data * 12.92, 1.055 * data ** (1/2.4) - .055)
+            pixels = np.ones((n, n, 4), np.float32)
+            pixels[..., :3] = data[..., None] if data.ndim == 2 else data
+            img.pixels.foreach_set(pixels.ravel())
+            img.update()
+            if opts.get("files"):
+                img.filepath_raw = abs_output_path(opts["files"][key])
+                img.file_format = "PNG"
+                img.save()
+            else:
+                img.pack()
+        return images
+    except Exception:
+        for img in images.values():
+            bpy.data.images.remove(img)
+        raise
+
+
+def _bark_layers(tree, bsdf, opts, tint, metres_per_unit):
+    images = _bark_images(opts, tint)
+    link = tree.links.new
+    def node(kind, label, x, y):
+        n = tree.nodes.new("ShaderNode" + kind)
+        n.label = n.name = "Bark " + label
+        n.location = (x, y)
+        return n
+    coord = node("TexCoord", "Coordinates", -1500, 300)
+    mapping = node("Mapping", "Age scale", -1250, 500)
+    mapping.inputs["Scale"].default_value = (metres_per_unit / opts["variationScale"],) * 3
+    link(coord.outputs["Object"], mapping.inputs["Vector"])
+    maps = {}
+    for i, key in enumerate(("Variation", "BaseColor", "Roughness", "Normal")):
+        tex = node("TexImage", key, -940, 650 - i * 320)
+        tex.image = images[key]
+        if key == "Variation":
+            tex.projection, tex.projection_blend = "BOX", .3
+            link(mapping.outputs["Vector"], tex.inputs["Vector"])
+        else:
+            link(coord.outputs["UV"], tex.inputs["Vector"])
+        maps[key] = tex.outputs["Color"]
+    sep = node("SeparateXYZ", "Elevation", -900, 930)
+    link(coord.outputs["Generated"], sep.inputs["Vector"])
+    black = (0., 0., 0., 1.)
+    age = _mix_sources(tree, node("Mix", "Age", -560, 600), "FLOAT", .55, 1., maps["Variation"])
+    tinted = _mix_sources(tree, node("Mix", "Tint", -320, 500), "RGBA", black, maps["BaseColor"], age)
+    base = _mix_sources(tree, node("Mix", "Contact", -550, 930), "FLOAT",
+                        1 - opts["baseDarkening"], 1., sep.outputs["Z"])
+    result = _mix_sources(tree, node("Mix", "Colour", -90, 800), "RGBA", black, tinted, base)
+    link(result, bsdf.inputs["Base Color"])
+    link(maps["Roughness"], bsdf.inputs["Roughness"])
+    normal = node("NormalMap", "Relief", -500, -300)
+    link(maps["Normal"], normal.inputs["Color"])
+    link(normal.outputs["Normal"], bsdf.inputs["Normal"])
+    return dict(opts, preset="pineBark", normalSpace="OpenGL", images={k: v.name for k, v in images.items()})
+
+
+def _surface_coat(bsdf, preset):
+    """Resolve the preset's version-dependent socket before writing even the inline tint."""
+    if preset != "automotivePaint":
+        return None
+    coat = principled_socket(bsdf, "clearcoat")
+    if coat is None:
+        raise MifOpError("this Blender's Principled BSDF has no clearcoat input. NOTHING was changed.")
+    return coat
+
+
+def _surface_layers(tree, bsdf, preset, metres_per_unit, tint=None, bark=None, *, coat):
+    if bark is not None:
+        return _bark_layers(tree, bsdf, bark, tint if tint is not None else _SURFACE_PRESETS[preset][3], metres_per_unit)
+    scales, mm, rough, color = _SURFACE_PRESETS[preset]
+    rgb = tuple(tint[:3]) if tint is not None else color
+    link = tree.links.new
+
+    def node(kind, label, x, y):
+        n = tree.nodes.new("ShaderNode" + kind)
+        n.label = n.name = "Surface " + label
+        n.location = (x, y)
+        return n
+
+    coord = node("TexCoord", "Coordinates", -1400, 0).outputs["Object"]
+    layers = []
+    for i, (label, wavelength) in enumerate(zip(("Macro", "Middle", "Micro"), scales)):
+        tex = node("TexNoise", label, -1150, 400 - 400 * i)
+        link(coord, tex.inputs["Vector"])
+        tex.inputs["Scale"].default_value = metres_per_unit / wavelength
+        layers.append(tex.outputs["Fac"])
+    macro, middle, micro = layers
+    shade = _mix_sources(tree, node("Mix", "Tint", -850, 400), "RGBA",
+                         tuple(v * 0.55 for v in rgb) + (1.0,), rgb + (1.0,), macro)
+    ao = node("AmbientOcclusion", "Cavities", -850, 100)
+    ao.inputs["Distance"].default_value = scales[1] / metres_per_unit
+    shaded = _mix_sources(tree, node("Mix", "Contact", -500, 400), "RGBA",
+                          tuple(v * 0.4 for v in rgb) + (1.0,), shade, ao.outputs["AO"])
+    link(shaded, bsdf.inputs["Base Color"])
+    variation = _mix_sources(tree, node("Mix", "Finish", -600, -100), "FLOAT", middle, micro, 0.25)
+    gloss = _mix_sources(tree, node("Mix", "Roughness", -300, -100), "FLOAT", *rough, variation)
+    link(gloss, bsdf.inputs["Roughness"])
+    bump = node("Bump", "Relief", -300, -450)
+    bump.inputs["Distance"].default_value = mm / (1000 * metres_per_unit)
+    link(micro, bump.inputs["Height"])
+    link(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    if coat is not None:
+        coat.default_value = 1.0
+    return {"preset": preset, "wavelengthsMeters": list(scales), "roughnessRange": list(rough),
+            "distance": float(bump.inputs["Distance"].default_value), "reliefMillimeters": mm}
+
+
 def op_create_material(params):
     """Create a material with a Principled BSDF, and report the name Blender gave it.
+
+    surfacePreset builds object-space macro colour, cavity shading, multi-scale roughness and micro bump
+    on a new material. Optional baseColor sets its tint. Apply object scale for physical wavelengths.
 
     THE NAME IS ECHOED FROM THE MATERIAL, NOT FROM THE REQUEST. bpy.data.materials.new() silently
     appends .001 on a collision, so a caller who asked for "Wood" can end up with "Wood.003" and
@@ -457,10 +692,17 @@ def op_create_material(params):
     set_material_properties, whose rules it shares.
     """
     reject_unknown(params, ("name", "reuse", "baseColor", "metallic", "roughness",
-                            "skipLinkedInputs", "copyFrom", "baseColorFromAttribute"), "create_material")
+                            "skipLinkedInputs", "copyFrom", "baseColorFromAttribute", "surfacePreset", "bark"), "create_material")
     name = take(params, "name", required=True, kind=str)
     attr_plan = _attr_plan(params, "NOTHING was changed.")
     reuse = take_bool(params, "reuse", default=False)
+    surface = take(params, "surfacePreset", default=None, kind=str)
+    bark = _bark_options(params, surface == "pineBark")
+    if surface is not None:
+        if surface not in _SURFACE_PRESETS:
+            raise MifOpError("surfacePreset must be one of %s. NOTHING was changed." % ", ".join(_SURFACE_PRESETS))
+        if reuse or any(params.get(k) is not None for k in ("copyFrom", "baseColorFromAttribute", "roughness", "metallic")):
+            raise MifOpError("surfacePreset builds a new material with optional baseColor only. NOTHING was changed.")
     # COPY A MATERIAL (2026-10-04): the node tree duplicated under a new name - one material per row of a hair atlas,
     # each picking its row by its Mapping offset. Blender names the copy; the name it gave comes back.
     copy_name = take(params, "copyFrom", default=None, kind=str)
@@ -551,6 +793,7 @@ def op_create_material(params):
             staged.append((prop, sock, _coerce_socket(sock, prop, val)))
         if attr_plan:
             _attr_check(bsdf, attr_plan, "NOTHING was changed.")
+        coat = _surface_coat(bsdf, surface)
         for prop, sock, value in staged:
             sock.default_value = value
             applied[prop] = ("%s.%s" % (sock.node.name, sock.name) if sock.node.name.startswith(_WEAR_PREFIX)
@@ -560,6 +803,14 @@ def op_create_material(params):
             bpy.data.materials.remove(mat)
         raise
 
+    if surface:
+        try:
+            tint = bsdf.inputs["Base Color"].default_value if "baseColor" in inline else None
+            info = _surface_layers(mat.node_tree, bsdf, surface, bpy.context.scene.unit_settings.scale_length,
+                                   tint, bark, coat=coat)
+        except Exception as exc:
+            bpy.data.materials.remove(mat)
+            raise MifOpError("surfacePreset failed (%s). The new material was removed." % exc) from exc
     attr_out = _attr_apply(mat, bsdf, attr_plan) if attr_plan is not None and bsdf is not None else None
     if source is not None:
         # THROUGH assign_id_name: a plain `mat.name = name` on 3.6 can rename the material that already held the name
@@ -569,6 +820,8 @@ def op_create_material(params):
     if attr_out is not None:
         out["baseColorFromAttribute"] = attr_out
     out["created"] = created
+    if surface:
+        out["surfacePreset"] = info
     if source is not None:
         out["copiedFrom"] = source.name
         out["nodeCount"] = len(mat.node_tree.nodes) if mat.node_tree else 0
@@ -696,18 +949,24 @@ def _viewport_read(mat):
 # Cycles, so bake_texture_set (BASE_COLOR, ROUGHNESS, METALLIC, NORMAL) carries the whole look to any engine.
 _WEAR_PREFIX = "MifWear"
 _WEAR_KEYS = ("edgeWear", "grime", "rust", "scratches", "roughnessVariation", "colorVariation", "scale", "seed",
-              "regions", "objects", "armature", "preset")
+              "regions", "objects", "armature", "preset", "dirt")
 # PRESETS (2026-11-29, found from use): the defaults are a worn, realistic look, and grime - even at amount 0.03 -
 # left smudges on flat stylized colors. Measured on 4.4.0 (a slab with a box on it, BASE_COLOR baked at 48 px): grime
 # 0.03 alone made 22.5% of the covered texels over 5% darker; grime off with colorVariation 0, 0.09%. A preset sets the
 # defaults of the keys it names; a key given beside it wins.
 _WEAR_PRESETS = {"stylized": {"grime": False, "colorVariation": 0.0}}
-_WEAR_EDGE_KEYS = ("amount", "width", "source", "color", "roughness", "metallic", "bump")
+_WEAR_EDGE_KEYS = ("amount", "width", "source", "color", "roughness", "metallic", "bump", "style")
 _WEAR_GRIME_KEYS = ("amount", "distance", "color", "roughness")
 # RUST AND SCRATCHES (2026-11-25): a worn-metal prop needed a hand-built ~30-node chain per material for them. Both are off
 # unless given; true takes the defaults. rust.scale and scratches.density multiply the chain's own scale.
 _WEAR_RUST_KEYS = ("amount", "scale", "streaks", "color", "roughness", "bump")
 _WEAR_SCRATCH_KEYS = ("amount", "density", "length", "direction", "color", "roughness", "metallic", "bump")
+# DIRT FROM THE GROUND UP (1.5.6, spec L13537, found 2026-12-07 matching a vehicle whose lower body, wheels and bumpers
+# carry a band of dirt fading upward): AO grime only darkens creases, so a smooth door stayed clean down to the ground.
+# dirt reads world height above the lowest point of the meshes using the material (or of a named ground object): full
+# below height - falloff / 2, none above height + falloff / 2, the edge broken by the grime noise (splatter). Off unless
+# given.
+_WEAR_DIRT_KEYS = ("amount", "height", "falloff", "color", "roughness", "splatter", "ground")
 # THE STABLE INTERFACE: what feeds each Principled input is a Reroute of this name whatever layers are on, and a later
 # weathering call updates the chain IN PLACE (the same node names), so a link made into or out of a MifWear node survives
 # a re-tune. The masks are MifWear Wear, Grime, Rust and Scratch (each a 0-1 Map Range result) when that layer is on.
@@ -731,12 +990,54 @@ def _wear_color(block, key, where):
     v = block.get(key)
     if v is None:
         return None
-    if not isinstance(v, (list, tuple)) or len(v) not in (3, 4):
-        raise MifOpError("%s.%s is [r, g, b] (linear 0-1), got %r. NOTHING was changed." % (where, key, v))
-    vals = finite_floats(list(v)[:3], "%s.%s" % (where, key))
-    if any(c < 0.0 or c > 1.0 for c in vals):
-        raise MifOpError("%s.%s values run 0-1, got %r. NOTHING was changed." % (where, key, v))
-    return vals + [1.0]
+    from .ops_common import rgb3   # noqa: PLC0415 - RGBA read, alpha dropped and said in inputNotes
+    return rgb3(v, "%s.%s" % (where, key), "NOTHING was changed.") + [1.0]
+
+
+def _wear_dirt_plan(blk):
+    """weathering.dirt checked: None when off, else {amount, height, falloff, color, roughness, splatter, ground}."""
+    if blk is None or blk is False:
+        return None
+    if blk is True:
+        blk = {}
+    if not isinstance(blk, dict):
+        raise MifOpError("weathering.dirt is {%s}, true or false; got %r. NOTHING was changed."
+                         % (", ".join(_WEAR_DIRT_KEYS), blk))
+    bad = sorted(set(blk) - set(_WEAR_DIRT_KEYS))
+    if bad:
+        raise MifOpError("weathering.dirt has no %s - its keys are %s. NOTHING was changed."
+                         % (", ".join(bad), ", ".join(_WEAR_DIRT_KEYS)))
+    where = "weathering.dirt"
+    ground = blk.get("ground")
+    if ground is not None:
+        if not isinstance(ground, str) or not ground:
+            raise MifOpError("weathering.dirt.ground is an object's name (its lowest point is the ground), got %r. "
+                             "NOTHING was changed." % (ground,))
+        if bpy.data.objects.get(ground) is None:
+            raise MifOpError("weathering.dirt.ground: no object named '%s'. NOTHING was changed." % ground)
+    return {"amount": _wear_unit(blk, "amount", 0.6, 0.0, 1.0, where),
+            "height": _wear_unit(blk, "height", 0.4, 0.0, 1000.0, where),
+            "falloff": _wear_unit(blk, "falloff", 0.25, 1e-3, 100.0, where),
+            "color": _wear_color(blk, "color", where) or [0.09, 0.07, 0.05, 1.0],
+            "roughness": _wear_unit(blk, "roughness", 0.9, 0.0, 1.0, where),
+            "splatter": _wear_unit(blk, "splatter", 0.5, 0.0, 1.0, where),
+            "ground": ground}
+
+
+def _wear_dirt_ground(objs, dirt, mat_name):
+    """The world z the dirt's height is measured from, and what it was read off: the named ground's lowest point, else
+    the lowest point of the meshes using the material (their bounding boxes in world space)."""
+    from mathutils import Vector   # noqa: PLC0415
+    if dirt.get("ground"):
+        src = [bpy.data.objects[dirt["ground"]]]
+        what = "the lowest point of '%s' (dirt.ground)" % dirt["ground"]
+    elif objs:
+        src = objs
+        what = "the lowest point of the %d mesh%s using '%s'" % (len(objs), "" if len(objs) == 1 else "es", mat_name)
+    else:
+        return 0.0, "world z 0: no mesh uses '%s' and no dirt.ground was given" % mat_name
+    z = min((o.matrix_world @ Vector(tuple(c))).z for o in src for c in o.bound_box)
+    return float(z), what
 
 
 def _weathering_plan(raw):
@@ -746,7 +1047,7 @@ def _weathering_plan(raw):
     if raw is True:
         raw = {}
     if not isinstance(raw, dict):
-        raise MifOpError("weathering is {edgeWear, grime, rust, scratches, roughnessVariation, colorVariation, scale, "
+        raise MifOpError("weathering is {edgeWear, grime, rust, scratches, dirt, roughnessVariation, colorVariation, scale, "
                          "seed}, true for the defaults, or false to remove it; got %r. NOTHING was changed." % (raw,))
     bad = sorted(set(raw) - set(_WEAR_KEYS))
     if bad:
@@ -790,6 +1091,15 @@ def _weathering_plan(raw):
                                  "crisp on any mesh) or pointiness (per vertex - needs a dense mesh); got %r. NOTHING "
                                  "was changed." % blk.get("source"))
             p["source"] = src
+            style = str(blk.get("style", "band")).lower()
+            if style not in _WEAR_EDGE_STYLES:
+                raise MifOpError("weathering.edgeWear.style is band (default: the edge's whole width, broken by one "
+                                 "noise) or chips (paint chipped off convex edges and corners in pieces of many sizes, "
+                                 "none in the creases); got %r. NOTHING was changed." % blk.get("style"))
+            p["style"] = style
+            if style == "chips" and src == "pointiness":
+                raise MifOpError("weathering.edgeWear.style chips finds the edges itself (a Bevel node), so source "
+                                 "pointiness does not apply - leave source out, or use style band. NOTHING was changed.")
         else:
             p["distance"] = _wear_unit(blk, "distance", 0.2, 1e-4, 100.0, where)
             if blk.get("distance") is not None:
@@ -835,6 +1145,7 @@ def _weathering_plan(raw):
                  "metallic": _wear_unit(blk, "metallic", None, 0.0, 1.0, where),
                  "bump": _wear_unit(blk, "bump", 0.2, 0.0, 1.0, where)}
         plan[key] = p
+    plan["dirt"] = _wear_dirt_plan(raw.get("dirt"))
     plan["roughnessVariation"] = _wear_unit(raw, "roughnessVariation", 0.15, 0.0, 1.0, "weathering")
     plan["colorVariation"] = _wear_unit(raw, "colorVariation", 0.12, 0.0, 1.0, "weathering")
     plan["scale"] = _wear_unit(raw, "scale", 4.0, 1e-3, 1e4, "weathering")
@@ -842,6 +1153,13 @@ def _weathering_plan(raw):
         plan["given"].add("scale")
     plan["seed"] = _wear_unit(raw, "seed", 0.0, -1e6, 1e6, "weathering")
     plan["regions"] = _wear_regions_plan(raw.get("regions"))
+    if any(r["region"] in _PROP_REGIONS for r in plan["regions"]):
+        for key in ("edgeWear", "grime"):
+            if key not in raw and plan[key] is not None:
+                plan[key]["amount"] = 0.12
+        for key in ("roughnessVariation", "colorVariation"):
+            if key not in raw:
+                plan[key] *= 0.2
     for key in ("objects", "armature"):
         if raw.get(key) is not None and not plan["regions"]:
             raise MifOpError("weathering.%s says where the region masks go, and no regions were given. NOTHING was "
@@ -857,7 +1175,8 @@ def _weathering_plan(raw):
         raise MifOpError("weathering.armature is an armature's name, got %r. NOTHING was changed." % (arm,))
     plan["armature"] = arm
     if plan["edgeWear"] is None and plan["grime"] is None and not plan["roughnessVariation"] \
-            and not plan["colorVariation"] and not plan["regions"] and plan["rust"] is None and plan["scratches"] is None:
+            and not plan["colorVariation"] and not plan["regions"] and plan["rust"] is None and plan["scratches"] is None \
+            and plan["dirt"] is None:
         raise MifOpError("weathering with edgeWear and grime off and no variation adds nothing - pass false to remove "
                          "it. NOTHING was changed.")
     return plan
@@ -866,9 +1185,15 @@ def _weathering_plan(raw):
 _WEAR_THIN_MAX_VERTS = 400000          # loose parts are found per object up to this many vertices; past it, not measured
 
 
-def _wear_thinnest(objs):
-    """(object name, thickness in metres) of the thinnest loose part - the smallest extent of its world bounding box - or
-    None. A plate is thin along its own normal, which an axis-aligned box measures when the plate is axis-aligned."""
+def _wear_thinnest(objs, mat=None):
+    """(object name, thickness in metres, part {vertices, centre}) of the thinnest loose part - the smallest extent of its
+    world bounding box - or None. A plate is thin along its own normal, which an axis-aligned box measures when the
+    plate is axis-aligned.
+
+    ONLY PARTS THE MATERIAL TOUCHES (1.5.6, spec L13531, found 2026-12-07): weathering a paint warned that edgeWear was
+    over half the thickness of a 3 mm part of a multi-material mesh - a glass panel in another slot, while the painted
+    parts were 17 mm and up. With mat, a loose part counts only when at least one of its faces is in a slot holding
+    mat, and the part is named (its vertex count and world centre) so it can be found."""
     import numpy as np                                               # noqa: PLC0415
     best = None
     for o in objs:
@@ -876,6 +1201,21 @@ def _wear_thinnest(objs):
         nv = len(me.vertices)
         if not nv or nv > _WEAR_THIN_MAX_VERTS:
             continue
+        uses = None
+        if mat is not None:
+            slots = [i for i, sl in enumerate(o.material_slots) if sl.material == mat]
+            n_p, n_l = len(me.polygons), len(me.loops)
+            starts = np.empty(n_p, dtype=np.int64)
+            me.polygons.foreach_get("loop_start", starts)
+            totals = np.empty(n_p, dtype=np.int64)
+            me.polygons.foreach_get("loop_total", totals)
+            mi = np.empty(n_p, dtype=np.int64)
+            me.polygons.foreach_get("material_index", mi)
+            lv = np.empty(n_l, dtype=np.int64)
+            me.loops.foreach_get("vertex_index", lv)
+            loop_mat = np.repeat(np.isin(mi, slots), totals)
+            uses = np.zeros(nv, dtype=bool)
+            uses[lv[loop_mat]] = True
         co = np.empty(nv * 3, dtype=np.float64)
         me.vertices.foreach_get("co", co)
         co = co.reshape(nv, 3)
@@ -896,12 +1236,16 @@ def _wear_thinnest(objs):
                 parent[ra] = rb
         roots = np.array([root(i) for i in range(nv)])
         for r in np.unique(roots):
-            pts = co[roots == r]
+            sel = roots == r
+            if uses is not None and not uses[sel].any():
+                continue
+            pts = co[sel]
             if len(pts) < 4:
                 continue
             t = float((pts.max(axis=0) - pts.min(axis=0)).min())
             if t > 1e-6 and (best is None or t < best[1]):
-                best = (o.name, t)
+                c = (pts.max(axis=0) + pts.min(axis=0)) / 2.0
+                best = (o.name, t, {"vertices": int(len(pts)), "centre": [round(float(v), 4) for v in c]})
     return best
 
 
@@ -918,6 +1262,13 @@ def _wear_size_defaults(mat, plan):
     if plan.get("objects"):
         objs = [o for o in objs if o.name in plan["objects"]] or objs
     resolved, warns = {}, []
+    if plan.get("dirt") is not None:
+        z, what = _wear_dirt_ground(objs, plan["dirt"], mat.name)
+        plan["dirt"]["baseZ"] = round(z, 6)
+        resolved["dirtGround"] = {"z": round(z, 6), "from": what,
+                                  "band": "full dirt below z %.4g, none above z %.4g (world, broken by splatter)"
+                                          % (z + plan["dirt"]["height"] - 0.5 * plan["dirt"]["falloff"],
+                                             z + plan["dirt"]["height"] + 0.5 * plan["dirt"]["falloff"])}
     if not objs:
         resolved["from"] = "the fixed defaults: no mesh uses the material, so it has no size"
         return resolved, warns
@@ -929,14 +1280,22 @@ def _wear_size_defaults(mat, plan):
         local.append(max(max(c[i] for c in bb) - min(c[i] for c in bb) for i in range(3)))
     local.sort()
     lsize = local[len(local) // 2]
-    thin = _wear_thinnest(objs)
+    thin = _wear_thinnest(objs, mat)
     resolved.update(objectSize=round(size, 6), objects=len(objs),
-                    thinnestPart=({"object": thin[0], "thickness": round(thin[1], 6)} if thin else None))
+                    thinnestPart=({"object": thin[0], "thickness": round(thin[1], 6), "part": thin[2],
+                                   "of": "loose parts with a face in '%s'" % mat.name} if thin else None))
     edge, grime = plan.get("edgeWear"), plan.get("grime")
     given = plan.get("given") or set()
     if edge is not None:
         if "edgeWear.width" in given:
             resolved["edgeWear.width"] = {"value": edge["width"], "from": "given"}
+        elif edge.get("style") == "chips":
+            # A CHIP'S REACH COMES FROM THE OBJECT, NOT ITS THINNEST PART (1.5.6): chips are cut by a noise, so a thin
+            # part is chipped in pieces rather than read as one edge; clamped to a hinge pin's 0.35 x 2 mm, the
+            # chips were hairlines
+            w, why = min(max(0.012 * size, 0.001), 0.02), "0.012 x the object's size %.3g m (chips)" % size
+            edge["width"] = round(w, 6)
+            resolved["edgeWear.width"] = {"value": edge["width"], "from": why}
         else:
             w = min(max(0.02 * size, 0.002), 0.05)
             why = "0.02 x the object's size %.3g m" % size
@@ -944,20 +1303,24 @@ def _wear_size_defaults(mat, plan):
                 w, why = max(0.35 * thin[1], 0.0005), "0.35 x the thinnest part (%s, %.3g m)" % (thin[0], thin[1])
             edge["width"] = round(w, 6)
             resolved["edgeWear.width"] = {"value": edge["width"], "from": why}
-        if thin and edge["width"] > 0.5 * thin[1]:
-            warns.append("edgeWear width %.3g m is over half the thickness of a part of '%s' (%.3g m): the whole of "
-                         "that part reads as edge - bare edge color everywhere. Narrow it, or leave width unset."
-                         % (edge["width"], thin[0], thin[1]))
+        if thin and edge["width"] > 0.5 * thin[1] and edge.get("style") != "chips":
+            warns.append("edgeWear width %.3g m is over half the thickness of a part of '%s' that uses '%s' (%.3g m; "
+                         "%d vertices around %s): the whole of that part reads as edge - bare edge color everywhere. "
+                         "Narrow it, or leave width unset."
+                         % (edge["width"], thin[0], mat.name, thin[1], thin[2]["vertices"], thin[2]["centre"]))
     if grime is not None:
         if "grime.distance" in given:
             resolved["grime.distance"] = {"value": grime["distance"], "from": "given"}
         else:
             grime["distance"] = round(min(max(0.2 * size, 0.02), 1.0), 6)
             resolved["grime.distance"] = {"value": grime["distance"], "from": "0.2 x the object's size %.3g m" % size}
+    if lsize > 1e-6:
+        plan["partScale"] = round(min(max(4.0 / lsize, 0.25), 100.0), 6)     # what the chips' colour variation reads
+        plan["localPerWorld"] = lsize / size if size > 1e-6 else 1.0         # a chip's reach in the noise's own units
     if "scale" in given:
         resolved["scale"] = {"value": plan["scale"], "from": "given"}
     elif lsize > 1e-6:
-        plan["scale"] = round(min(max(4.0 / lsize, 0.25), 100.0), 6)
+        plan["scale"] = plan["partScale"]
         resolved["scale"] = {"value": plan["scale"], "from": "4 / the object's local size %.3g" % lsize}
     return resolved, warns
 
@@ -1014,6 +1377,15 @@ def _wear_originals(tree, nodes):
     out = {}
     for input_name, holders, ident, const in _WEAR_ENTRIES:
         node = next((nodes[h] for h in holders if h in nodes), None)
+        if input_name == "Normal" and node is None:
+            # Regions are appended after all standard bumps. Find the first in link order,
+            # since an in-place rebuild can leave the nodes in a different creation order.
+            for name, candidate in nodes.items():
+                if name.startswith("MifWear Region ") and name.endswith(" Bump"):
+                    normal = candidate.inputs["Normal"]
+                    if not normal.is_linked or not normal.links[0].from_node.name.startswith(_WEAR_PREFIX):
+                        node = candidate
+                        break
         if node is None:
             continue
         hin = node.inputs[0] if ident is None else next(s for s in node.inputs if s.identifier == ident)
@@ -1064,6 +1436,97 @@ def _wear_new(tree, frame, bl, name, loc, **props):
     return n
 
 
+# CHIPS, NOT A STRIPE (1.5.6, found 2026-12-14 comparing two builds of one worn prop): the band style put the same soft
+# light stripe along every edge - the edge mask times one noise, cut at 1 - amount, passes the whole band once amount is
+# high - and wore the inside edges of grooves as much as the outside ones. Paint chips off where things knock it: the
+# convex edges, most at the corners, in pieces of many sizes with stretches of edge left whole. chips builds that:
+#   reach    a Bevel of its own, radius the width, its curvature mapped so an edge already rounded in the mesh still
+#            reads 1 on it, falling to 0 at the reach - how close to an edge a texel is
+#   convex   Ambient Occlusion looking OUT of the surface within the reach: a crease's other face is in reach, so a
+#            groove's inner edges read occluded and are not worn; a convex edge and a flat face reach nothing (1).
+#            MEASURED, NOT INSIDE: AO looking inside marked whole faces of a sheet-metal box as edge, because its 2 mm
+#            walls put the inner face within reach everywhere (2026-12-14).
+#   corner   where three faces meet the Bevel normal leans further than on an edge, and the corner gets extra
+#   noise    one 0-1 field from three noises in object space: region (broad, at the part's scale - which stretches of an
+#            edge wear at all), size (features about 1.6 x the reach - a chip) and outline (about 0.4 x it, distorted -
+#            its ragged rim). THE CHIPS ARE SIZED BY width, not by scale: scale 48 on a 0.4 m box made them 1 mm specks
+#   cut      a chip where noise (0 to 0.93) + 0.85 x amount x (reach x convex + corner) passes 1, crisply (0.02 wide):
+#            at the edge itself amount is how much of it chips, fewer further in, none past the reach; amount 1 still
+#            leaves some of the edge painted
+_WEAR_EDGE_STYLES = ("band", "chips")
+# name, (the part's scale x, or 1 / (x times the reach)), detail, roughness, distortion, weight
+_CHIP_NOISES = (("Region", ("part", 0.6), 2.0, 0.5, 0.0, 0.25), ("Size", ("reach", 1.6), 3.0, 0.5, 0.0, 0.5),
+                ("Outline", ("reach", 0.4), 8.0, 0.7, 0.5, 0.25))
+
+
+def _wear_chips(tree, frame, edge_p, tc, plan, at):
+    x, y = at[0], at[1] - 2400
+    reach = edge_p["width"]
+    lreach = max(reach * (plan.get("localPerWorld") or 1.0), 1e-6)
+    seed = plan["seed"]
+    cm = _wear_new(tree, frame, "ShaderNodeMapping", "ChipMapping", (x - 400, y - 600))
+    tree.links.new(tc.outputs["Object"], cm.inputs["Vector"])
+    cm.inputs["Location"].default_value = (seed * 11.3, seed * 4.79, seed * 6.91)
+    bev = _wear_new(tree, frame, "ShaderNodeBevel", "ChipBevel", (x - 400, y))
+    bev.samples = 16
+    bev.inputs["Radius"].default_value = reach
+    geo = _wear_new(tree, frame, "ShaderNodeNewGeometry", "ChipGeometry", (x - 400, y - 200))
+    dot = _wear_new(tree, frame, "ShaderNodeVectorMath", "ChipDot", (x - 200, y), operation="DOT_PRODUCT")
+    tree.links.new(bev.outputs["Normal"], dot.inputs[0])
+    tree.links.new(geo.outputs["Normal"], dot.inputs[1])
+    curv = _wear_math(tree, frame, "ChipCurvature", (x, y), "SUBTRACT", 1.0,
+                      next(s for s in dot.outputs if s.name == "Value"))
+    # 0.07 is full: a game prop's corner is usually a 45-degree chamfer, two bends of 1 - cos(22.5) = 0.076 each, where a
+    # square edge reads about 0.29; 0.02 cuts the low tail, which the stochastic Bevel averaged into a grey halo
+    near = _wear_maprange(tree, frame, "ChipNear", (x + 200, y), curv, 0.02, 0.07)
+    aoo = _wear_new(tree, frame, "ShaderNodeAmbientOcclusion", "ChipConvexAO", (x, y - 200), samples=16,
+                    only_local=True, inside=False)
+    aoo.inputs["Distance"].default_value = reach
+    convex = _wear_maprange(tree, frame, "ChipConvex", (x + 200, y - 200), aoo.outputs["AO"], 0.86, 0.96)
+    gated = _wear_math(tree, frame, "ChipGated", (x + 400, y), "MULTIPLY", near, convex)
+    corner = _wear_maprange(tree, frame, "ChipCorner", (x + 200, y - 350), curv, 0.3, 0.45, 0.0, 0.8)
+    corner = _wear_math(tree, frame, "ChipCornerGated", (x + 400, y - 350), "MULTIPLY", corner, convex)
+    shape = _wear_math(tree, frame, "ChipShape", (x + 600, y), "ADD", gated, corner)
+    field = None
+    for i, (key, (unit, k), det, rough, dist, weight) in enumerate(_CHIP_NOISES):
+        n = _wear_new(tree, frame, "ShaderNodeTexNoise", "Chip%sNoise" % key, (x, y - 600 - 200 * i))
+        tree.links.new(cm.outputs["Vector"], n.inputs["Vector"])
+        n.inputs["Scale"].default_value = ((plan.get("partScale") or plan["scale"]) * k if unit == "part"
+                                           else 1.0 / (k * lreach))
+        n.inputs["Detail"].default_value = det
+        if "Roughness" in n.inputs:
+            n.inputs["Roughness"].default_value = rough
+        if "Distortion" in n.inputs:
+            n.inputs["Distortion"].default_value = dist
+        part = _wear_math(tree, frame, "Chip%sWeight" % key, (x + 200, y - 600 - 200 * i), "MULTIPLY",
+                          n.outputs["Fac"], weight)
+        field = part if field is None else _wear_math(tree, frame, "Chip%sSum" % key, (x + 400, y - 600 - 200 * i),
+                                                      "ADD", field, part)
+    # a weighted sum of Noise Facs sits near 0.5 +- 0.1: stretched so the cut at the edge passes about `amount` of it
+    # AND HELD UNDER 0.93, below where the rim starts (0.95): at 1 the noise alone painted dark rims on flat faces
+    field = _wear_maprange(tree, frame, "ChipField", (x + 600, y - 600), field, 0.4, 0.6, 0.0, 0.93)
+    push = _wear_math(tree, frame, "ChipPush", (x + 800, y), "MULTIPLY", shape, 0.85 * edge_p["amount"])
+    t = _wear_math(tree, frame, "ChipCut", (x + 1000, y), "ADD", field, push)
+    wear = _wear_maprange(tree, frame, "Wear", (x + 1200, at[1] - 1100), t, 1.0, 1.02, out_hi=_wear_top(edge_p))
+    # THE RIM: the paint and primer broken round a chip read as a thin dark line, which is what makes it a chip and not
+    # a light patch
+    rim = _wear_maprange(tree, frame, "ChipRim", (x + 1200, y - 200), t, 0.95, 1.0, 0.0,
+                         0.75 * _wear_top(edge_p))
+    return wear, rim
+
+
+def _wear_top(layer):
+    """A layer mask's top value: 0 at amount 0, so the layer paints nothing, else 1.
+
+    AMOUNT 0 IS NONE (1.5.6, spec L13676, found 2026-12-08): with grime amount 0 the creases still rendered dark flecks,
+    because each mask's Map Range starts at 1 - amount (x 0.8 for grime) while what feeds it - a cavity times
+    (noise + 0.35), an edge times (noise + 0.1) - can pass that. Only grime false removed it, and the reply echoed amount
+    0.0 as if it were off. Holding the mask at 0 keeps the chain's node names (a re-tune updates it in place) and bakes
+    the same as the layer off. Edge wear, rust and scratches share the threshold, so they share the rule. What an amount
+    just above 0 paints is spec L11120's question (a ramp to nothing), left as it is here."""
+    return 0.0 if layer["amount"] <= 0.0 else 1.0
+
+
 def _wear_maprange(tree, frame, name, loc, src, lo, hi, out_lo=0.0, out_hi=1.0):
     mr = _wear_new(tree, frame, "ShaderNodeMapRange", name, loc, clamp=True)
     if "data_type" in mr.bl_rna.properties:
@@ -1090,6 +1553,10 @@ def _wear_math(tree, frame, name, loc, op, a, b, clamp=False):
 
 def _wear_mix(tree, frame, name, loc, data_type, a, b, fac):
     mx = _wear_new(tree, frame, "ShaderNodeMix", name, loc)
+    return _mix_sources(tree, mx, data_type, a, b, fac)
+
+
+def _mix_sources(tree, mx, data_type, a, b, fac):
     mx.data_type = data_type
     kind = "Color" if data_type == "RGBA" else "Float"
     ins = {s.identifier: s for s in mx.inputs}
@@ -1131,7 +1598,19 @@ def _wear_out(tree, frame, src, sock, loc):
 # the bones named, or by a rule off the armature's bones (role_bones reads them by name; the character faces -y of the
 # armature, its left at +x). The shader reads the attribute (an Attribute node), so the same material on a mesh without
 # it is untouched, and bake_texture_set bakes it with the rest.
+_PROP_REGIONS = {
+    "topRim": ("wear", 0.04, 0.85), "bottomRing": ("wear", 0.04, 0.95),
+    "ribs": ("wear", 0.05, 0.65), "lowerSplash": ("grime", 0.28, 0.8),
+    "groundContact": ("grime", 0.05, 0.9), "carryingCorners": ("wear", 0.08, 0.7),
+    "foundationSplash": ("grime", 0.4, 0.8), "roofRunoff": ("grime", 0.25, 0.65),
+    "postBases": ("grime", 0.09, 0.8), "walkingStrip": ("wear", 0.35, 0.65),
+}
+# Semantic parts have no reliable location in an arbitrary mesh. Read the named group.
+_PROP_GROUPS = ("bung", "fasteners", "endGrain", "treadNosing", "handContact", "wheelSpray", "doorHandles",
+                "loadingLip", "sill", "panelSeams", "windowCorners", "shelteredSurfaces")
+_PROP_REGIONS.update({key: ("wear", 0.05, 0.8) for key in _PROP_GROUPS})
 _WEAR_REGIONS = {
+    **_PROP_REGIONS,
     # region: (kind, radius or band width in metres, strength)
     "knees": ("wear", 0.09, 0.8),
     "seat": ("wear", 0.15, 0.7),
@@ -1146,7 +1625,8 @@ _WEAR_KINDS = {
     "grease": ([0.022, 0.017, 0.012, 1.0], 0.38),
     "grime": ([0.11, 0.092, 0.065, 1.0], 0.95),
 }
-_WEAR_REGION_KEYS = ("region", "strength", "kind", "vertexGroup", "bones", "radius", "color", "roughness")
+_WEAR_REGION_KEYS = ("region", "strength", "kind", "vertexGroup", "bones", "radius", "color", "roughness",
+                     "metallic", "bump", "affectColor", "affectRoughness")
 _WEAR_ATTR = "MifWear_"
 
 
@@ -1167,7 +1647,7 @@ def _wear_regions_plan(raw):
             raise MifOpError("%s has no %s - its keys are %s. NOTHING was changed."
                              % (where, ", ".join(bad), ", ".join(_WEAR_REGION_KEYS)))
         name = blk["region"]
-        if name not in _WEAR_REGIONS:
+        if not isinstance(name, str) or name not in _WEAR_REGIONS:
             raise MifOpError("%s.region %r is not one of %s. NOTHING was changed."
                              % (where, name, ", ".join(_WEAR_REGIONS)))
         if name in seen:
@@ -1186,13 +1666,19 @@ def _wear_regions_plan(raw):
         if bones is not None and (not isinstance(bones, (list, tuple)) or not bones or
                                   not all(isinstance(b, str) and b for b in bones)):
             raise MifOpError("%s.bones is a list of bone names, got %r. NOTHING was changed." % (where, bones))
+        if name in _PROP_GROUPS and vg is None and not bones:
+            vg = name
         kc, kr = _WEAR_KINDS[kind]
         col = _wear_color(blk, "color", where)
         rough = _wear_unit(blk, "roughness", None, 0.0, 1.0, where)
         out.append({"region": name, "kind": kind, "strength": _wear_unit(blk, "strength", str0, 0.0, 1.0, where),
                     "radius": _wear_unit(blk, "radius", rad0, 1e-3, 2.0, where), "vertexGroup": vg,
                     "bones": list(bones) if bones else None, "color": col or kc, "roughness": rough
-                    if rough is not None else kr})
+                    if rough is not None else kr,
+                    "metallic": _wear_unit(blk, "metallic", None, 0.0, 1.0, where),
+                    "bump": _wear_unit(blk, "bump", 0.0, 0.0, 1.0, where),
+                    "affectColor": take_bool(blk, "affectColor", default=True),
+                    "affectRoughness": take_bool(blk, "affectRoughness", default=True)})
     return out
 
 
@@ -1216,6 +1702,35 @@ def _wear_arm_of(obj, name):
     if a is None and obj.parent is not None and obj.parent.type == "ARMATURE":
         a = obj.parent
     return a
+
+
+def _prop_mask(name, pts, rad):
+    """World-axis bands per upright mesh. Drum rings use the outer ellipse of its XY bounds."""
+    if not pts:
+        return []
+    lo = [min(p[i] for p in pts) for i in range(3)]
+    hi = [max(p[i] for p in pts) for i in range(3)]
+    cx, cy = [(lo[i] + hi[i]) / 2 for i in range(2)]
+    rx, ry = max(hi[0] - cx, 1e-8), max(hi[1] - cy, 1e-8)
+    height = hi[2] - lo[2]
+
+    def distance(p):
+        x, y, z = abs(p[0] - cx), abs(p[1] - cy), p[2] - lo[2]
+        if name == "carryingCorners":
+            return math.hypot(rx - x, ry - y, min(z, height - z))
+        if name == "walkingStrip":
+            return x
+        if name == "roofRunoff":
+            return height - z
+        if name in ("topRim", "bottomRing", "ribs"):
+            band = height - z if name == "topRim" else z
+            if name == "ribs":
+                band = min(abs(z - height / 3), abs(z - 2 * height / 3))
+            inset = abs(1 - math.hypot(x / rx, y / ry)) * min(rx, ry)
+            return math.hypot(inset, band)
+        return z
+
+    return [_wear_falloff(distance(p), rad) for p in pts]
 
 
 def _wear_region_masks(mat, plan):
@@ -1246,7 +1761,8 @@ def _wear_region_masks(mat, plan):
         pts = [mw @ v.co for v in me.vertices]
         nrm = [(m3 @ v.normal).normalized() for v in me.vertices]
         arm = None
-        need_arm = [r for r in plan["regions"] if not r["vertexGroup"]]
+        need_arm = [r for r in plan["regions"] if not r["vertexGroup"] and
+                    (r["bones"] or r["region"] not in _PROP_REGIONS)]
         if need_arm:
             arm = _wear_arm_of(obj, plan["armature"])
             if arm is None and not plan["objects"]:
@@ -1298,6 +1814,8 @@ def _wear_region_masks(mat, plan):
                 for p in pts:
                     d = min((p - _closest_on(p, h, t, intersect_point_line)).length for h, t in segs)
                     vals.append(_wear_falloff(d, rad))
+            elif name in _PROP_REGIONS:
+                vals = _prop_mask(name, pts, rad)
             elif name in ("knees", "seat", "hands", "chest"):
                 # A JOINT'S BAND, measured ALONG the limb: the knee is inside the leg, so a distance from the joint
                 # never reached the cloth a leg's radius away (2026-11-07: 0.07 at most on a pair of overalls). Each
@@ -1399,6 +1917,8 @@ def _wear_region_masks(mat, plan):
     rows = [{"region": r["region"], "kind": r["kind"], "strength": r["strength"], "radius": r["radius"],
              "source": ("vertexGroup " + r["vertexGroup"]) if r["vertexGroup"] else
                        ("bones " + ", ".join(r["bones"])) if r["bones"] else "rule",
+             "metallic": r["metallic"], "bump": r["bump"], "affectColor": r["affectColor"],
+             "affectRoughness": r["affectRoughness"],
              "attribute": _WEAR_ATTR + r["region"], "objects": totals[r["region"]][2]} for r in plan["regions"]]
     return out, rows, skipped
 
@@ -1457,6 +1977,34 @@ def _wear_external_links(tree, bsdf):
     return out
 
 
+def _wear_layers_on_top(tree, bsdf):
+    """{Principled input identifier: the caller's socket feeding it} for each input fed by a node of the caller's own that
+    has a MifWear node somewhere upstream - a layer mixed on top of the weathering outputs.
+
+    FOUND 2026-12-08: outputs -> a Mix -> the Principled was bypassed by a second weathering call, which linked the
+    outputs straight to the Principled again while replying externalLinksKept 4, externalLinksLost [] - the Mix's own
+    link into the Principled is not a MifWear link, so nothing counted it."""
+    out = {}
+    for sock in bsdf.inputs:
+        if not sock.is_linked:
+            continue
+        src = sock.links[0].from_socket
+        if src.node.name.startswith(_WEAR_PREFIX):
+            continue
+        seen, stack = set(), [src.node]
+        while stack and len(seen) < 512:
+            n = stack.pop()
+            if id(n) in seen:
+                continue
+            seen.add(id(n))
+            if n.name.startswith(_WEAR_PREFIX):
+                out[sock.identifier] = src
+                break
+            for i in n.inputs:
+                stack.extend(lk.from_node for lk in i.links)
+    return out
+
+
 def _weathering_apply(mat, bsdf, plan):
     """Build the chain, or UPDATE the one there IN PLACE: every node keeps its name, links a caller made into or out of
     MifWear nodes survive, a node this plan does not use is removed, and an input the chain no longer drives gets back
@@ -1465,6 +2013,7 @@ def _weathering_apply(mat, bsdf, plan):
     existing = {n.name: n for n in _wear_nodes(tree)}
     originals = _wear_originals(tree, existing)
     before = _wear_external_links(tree, bsdf)
+    on_top = _wear_layers_on_top(tree, bsdf) if existing else {}
     _WEAR_REUSE["old"], _WEAR_REUSE["touched"] = dict(existing), set()
     try:
         frame = _WEAR_REUSE["old"].pop("%s Frame" % _WEAR_PREFIX, None)
@@ -1482,11 +2031,25 @@ def _weathering_apply(mat, bsdf, plan):
                 _wear_restore(tree, sock, orig)
     finally:
         _WEAR_REUSE["old"], _WEAR_REUSE["touched"] = {}, set()
+    kept_on_top = []
+    for ident, src in on_top.items():
+        sock = next((x for x in bsdf.inputs if x.identifier == ident), None)
+        # `==`, not `is`: Blender hands out a new wrapper for a node or a socket on every read, so `is` was never true and
+        # the caller's layer stayed bypassed (found 2026-12-14 live; the offline test's fake nodes are one object each)
+        if sock is None or not any(n == src.node for n in tree.nodes):
+            continue
+        if sock.is_linked and sock.links[0].from_socket == src:
+            continue
+        if not sock.is_linked or sock.links[0].from_node.name.startswith(_WEAR_PREFIX):
+            # the rebuild wired the chain straight in: the caller's layer goes back on top of it
+            tree.links.new(src, sock)
+            kept_on_top.append("%s.%s -> %s" % (src.node.name, src.name, sock.name))
     after = _wear_external_links(tree, bsdf)
     out["nodes"] = len(_wear_nodes(tree))
     out["updatedInPlace"] = bool(existing)
     out["externalLinksKept"] = len(before & after)
     out["externalLinksLost"] = sorted("%s.%s -> %s.%s" % k for k in before - after)
+    out["layersOnTopKept"] = sorted(kept_on_top) or None
     out["outputs"] = {k: "%s %s" % (_WEAR_PREFIX, v) for k, v in _WEAR_OUTPUTS.items()
                       if tree.nodes.get("%s %s" % (_WEAR_PREFIX, v)) is not None}
     return out
@@ -1526,11 +2089,29 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
         noises.append(_wear_maprange(tree, frame, "Noise%dC" % (i + 1), (base_x, base_y - 500 - 220 * i),
                                      nz.outputs["Fac"], 0.32, 0.68))
     n_break, n_fine, n_grime = noises
+    # CHIPS: COLOUR VARIES OVER THE PART, NOT OVER ITS CHIPS (1.5.6, found 2026-12-14). scale sizes every noise, so a
+    # caller asking for fine chips (scale 48 on a 0.4 m box) got its colour and roughness variation in 5 mm blotches - a
+    # cloudy paint. With chips, the variation reads one broad noise at the part's own scale (4 / its size), whatever
+    # scale says.
+    n_vary, n_vary_s, n_vary_h = n_fine, n_grime, n_break
+    if plan.get("edgeWear") is not None and plan["edgeWear"].get("style") == "chips":
+        vm = _wear_new(tree, frame, "ShaderNodeMapping", "VaryMapping", (base_x - 400, base_y - 1300))
+        tree.links.new(tc.outputs["Object"], vm.inputs["Vector"])
+        vm.inputs["Scale"].default_value = (plan.get("partScale") or plan["scale"],) * 3
+        vm.inputs["Location"].default_value = (seed * 3.71, seed * 1.93, seed * 8.17)
+        vn = _wear_new(tree, frame, "ShaderNodeTexNoise", "VaryNoise", (base_x - 200, base_y - 1300))
+        tree.links.new(vm.outputs["Vector"], vn.inputs["Vector"])
+        vn.inputs["Scale"].default_value = 0.8
+        vn.inputs["Detail"].default_value = 3.0
+        n_vary = n_vary_s = n_vary_h = _wear_maprange(tree, frame, "VaryNoiseC", (base_x, base_y - 1300),
+                                                      vn.outputs["Fac"], 0.32, 0.68)
     x = base_x + 250
-    wear = grime = None
+    wear = grime = rim = None
     # ---- edge mask
     edge_p = plan["edgeWear"]
-    if edge_p is not None:
+    if edge_p is not None and edge_p.get("style") == "chips":
+        wear, rim = _wear_chips(tree, frame, edge_p, tc, plan, (x, base_y))
+    elif edge_p is not None:
         if edge_p["source"] == "bevel":
             bev = _wear_new(tree, frame, "ShaderNodeBevel", "Bevel", (x, base_y - 1200))
             bev.samples = 8
@@ -1552,7 +2133,8 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
         mod = _wear_math(tree, frame, "EdgeBreak", (x + 800, base_y - 1100), "ADD", n_break, 0.1)
         t = _wear_math(tree, frame, "EdgePatchy", (x + 1000, base_y - 1100), "MULTIPLY", edge, mod)
         thr = 1.0 - edge_p["amount"]
-        wear = _wear_maprange(tree, frame, "Wear", (x + 1200, base_y - 1100), t, thr, thr + 0.08)
+        wear = _wear_maprange(tree, frame, "Wear", (x + 1200, base_y - 1100), t, thr, thr + 0.08,
+                              out_hi=_wear_top(edge_p))
     # ---- grime mask
     grime_p = plan["grime"]
     if grime_p is not None:
@@ -1564,7 +2146,8 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
         mod = _wear_math(tree, frame, "GrimeBreak", (x + 800, base_y - 1600), "ADD", n_grime, 0.35)
         t = _wear_math(tree, frame, "GrimePatchy", (x + 1000, base_y - 1600), "MULTIPLY", occ, mod)
         thr = 1.0 - grime_p["amount"]
-        grime = _wear_maprange(tree, frame, "Grime", (x + 1200, base_y - 1600), t, thr * 0.8, thr * 0.8 + 0.35)
+        grime = _wear_maprange(tree, frame, "Grime", (x + 1200, base_y - 1600), t, thr * 0.8, thr * 0.8 + 0.35,
+                               out_hi=_wear_top(grime_p))
     # ---- rust: patches of its own noise, fed by the grime (cavities rust first), with streaks running down the object's
     # z - a noise stretched along z - added under the threshold
     rust_p = plan.get("rust")
@@ -1590,7 +2173,7 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
         sk = _wear_math(tree, frame, "RustStreaks", (x + 200, y - 220), "MULTIPLY", sk, 0.5 * rust_p["streaks"])
         t = _wear_math(tree, frame, "RustSum", (x + 600, y), "ADD", rn, sk)
         thr = 1.0 - rust_p["amount"]
-        rust = _wear_maprange(tree, frame, "Rust", (x + 1200, y), t, thr, thr + 0.15)
+        rust = _wear_maprange(tree, frame, "Rust", (x + 1200, y), t, thr, thr + 0.15, out_hi=_wear_top(rust_p))
     # ---- scratches: thin lines (a Voronoi's distance to its cell edges) in patches, stretched along an axis
     scr_p = plan.get("scratches")
     scratch = None
@@ -1611,9 +2194,26 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
         # thinner line averages away in the bake (0.012 baked a 0.49 peak at 96 px on a 1 m cube)
         lines = _wear_maprange(tree, frame, "ScratchLines", (x, y), vo.outputs["Distance"], 0.0, 0.04, 1.0, 0.0)
         thr = 1.0 - scr_p["amount"]
-        patch = _wear_maprange(tree, frame, "ScratchPatch", (x, y - 200), n_grime, thr, thr + 0.2)
+        patch = _wear_maprange(tree, frame, "ScratchPatch", (x, y - 200), n_grime, thr, thr + 0.2,
+                               out_hi=_wear_top(scr_p))
         scratch = _wear_math(tree, frame, "Scratch", (x + 1200, y), "MULTIPLY", lines, patch, clamp=True)
-    # ---- region masks (clothes): the vertex attribute times strength, broken up by the grime noise
+    # ---- dirt: world height above the ground, broken by the grime noise, full below the band and none above it
+    dirt_p = plan.get("dirt")
+    dirt = None
+    if dirt_p is not None:
+        y = base_y - 3800
+        dgeo = _wear_new(tree, frame, "ShaderNodeNewGeometry", "DirtGeometry", (x - 400, y))
+        dz = _wear_new(tree, frame, "ShaderNodeSeparateXYZ", "DirtZ", (x - 200, y))
+        tree.links.new(dgeo.outputs["Position"], dz.inputs[0])
+        above = _wear_math(tree, frame, "DirtAbove", (x, y), "SUBTRACT", dz.outputs["Z"], dirt_p.get("baseZ", 0.0))
+        spread = 2.0 * dirt_p["splatter"] * max(dirt_p["falloff"], 0.02)
+        brk = _wear_maprange(tree, frame, "DirtBreak", (x + 200, y - 150), n_grime, 0.0, 1.0, -0.5 * spread,
+                             0.5 * spread)
+        broken = _wear_math(tree, frame, "DirtBroken", (x + 400, y), "ADD", above, brk)
+        lo = dirt_p["height"] - 0.5 * dirt_p["falloff"]
+        dirt = _wear_maprange(tree, frame, "Dirt", (x + 1200, y), broken, lo, lo + dirt_p["falloff"],
+                              dirt_p["amount"], 0.0)
+    # ---- region masks (clothes and props): the vertex attribute times strength, broken up by the grime noise
     regions = []
     for k, rg in enumerate(plan.get("regions") or []):
         y = base_y - 2000 - 260 * k
@@ -1626,18 +2226,21 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
         regions.append((rg, _wear_maprange(tree, frame, "Region %s Mask" % rg["region"], (x + 800, y), t, 0.05, 0.75)))
     # ---- base color: value breakup, then the wear color on the edges, scratches and rust, then the grime in the cavities
     cv = plan["colorVariation"]
+    # ONE PAINT, ONE HUE (1.5.6, found 2026-12-14): chips varies colour over the whole part, and there a hue swing of 3
+    # degrees turned one end of a red box orange and the other pink. With chips only the lightness and saturation vary.
+    hue = 0.0 if edge_p is not None and edge_p.get("style") == "chips" else 0.05 * cv
     hsv = _wear_new(tree, frame, "ShaderNodeHueSaturation", "ColorVar", (x + 1400, base_y))
     tree.links.new(base_col, hsv.inputs["Color"])
-    tree.links.new(_wear_maprange(tree, frame, "ValueVar", (x + 1200, base_y - 150), n_fine, 0.0, 1.0,
+    tree.links.new(_wear_maprange(tree, frame, "ValueVar", (x + 1200, base_y - 150), n_vary, 0.0, 1.0,
                                   1.0 - cv, 1.0 + cv), hsv.inputs["Value"])
     # SATURATION AND A LITTLE HUE VARY TOO, at a broader scale than the value: a value-only breakup measured a
     # saturation sd of 0.010 on a painted box against 0.040-0.138 on the worn wood and paint scans; +-1.5 x cv on the
     # chip noise overshot (0.174 on the metal against 0.096-0.103 for the painted metal scans) and read as clouds
 
-    tree.links.new(_wear_maprange(tree, frame, "SatVar", (x + 1200, base_y - 300), n_grime, 0.0, 1.0,
+    tree.links.new(_wear_maprange(tree, frame, "SatVar", (x + 1200, base_y - 300), n_vary_s, 0.0, 1.0,
                                   1.0 - 0.75 * cv, 1.0 + 0.75 * cv), hsv.inputs["Saturation"])
-    tree.links.new(_wear_maprange(tree, frame, "HueVar", (x + 1200, base_y - 450), n_break, 0.0, 1.0,
-                                  0.5 - 0.05 * cv, 0.5 + 0.05 * cv), hsv.inputs["Hue"])
+    tree.links.new(_wear_maprange(tree, frame, "HueVar", (x + 1200, base_y - 450), n_vary_h, 0.0, 1.0,
+                                  0.5 - hue, 0.5 + hue), hsv.inputs["Hue"])
     col = hsv.outputs["Color"]
     lifted = []
 
@@ -1651,6 +2254,11 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
             tree.links.new(base_col, lift.inputs["Color"])
             lifted.append(lift.outputs["Color"])
         return lifted[0]
+    if rim is not None:
+        dark = _wear_new(tree, frame, "ShaderNodeHueSaturation", "ChipRimColor", (x + 1400, base_y + 400))
+        dark.inputs["Value"].default_value = 0.25
+        tree.links.new(base_col, dark.inputs["Color"])
+        col = _wear_mix(tree, frame, "ChipRimMix", (x + 1600, base_y + 200), "RGBA", col, dark.outputs["Color"], rim)
     if wear is not None:
         wear_col = edge_p["color"] if edge_p["color"] is not None else lift_col()
         col = _wear_mix(tree, frame, "WearMix", (x + 1650, base_y), "RGBA", col, wear_col, wear)
@@ -1658,11 +2266,22 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
         sc_col = (scr_p["color"] if scr_p["color"] is not None else
                   edge_p["color"] if wear is not None and edge_p["color"] is not None else lift_col())
         col = _wear_mix(tree, frame, "ScratchMix", (x + 1700, base_y + 120), "RGBA", col, sc_col, scratch)
-    if rust is not None:
-        col = _wear_mix(tree, frame, "RustMix", (x + 1750, base_y + 240), "RGBA", col, rust_p["color"], rust)
-    if grime is not None:
-        col = _wear_mix(tree, frame, "GrimeMix", (x + 1850, base_y), "RGBA", col, grime_p["color"], grime)
+
+    def finish_col(col):
+        if rust is not None:
+            col = _wear_mix(tree, frame, "RustMix", (x + 1750, base_y + 240), "RGBA", col, rust_p["color"], rust)
+        if grime is not None:
+            col = _wear_mix(tree, frame, "GrimeMix", (x + 1850, base_y), "RGBA", col, grime_p["color"], grime)
+        if dirt is not None:
+            col = _wear_mix(tree, frame, "DirtMix", (x + 1950, base_y + 120), "RGBA", col, dirt_p["color"], dirt)
+        return col
+
+    props = any(rg["region"] in _PROP_REGIONS for rg, _ in regions)
+    if not props:
+        col = finish_col(col)
     for k, (rg, m) in enumerate(regions):
+        if not rg["affectColor"]:
+            continue
         rc = rg["color"]
         if rc is None:
             # RUBBED PALE: the cloth's own color, lighter and grayer - faded denim at a knee, not a painted patch
@@ -1674,10 +2293,12 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
             rc = lift.outputs["Color"]
         col = _wear_mix(tree, frame, "Region %s ColorMix" % rg["region"], (x + 2050 + 200 * k, base_y), "RGBA", col,
                         rc, m)
+    if props:
+        col = finish_col(col)
     _wear_out(tree, frame, col, s_col, (x + 2700, base_y))
     # ---- roughness: noise variation, then smoother where handled, rougher where dirty or rusted
     rv = plan["roughnessVariation"]
-    var = _wear_maprange(tree, frame, "RoughVarRange", (x + 1200, base_y - 400), n_fine, 0.0, 1.0, -rv, rv)
+    var = _wear_maprange(tree, frame, "RoughVarRange", (x + 1200, base_y - 400), n_vary, 0.0, 1.0, -rv, rv)
     r = _wear_math(tree, frame, "RoughVar", (x + 1400, base_y - 400), "ADD", base_r, var, clamp=True)
     smooth = []
 
@@ -1692,17 +2313,29 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
     if scratch is not None:
         sr = scr_p["roughness"] if scr_p["roughness"] is not None else smoothed()
         r = _wear_mix(tree, frame, "ScratchRoughMix", (x + 1700, base_y - 520), "FLOAT", r, sr, scratch)
-    if rust is not None:
-        r = _wear_mix(tree, frame, "RustRoughMix", (x + 1750, base_y - 640), "FLOAT", r, rust_p["roughness"], rust)
-    if grime is not None:
-        r = _wear_mix(tree, frame, "GrimeRoughMix", (x + 1850, base_y - 400), "FLOAT", r, grime_p["roughness"], grime)
+
+    def finish_r(r):
+        if rust is not None:
+            r = _wear_mix(tree, frame, "RustRoughMix", (x + 1750, base_y - 640), "FLOAT", r, rust_p["roughness"], rust)
+        if grime is not None:
+            r = _wear_mix(tree, frame, "GrimeRoughMix", (x + 1850, base_y - 400), "FLOAT", r, grime_p["roughness"], grime)
+        if dirt is not None:
+            r = _wear_mix(tree, frame, "DirtRoughMix", (x + 1950, base_y - 520), "FLOAT", r, dirt_p["roughness"], dirt)
+        return r
+
+    if not props:
+        r = finish_r(r)
     for k, (rg, m) in enumerate(regions):
+        if not rg["affectRoughness"]:
+            continue
         rr = rg["roughness"]
         if rr is None:
             rr = _wear_math(tree, frame, "Region %s Rough" % rg["region"], (x + 1850 + 200 * k, base_y - 600), "ADD",
                             base_r, 0.12, clamp=True)
         r = _wear_mix(tree, frame, "Region %s RoughMix" % rg["region"], (x + 2050 + 200 * k, base_y - 400), "FLOAT", r,
                       rr, m)
+    if props:
+        r = finish_r(r)
     _wear_out(tree, frame, r, s_rough, (x + 2700, base_y - 400))
     spliced = ["baseColor", "roughness", "metallic"]
     # ---- metallic, ALWAYS BUILT (a downstream graph built against MetalMix failed on a material without it): bare metal
@@ -1719,8 +2352,14 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
                                                                  "MAXIMUM", exposed, scratch)
     m = _wear_mix(tree, frame, "MetalMix", (x + 1650, base_y - 700), "FLOAT", base_m,
                   target if target is not None else base_m, exposed if exposed is not None else 0.0)
+    for k, (rg, mask) in enumerate(regions):
+        if rg["metallic"] is not None:
+            m = _wear_mix(tree, frame, "Region %s MetalMix" % rg["region"], (x + 1700 + 200 * k, base_y - 780),
+                          "FLOAT", m, rg["metallic"], mask)
     if rust is not None:
         m = _wear_mix(tree, frame, "RustMetal", (x + 1850, base_y - 700), "FLOAT", m, 0.0, rust)
+    if dirt is not None:
+        m = _wear_mix(tree, frame, "DirtMetal", (x + 1950, base_y - 820), "FLOAT", m, 0.0, dirt)
     _wear_out(tree, frame, m, s_metal, (x + 2700, base_y - 700))
     # ---- normal: the chipped edge and the scratches sit a little below the coat, rust a little above it
     orig_n = originals.get("Normal")
@@ -1735,6 +2374,9 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
         bumps.append(("ScratchBump", scratch, scr_p["bump"], 0.0005, True))
     if rust is not None and rust_p["bump"]:
         bumps.append(("RustBump", rust, rust_p["bump"], 0.001, False))
+    for rg, mask in regions:
+        if rg["bump"]:
+            bumps.append(("Region %s Bump" % rg["region"], mask, rg["bump"], 0.0005, True))
     for k, (nm, h, strength, dist, inv) in enumerate(bumps):
         bump = _wear_new(tree, frame, "ShaderNodeBump", nm, (x + 1850 + 200 * k, base_y - 900), invert=inv)
         bump.inputs["Strength"].default_value = strength
@@ -1747,13 +2389,44 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
         _wear_out(tree, frame, nrm_src, s_nrm, (x + 2700, base_y - 900))
         spliced.append("normal")
     return {"spliced": spliced, "nodes": len(_wear_nodes(tree)) + 0,
-            "edgeWear": edge_p, "grime": grime_p, "rust": rust_p, "scratches": scr_p,
+            "edgeWear": edge_p, "grime": grime_p, "rust": rust_p, "scratches": scr_p, "dirt": dirt_p,
             "roughnessVariation": rv, "colorVariation": cv,
             "scale": plan["scale"], "seed": seed, "regions": plan.get("regionRows") or [],
             "regionsSkipped": plan.get("regionsSkipped") or [],
+            "paintsNothing": [k for k, lp in (("edgeWear", edge_p), ("grime", grime_p), ("rust", rust_p),
+                                              ("scratches", scr_p), ("dirt", dirt_p))
+                              if lp is not None and lp["amount"] <= 0.0] or None,
             "preview": "Cycles renders the whole chain; EEVEE shows no edge wear (Bevel and Pointiness are Cycles "
                        "nodes) - bake_texture_set types BASE_COLOR, ROUGHNESS, METALLIC, NORMAL carries it to any "
                        "engine"}
+
+
+def _eevee_aniso_no_effect(mat, asked=None):
+    """The Principled anisotropic inputs a material uses, when the scene renders with EEVEE: {key: why}, or {}.
+
+    MEASURED NO EFFECT (1.5.6, spec L13102, found 2026-12-06): on Blender 5.0.1 EEVEE a metallic sphere rendered at
+    Anisotropic 0 and 0.9 differed by 0.0 in every pixel, max and mean, while every op that writes it answered ok - a
+    brushed-metal look built on it did nothing in the renderer most scenes use. `asked` limits the report to keys this
+    call wrote; without it, any anisotropic input in use is reported (set_material_settings)."""
+    engine = bpy.context.scene.render.engine
+    if "EEVEE" not in engine or mat is None or not getattr(mat, "use_nodes", False) or mat.node_tree is None:
+        return {}
+    found = {}
+    for node in mat.node_tree.nodes:
+        if node.type != "BSDF_PRINCIPLED":
+            continue
+        for key, sock_name in (("anisotropic", "Anisotropic"), ("anisotropicRotation", "Anisotropic Rotation"),
+                               ("tangent", "Tangent")):
+            if asked is not None and key not in asked:
+                continue
+            sock = node.inputs.get(sock_name)
+            if sock is None:
+                continue
+            used = sock.is_linked or (key == "anisotropic" and abs(float(getattr(sock, "default_value", 0.0))) > 1e-6)
+            if used:
+                found[key] = ("%s renders no differently under %s: measured on 5.0.1 EEVEE, Anisotropic 0 against 0.9 "
+                              "changed no pixel; Cycles renders it" % (sock_name, engine))
+    return found
 
 
 def op_set_material_properties(params):
@@ -1785,17 +2458,23 @@ def op_set_material_properties(params):
     of the Principled inputs, every mask driven by the mesh - edgeWear {amount 0.5, width 0.02 m, source bevel |
     pointiness, color, roughness, metallic, bump} on the convex edges (curvature from a Bevel node, or Pointiness),
     grime {amount 0.5, distance 0.2 m, color, roughness 0.9} where Ambient Occlusion is low, both broken up by object-space
-    noise; roughnessVariation (0.15) and colorVariation (0.12) vary the whole surface. Whatever fed an input stays under
+    noise; roughnessVariation (0.15) and colorVariation (0.12) vary the whole surface. A layer at amount 0 paints
+    nothing (its mask is held at 0, the nodes kept for a re-tune; paintsNothing names it). Whatever fed an input stays under
     the chain (a texture weathers in its own colors); a later baseColor / roughness / metallic writes the value under
     it. Calling again UPDATES IT IN PLACE (2026-11-25): the same node names, the links a caller made into or out of a
-    MifWear node kept (externalLinksKept), a layer turned off removed; weathering false removes it and restores each
-    input. Cycles renders it (Bevel and Pointiness are Cycles nodes); bake_texture_set BASE_COLOR, ROUGHNESS, METALLIC,
+    MifWear node kept (externalLinksKept), a node of the caller's mixed between the outputs and the Principled kept on
+    top (layersOnTopKept), a layer turned off removed; weathering false removes it and restores each input. Cycles renders it (Bevel and Pointiness are Cycles nodes); bake_texture_set BASE_COLOR, ROUGHNESS, METALLIC,
     NORMAL carries it to Unreal.
 
     RUST AND SCRATCHES (2026-11-25), each off unless given: rust {amount 0.4, scale 1 (x the chain's), streaks 0.5 (down
     the object's z), color, roughness 0.85, bump 0.3} - its own noise, fed by the grime, metallic 0 under it; scratches
     {amount 0.5, density 1, length 4, direction any | x | y | z, color, roughness, metallic, bump 0.2} - Voronoi edge
     lines in patches, bare metal where metallic is given (metallic = max(wear, scratch) x (1 - rust)).
+    DIRT FROM THE GROUND UP (1.5.6), off unless given: dirt {amount 0.6, height 0.4 m, falloff 0.25 m, color, roughness
+    0.9, splatter 0.5, ground (an object whose lowest point is the ground; default the lowest point of the meshes using
+    the material)} - world z above the ground, full below height - falloff/2 and none above height + falloff/2, the edge
+    broken by the grime noise, metallic 0 under it; weathering.resolved.dirtGround says the z and where it came from.
+    World z at the time of the call: re-run after moving the object.
     SIZED TO THE OBJECT (2026-11-25): edgeWear.width, grime.distance and scale, when not given, come from the meshes
     using the material (_wear_size_defaults): width 0.02 x the size and at most 0.35 x the thinnest loose part, distance
     0.2 x the size, scale 4 / the local size - a 1 m object keeps 0.02, 0.2 and 4. weathering.resolved names each value
@@ -1814,7 +2493,8 @@ def op_set_material_properties(params):
     by name). describe_material reads each back.
 
     REGIONS FOR CLOTHES (1.4): weathering.regions [{region, strength, kind, vertexGroup | bones, radius, color,
-    roughness}] - knees and seat (kind wear: the cloth rubbed pale and rougher, front and back), cuffs and hems (grime:
+    roughness, metallic, bump, affectColor, affectRoughness}] - props can use topRim, bottomRing, ribs,
+    lowerSplash and groundContact without bones. Clothing includes knees and seat (kind wear: the cloth rubbed pale and rougher, front and back), cuffs and hems (grime:
     a band along the open edges nearest the hands and feet, or all of them), hands (grease, darker and glossier, on the
     thighs where the hands hang) and chest (grease, the front at the top spine bone) - each a float attribute
     'MifWear_<region>' per vertex on every mesh using the material (weathering.objects narrows it), from a vertex group,
@@ -2004,6 +2684,12 @@ def op_set_material_properties(params):
         out["applied"].append("weathering")
     if preset_out is not None:
         out["preset"] = preset_out
+    no_effect = _eevee_aniso_no_effect(mat, asked=set(wanted))
+    if no_effect:
+        out["measuredNoEffect"] = no_effect
+        out["measuredNoEffectNote"] = ("written, and measured to change no pixel under %s: %s. Render with Cycles, or "
+                                       "build the brushed look from a stretched normal or roughness map."
+                                       % (bpy.context.scene.render.engine, ", ".join(sorted(no_effect))))
     out["blenderVersion"] = bpy.app.version_string
     return out
 
@@ -3211,9 +3897,11 @@ def op_bake_texture(params):
     ao_against = str(take(params, "aoAgainst", default="SOURCES", kind=str)).upper()
     if ao_against not in ("SOURCES", "SCENE"):
         raise MifOpError("aoAgainst is SOURCES (default) or SCENE, got %r. %s" % (params.get("aoAgainst"), tail))
-    if params.get("aoAgainst") is not None and (bake_type != "AO" or not sources):
-        raise MifOpError("aoAgainst chooses what a high-to-low AO bake's rays may hit - this is %s%s. %s"
-                         % (bake_type, "" if sources else " with no source", tail))
+    # A ONE-OBJECT AO BAKE TAKES aoAgainst SCENE TOO (1.5.6, spec L11244, found 2026-11-29): AO on one building piece
+    # hid the six others, so eaves never shaded walls and a deck never shaded its footings, and the AO looked plausible
+    # (self-occlusion only). SCENE keeps every other mesh as an occluder; the default still hides them and says so.
+    if params.get("aoAgainst") is not None and bake_type != "AO":
+        raise MifOpError("aoAgainst chooses what an AO bake's rays may hit - this is %s. %s" % (bake_type, tail))
     # A LIT BAKE FROM A SOURCE IS SHADOWED BY THE LOW: a COMBINED 4096 bake from a high came
     # out in black blotches, because the low just inside the high and an overlapping copy blocked the light rays. litAgainst
     # SOURCES (the default for a lit type with a source) turns every other renderable geometry object's diffuse, glossy,
@@ -3525,13 +4213,14 @@ def op_bake_texture(params):
     kept = baked | set(include)
     one_object = not pieces and not sources
     ao_sources = bake_type == "AO" and bool(sources) and ao_against == "SOURCES"
+    ao_scene_one = bake_type == "AO" and one_object and params.get("aoAgainst") is not None and ao_against == "SCENE"
     hidden, rays_off, lit_hidden = [], [], []
     try:
         for o in scene.objects:
             if o in kept or o.hide_render:
                 continue
             collision = o.name.upper().startswith(_COLLISION_PREFIXES)
-            if collision or ((one_object or ao_sources) and o.type in _GEOMETRY_TYPES):
+            if collision or ((one_object and not ao_scene_one or ao_sources) and o.type in _GEOMETRY_TYPES):
                 o.hide_render = True
                 hidden.append(o)
         if bake_type == "AO" and sources:
@@ -3883,6 +4572,9 @@ def op_bake_texture(params):
                          if no_isl else " - no ray from their islands reached their source"))
 
     warnings = []
+    ao_hidden = _ao_hidden_note(bake_type, one_object, hidden, include, obj.name)
+    if ao_hidden:
+        warnings.append(ao_hidden)
     island_cov = None
     if check_islands and masks is not None:
         island_cov = _island_coverage(plan, isl_maps, [w_ if w_ is not None else m_ & False
@@ -3983,7 +4675,7 @@ def op_bake_texture(params):
         "islandCoverage": island_cov, "normalCheck": normal_check, "warnings": warnings or None,
         # What the rays could not hit: every other geometry object for a one-object bake, collision meshes always.
         "excluded": len(hidden), "excludedNames": [o.name for o in hidden][:40],
-        "aoAgainst": ao_against if bake_type == "AO" and sources else None,
+        "aoAgainst": ao_against if bake_type == "AO" and (sources or one_object) else None,
         "litAgainst": lit_against if bake_type in _LIT_BAKES and sources else None,
         "lightRaysOff": lit_hidden or None,
         "lowRaysOff": [lo_.name for lo_, _w in rays_off if lo_.name not in lit_hidden] or None,
@@ -4026,6 +4718,38 @@ def op_bake_texture(params):
     return result
 
 
+def _face_selector(params, obj_name):
+    """assign_material_to_faces' where / zBand -> one select_faces query, or None when neither is given."""
+    where, band = params.get("where"), params.get("zBand")
+    if where is None and band is None:
+        return None
+    query = {}
+    if where is not None:
+        if not isinstance(where, dict) or not where:
+            raise MifOpError("where is a select_faces query object, e.g. {\"axis\": \"Z\", \"angle\": 30}, got %r. "
+                             "NOTHING was changed." % (where,))
+        bad = sorted(k for k in where if k in ("object", "name", "limit", "evaluated"))
+        if bad:
+            raise MifOpError("where takes select_faces' criteria only; %s %s set by assign_material_to_faces itself "
+                             "(the object, no cap, the base mesh). NOTHING was changed."
+                             % (", ".join(bad), "is" if len(bad) == 1 else "are"))
+        query.update(where)
+    if band is not None:
+        if not isinstance(band, (list, tuple)) or len(band) != 2:
+            raise MifOpError("zBand is [zMin, zMax] in world units, got %r. NOTHING was changed." % (band,))
+        lo, hi = finite_floats(list(band), "zBand")
+        if hi <= lo:
+            raise MifOpError("zBand [%g, %g]: zMax must be above zMin. NOTHING was changed." % (lo, hi))
+        if any(k in query for k in ("insideBox", "boxMin", "boxMax")):
+            raise MifOpError("zBand is a box of its own; pass it or where's insideBox / boxMin+boxMax, not both. "
+                             "NOTHING was changed.")
+        if query.get("requireAll") is False:
+            raise MifOpError("zBand is ANDed with where; where's requireAll false would OR it instead. Pass the band "
+                             "as where's boxMin/boxMax. NOTHING was changed.")
+        query["boxMin"], query["boxMax"] = [-1e30, -1e30, lo], [1e30, 1e30, hi]
+    return query
+
+
 def op_assign_material_to_faces(params):
     """Point a range of polygons at one of the object's material SLOTS.
 
@@ -4052,8 +4776,15 @@ def op_assign_material_to_faces(params):
     `material` (FOUND 2026-11-26) takes a material BY NAME instead of `slot`: the first slot holding it, or a slot
     appended to the mesh's materials when none does (slotAdded) - a caller no longer reads object_info's materialSlots
     to find an index first. Every refusal fires before that slot is added.
+
+    `where` / `zBand` (1.5.6, spec L13001, FOUND 2026-12-06: two reflective bands on a vest meant passing 1,138 face
+    indices through the conversation) choose the faces in the same call: `where` is a select_faces query (axis,
+    insideBox, boxMin/boxMax, material, slot, minArea, trait, sides, uvBox ... - every key but object, limit and
+    evaluated), run on the base mesh with no cap; `zBand` [zMin, zMax] is the faces whose world centre lies in that
+    height band, a box unbounded in x and y, ANDed with `where` when both are given. A selector matching no face is
+    refused, like an empty fromSlot. The reply names it in `selector` with its `matched` count.
     """
-    reject_unknown(params, ("object", "name", "slot", "slotIndex", "material", "faces", "fromSlot"),
+    reject_unknown(params, ("object", "name", "slot", "slotIndex", "material", "faces", "fromSlot", "where", "zBand"),
                    "assign_material_to_faces")
     obj = get_object(take(params, "object", "name", required=True), want_mesh=True)
     slot = take_int(params, "slot", "slotIndex", default=None)
@@ -4090,12 +4821,26 @@ def op_assign_material_to_faces(params):
             "changed." % obj.name)
     faces = params.get("faces")
     from_slot = params.get("fromSlot")
-    if faces is not None and from_slot is not None:
+    query = _face_selector(params, obj.name)
+    if query is not None and (faces is not None or from_slot is not None):
+        raise MifOpError("pass ONE of faces, fromSlot or a selector (where / zBand) - each names the faces on its own. "
+                         "NOTHING was changed.")
+    if query is not None:
+        from .ops_query import op_select_faces                       # noqa: PLC0415
+        found = op_select_faces(dict(query, object=obj.name, limit=0, evaluated=False))
+        targets = list(found.get("indices") or [])
+        if not targets:
+            raise MifOpError("the selector %s matched no face of '%s' (%d polygons), so this would assign nothing and "
+                             "report changed:0 as though it had worked. NOTHING was changed."
+                             % (query, obj.name, total))
+    elif faces is not None and from_slot is not None:
         raise MifOpError(
             "pass EITHER faces OR fromSlot, not both - they are two ways of naming the same "
             "selection and combining them would silently pick one. NOTHING was changed.")
 
-    if from_slot is not None:
+    if query is not None:
+        pass
+    elif from_slot is not None:
         # A slot-to-slot remap: every polygon CURRENTLY on from_slot moves to slot. This is the
         # operation you want after set_material_slots reorders or resizes the list.
         if not isinstance(from_slot, int) or isinstance(from_slot, bool) \
@@ -4156,6 +4901,8 @@ def op_assign_material_to_faces(params):
         "slotMaterial": (obj.material_slots[slot].material.name
                          if obj.material_slots[slot].material else None),
         "slotAdded": added if mat is not None else None,
+        "selector": query,
+        "matched": len(targets) if query is not None else None,
         # len(targets), NOT the mesh size. `faces is None` is true on the fromSlot branch
         # too, where targets is only the polygons currently on that slot - so moving 12
         # faces off a slot on a 121-polygon mesh reported requested:121 changed:12 and read
@@ -4214,11 +4961,6 @@ _NORMAL_INPUT = "normal"
 # a displaced one.
 _DISPLACEMENT_INPUT = "displacement"
 
-# THE FACTOR SOCKET WAS RENAMED AND ITS IDENTIFIER WAS NOT. Measured 2026-10-04: an Invert, a Color Ramp and a
-# Hue/Saturation node name it "Fac" on 3.6.23 and 4.4.0 and "Factor" on 5.2.1, identifier "Fac" on all three - so a
-# recipe that says Fac is refused by name on 5.2 and one that says Factor on 3.6. Either spelling finds it.
-_SOCKET_SPELLINGS = {"fac": "factor", "factor": "fac"}
-
 
 def find_input_socket(node, wanted):
     """(socket, how) for `wanted` on a node: its NAME among the enabled inputs, else its IDENTIFIER, else the other
@@ -4230,11 +4972,9 @@ def find_input_socket(node, wanted):
     for sock in node.inputs:
         if getattr(sock, "enabled", True) and sock.identifier == str(wanted):
             return sock, "identifier"
-    other = _SOCKET_SPELLINGS.get(str(wanted).strip().lower())
-    if other:
-        for sock in node.inputs:
-            if getattr(sock, "enabled", True) and other in (sock.name.lower(), sock.identifier.lower()):
-                return sock, "the other spelling (%s on this build)" % sock.name
+    sock = factor_alias(node.inputs, wanted)
+    if sock is not None:
+        return sock, "the other spelling (%s on this build)" % sock.name
     return None, None
 
 
@@ -4369,8 +5109,10 @@ def op_set_material_texture(params):
       colorspace (str)          override. Default sRGB for baseColor/emissive, Non-Color for the
                                 other Principled inputs; for toNode, sRGB when the socket takes a
                                 colour and Non-Color when it takes a value or a vector; a free or
-                                reused node keeps the image's own unless one is given.
-      uvMap (str)               drive the texture from a named UV layer instead of the active one.
+                                reused node keeps the image's own unless one is given. An image that
+                                already feeds a colour input (in any material) keeps its colour space
+                                when wired to a value input such as alpha - colorSpaceNote says so.
+      uvMap (str)              drive the texture from a named UV layer instead of the active one.
       scale / offset            a number or [u, v], through a Mapping node
       rotation (float | [x, y, z])  DEGREES: a number turns about Z, [x, y, z] about each axis as the Mapping
                                 node does - add_procedural_texture's reading (_rotation_degrees). mappingRotation
@@ -4386,7 +5128,10 @@ def op_set_material_texture(params):
       displacementScale, midlevel (float)  input 'displacement' only: the Displacement node's Scale and Midlevel.
                                 The image feeds its Height and it feeds the active Material Output's
                                 Displacement; Non-Color. The reply's displacementMethod says whether the
-                                surface moves (DISPLACEMENT / BOTH) or is only shaded (BUMP).
+                                surface moves (DISPLACEMENT / BOTH) or is only shaded (BUMP). A Displacement
+                                node already feeding the output is KEPT (its name, and its Scale and Midlevel
+                                unless passed): the image goes into its Height; displacementNodeKept,
+                                displacementScaleBefore and midlevelBefore say so.
       replace (bool)            replace an image already on that input. Default true; the chain that fed it
                                 (its Image Texture, Normal Map, Mapping) is removed when it drives nothing else,
                                 named in replacedNodesRemoved.
@@ -4415,6 +5160,8 @@ def op_set_material_texture(params):
                          "file), not both and not neither. NOTHING was changed.")
 
     known = sorted(set(PRINCIPLED_ALIASES) | {_NORMAL_INPUT, _DISPLACEMENT_INPUT})
+    if which is not None:
+        which = _input_property(which, (_NORMAL_INPUT, _DISPLACEMENT_INPUT)) or which
     if which is not None and which not in known:
         raise MifOpError("'%s' is not an input this op can drive. Available: %s - or any node's socket "
                          "with toNode + toSocket. NOTHING was changed." % (which, ", ".join(known)))
@@ -4466,7 +5213,10 @@ def op_set_material_texture(params):
     disp_scale = take_float(params, "displacementScale", default=None)
     disp_mid = take_float(params, "midlevel", default=None)
     if swap_only or link_flag is False:
-        stray = [k for k in ("replace", "fromSocket") if params.get(k) is not None]
+        # replace IS NOT A STRAY HERE (1.5.6, found 2026-12-06): bl_set_material_texture sends replace=True by default,
+        # so every documented swap-only call (nodeName + file + link:false) was refused "replace describe(s) a
+        # connection". replace says what to do with an input already driven; a call that drives none ignores it.
+        stray = [k for k in ("fromSocket",) if params.get(k) is not None]
         if stray:
             raise MifOpError("%s describe(s) a connection, and this call makes none. NOTHING was changed."
                              % ", ".join(stray))
@@ -4511,7 +5261,7 @@ def op_set_material_texture(params):
                 raise MifOpError("this Principled BSDF has no Normal input on Blender %s. NOTHING was "
                                  "changed." % bpy.app.version_string)
         else:
-            target = _resolve_input(node, which)
+            target = principled_socket(node, which)
             if target is None:
                 raise MifOpError(
                     "'%s' has no socket on Blender %s - the Principled inputs were renamed at 4.0 and "
@@ -4605,11 +5355,14 @@ def op_set_material_texture(params):
     _made_nodes = []
     _removed_links = []
     swapped_from = None
+    swapped_from_file = None
     cs_before = img.colorspace_settings.name
     try:
         if reuse is not None:
             tex = reuse
             swapped_from = (tex.image.name if tex.image is not None else "")
+            swapped_from_file = (bpy.path.abspath(tex.image.filepath) if tex.image is not None and tex.image.filepath
+                                 else None)
             tex.image = img
         else:
             tex = tree.nodes.new("ShaderNodeTexImage")
@@ -4661,6 +5414,16 @@ def op_set_material_texture(params):
                       "the socket takes a %s, so the image is read as data" % target.type.lower())
         else:
             chosen, cs_why = None, "kept: a free or reused node does not say what the image holds"
+        # A SHARED IMAGE KEEPS ITS COLOUR (1.5.6, spec L13108, found 2026-12-06): decals whose one image fed Base Color
+        # from one node and Alpha from another all held it as Non-Color - wiring the alpha second turned the image every
+        # user reads to data, and the colour washed out. Colour space is the image's, so a value input wired from an
+        # image that already feeds a colour input keeps its space (alpha is not decoded by it) unless one is asked for.
+        shared_colour = None
+        if not want_cs and chosen == "Non-Color" and img.colorspace_settings.name != "Non-Color":
+            shared_colour = _image_colour_user(img)
+            if shared_colour is not None:
+                chosen, cs_why = None, ("kept %s: the image already feeds %s, a colour input, and its colour space is "
+                                        "the image's, for every user" % (img.colorspace_settings.name, shared_colour))
         if chosen is not None and chosen != img.colorspace_settings.name and img.source == "GENERATED" \
                 and img.is_dirty:
             # A GENERATED IMAGE IS REGENERATED BY A COLOUR-SPACE CHANGE. Measured 2026-10-04 on 3.6.23, 4.4.0 and
@@ -4720,11 +5483,17 @@ def op_set_material_texture(params):
         disp_node = None
         invert_node = None
         convention_route = None
+        # THE DISPLACEMENT NODE ALREADY THERE IS KEPT (1.5.6, spec L13030, found 2026-12-06): re-wiring an image into
+        # input displacement removed the Displacement node feeding the output and made a new one at midlevel 0.5, so a
+        # call that changed only displacementScale reset a midlevel of 1.0 and the node's name moved each call. Now the
+        # old link into its Height goes instead, and its Scale and Midlevel change only when passed.
+        disp_kept, disp_before = (_kept_displacement(target) if target is not None and which == _DISPLACEMENT_INPUT
+                                  else (None, None))
         if target is not None:
             # THE OLD LINK GOES FIRST. links.new on a single-input socket replaces silently, but the node
             # that fed it is left floating in the tree where describe_material will keep reporting it - so the chain
             # is removed once the new link holds (replacedNodesRemoved, below).
-            for link in list(target.links):
+            for link in list((disp_kept.inputs["Height"] if disp_kept is not None else target).links):
                 replaced = link.from_node.name
                 _removed_links.append((link.from_socket, link.to_socket))
                 tree.links.remove(link)
@@ -4754,6 +5523,11 @@ def op_set_material_texture(params):
                 tree.links.new(source, normal_node.inputs["Color"])
                 links_made.append("%s.%s -> %s.Color" % (tex.name, source.name, normal_node.name))
                 source = normal_node.outputs["Normal"]
+            elif which == _DISPLACEMENT_INPUT and disp_kept is not None:
+                disp_node = disp_kept
+                tree.links.new(source, disp_node.inputs["Height"])
+                links_made.append("%s.%s -> %s.Height" % (source.node.name, source.name, disp_node.name))
+                source = disp_node.outputs["Displacement"]
             elif which == _DISPLACEMENT_INPUT:
                 disp_node = tree.nodes.new("ShaderNodeDisplacement")
                 _made_nodes.append(disp_node)
@@ -4774,6 +5548,11 @@ def op_set_material_texture(params):
             if not (target.is_linked and any(lk.from_node.name == feeder for lk in target.links)):
                 raise MifOpError("the link to '%s' was not accepted by Blender and the nodes were removed "
                                  "again - nothing is wired. NOTHING was changed." % target.name)
+            if disp_kept is not None:                  # after the last refusal: the kept node's settings, only if passed
+                if disp_scale is not None:
+                    disp_kept.inputs["Scale"].default_value = disp_scale
+                if disp_mid is not None:
+                    disp_kept.inputs["Midlevel"].default_value = disp_mid
 
         alpha_before = img.alpha_mode
         if alpha_mode is not None:
@@ -4784,12 +5563,14 @@ def op_set_material_texture(params):
         # and left the old one floating, which describe_material then flagged "loaded and unused". Whatever fed the
         # input before - its Image Texture, and a Normal Map, Mapping or UV node behind it - is removed when it now drives
         # nothing; a node that still feeds anything else stays. After the last refusal, so a refused call removes nothing.
-        replaced_removed = (_remove_orphaned_chain(tree, replaced, keep=[tex] + _made_nodes)
+        replaced_removed = (_remove_orphaned_chain(tree, replaced, keep=[tex] + _made_nodes
+                                                   + ([disp_kept] if disp_kept is not None else []))
                             if replaced and replaced != tex.name else [])
         return {
             "ok": True,
             "material": mat.name,
             "input": which,
+            "inputSocket": target.name if which is not None else None,
             "alphaMode": img.alpha_mode,
             "alphaModeBefore": alpha_before,
             "toNode": dest_node.name if dest_node is not None else None,
@@ -4801,6 +5582,10 @@ def op_set_material_texture(params):
             "imageNode": tex.name,
             "reusedNode": reuse is not None,
             "previousImage": swapped_from if reuse is not None else None,
+            "previousImageFile": swapped_from_file if reuse is not None else None,
+            # a reused node's own links, read off it after the swap: a swap keeps every one of them
+            "linksKept": (["%s.%s" % (lk.to_node.name, lk.to_socket.name) for o in reuse.outputs for lk in o.links]
+                          if reuse is not None else None),
             "image": img.name,
             "imageFile": bpy.path.abspath(img.filepath) if img.filepath else None,
             "imageSize": list(img.size),
@@ -4814,7 +5599,8 @@ def op_set_material_texture(params):
             "colorSpace": img.colorspace_settings.name,
             "colorSpaceWasChanged": cs_before != img.colorspace_settings.name,
             "colorSpaceReason": cs_why,
-            "colorSpaceNote": (None if which is None or which in _COLOR_INPUTS else _DATA_NOTE),
+            "colorSpaceNote": (_shared_colour_note(shared_colour, out_name, img) if shared_colour is not None
+                               else None if which is None or which in _COLOR_INPUTS else _DATA_NOTE),
             "invertNode": getattr(invert_node, "name", None),
             "normalMapNode": getattr(normal_node, "name", None),
             "displacementNode": getattr(disp_node, "name", None),
@@ -4822,6 +5608,9 @@ def op_set_material_texture(params):
                                   if disp_node is not None else None),
             "midlevel": (round(float(disp_node.inputs["Midlevel"].default_value), 6)
                          if disp_node is not None else None),
+            "displacementNodeKept": disp_kept is not None if disp_node is not None else None,
+            "displacementScaleBefore": disp_before["Scale"] if disp_before else None,
+            "midlevelBefore": disp_before["Midlevel"] if disp_before else None,
             "displacementMethod": (getattr(mat, "displacement_method", None) if disp_node is not None else None),
             "displacementNote": (_displacement_note(mat) if disp_node is not None else None),
             "normalConvention": convention,
@@ -4875,6 +5664,54 @@ def op_set_material_texture(params):
             except Exception:  # noqa: BLE001 - rollback before the re-raise: it must not mask the real failure
                 pass
         raise
+
+
+def _image_colour_user(img):
+    """'<material>: <node>.<socket>' of the first colour input (an RGBA socket) an Image Texture holding img feeds from
+    its Color output, in any material - or None."""
+    for mat in bpy.data.materials:
+        tree = getattr(mat, "node_tree", None)
+        if tree is None:
+            continue
+        for node in tree.nodes:
+            if node.type != "TEX_IMAGE" or node.image is not img:
+                continue
+            out = node.outputs.get("Color")
+            for lk in (out.links if out is not None else []):
+                if lk.to_socket.type == "RGBA":
+                    return "%s: %s.%s" % (mat.name, lk.to_node.name, lk.to_socket.name)
+    return None
+
+
+def _shared_colour_note(user, out_name, img):
+    if out_name == "Alpha":
+        return ("kept %s: the image also feeds %s, and alpha is read the same in any colour space, so the colour stays "
+                "right for both" % (img.colorspace_settings.name, user))
+    return ("kept %s: the image also feeds %s, a colour input. This value input reads the image decoded through %s; "
+            "pass colorspace Non-Color to read it as data (it changes every user of the image), or use a copy of the "
+            "image for the values" % (img.colorspace_settings.name, user, img.colorspace_settings.name))
+
+
+def _ao_hidden_note(bake_type, one_object, hidden, include, name):
+    """The warning a one-object AO bake gives when it hid other meshes from its rays (spec L11244), or None. Collision
+    meshes are hidden in every bake and are not occluders anyone wants, so they are not named."""
+    if bake_type != "AO" or not one_object:
+        return None
+    others = [o.name for o in hidden if not o.name.upper().startswith(_COLLISION_PREFIXES)]
+    if not others:
+        return None
+    return ("AO on '%s' alone: %d other visible mesh(es) were hidden from its rays and do not occlude it (%s%s) - the "
+            "map is self-occlusion only. include [names] keeps chosen ones as occluders; aoAgainst SCENE keeps every one"
+            % (name, len(others), ", ".join(others[:12]), ", ..." if len(others) > 12 else ""))
+
+
+def _kept_displacement(target):
+    """(the Displacement node feeding a Material Output's Displacement socket, its {Scale, Midlevel} before), or
+    (None, None) - set_material_texture input displacement keeps that node rather than making another (spec L13030)."""
+    node = next((lk.from_node for lk in target.links if lk.from_node.bl_idname == "ShaderNodeDisplacement"), None)
+    if node is None:
+        return None, None
+    return node, {k: round(float(node.inputs[k].default_value), 6) for k in ("Scale", "Midlevel")}
 
 
 def _displacement_note(mat):
@@ -5118,7 +5955,11 @@ def op_set_material_settings(params):
     # 2026-09-28 (the 2026-09-21 pack-rule review), so a caller setting a true displacement for a Cycles render was told
     # the write did nothing.
     inert = sorted(k for k in asked if k not in _MATSET_CYCLES_READS) if is_cycles else []
+    aniso = _eevee_aniso_no_effect(mat)
     return {
+        # THE MATERIAL'S ANISOTROPIC INPUTS UNDER EEVEE (spec L13102): this op is where the engine is named, so a
+        # brushed look that renders as plain metal is named here too
+        "measuredNoEffect": aniso or None,
         "ok": True,
         "material": mat.name,
         "engine": engine,
@@ -5831,6 +6672,10 @@ def _pick_output(node, want_scalar, explicit, tail):
     if explicit:
         match = [s for s in outs if s.name == explicit]
         if not match:
+            alias = factor_alias(outs, explicit)
+            if alias is not None:
+                return alias, "'%s' is called '%s' on this build" % (explicit, alias.name)
+        if not match:
             raise MifOpError("node '%s' (%s) has no output '%s'. It has: %s. %s"
                              % (node.name, node.bl_idname, explicit,
                                 ", ".join(s.name for s in outs), tail))
@@ -6049,7 +6894,7 @@ def op_add_procedural_texture(params):
     target_desc = None
     if which is not None:
         bsdf = _principled(mat)
-        if str(which).strip().lower() == _NORMAL_INPUT:
+        if _input_key(which) == _NORMAL_INPUT:
             which = _NORMAL_INPUT
             target = bsdf.inputs.get("Normal")
             if target is None:
@@ -6072,18 +6917,17 @@ def op_add_procedural_texture(params):
             raise MifOpError("no node named '%s' in material '%s'. It holds: %s. NOTHING was "
                              "changed." % (to_node_name, mat.name,
                                            ", ".join(n.name for n in tree.nodes) or "(nothing)"))
-        live, inactive = usable_sockets(dest_node.inputs, str(to_socket_name))
-        if not live and inactive:
+        target, how = find_input_socket(dest_node, to_socket_name)
+        if target is None and usable_sockets(dest_node.inputs, to_socket_name)[1]:
             raise MifOpError(
                 "'%s' on node '%s' (%s) is INACTIVE at that node's current settings - Blender "
                 "carries one socket per data type under the same name and reads only the active "
                 "one. Set the node's data type first with add_group_node's `properties`. NOTHING "
                 "was changed." % (to_socket_name, dest_node.name, dest_node.bl_idname))
-        if not live:
+        if target is None:
             raise MifOpError("node '%s' (%s) has no input '%s'. It has: %s. NOTHING was changed."
                              % (dest_node.name, dest_node.bl_idname, to_socket_name,
                                 ", ".join(s.name for s in dest_node.inputs) or "(none)"))
-        target = live[0]
         target_desc = "%s.%s" % (dest_node.name, target.name)
 
     if relief is not None:
@@ -6468,6 +7312,9 @@ def op_add_procedural_texture(params):
                               "distance to choose." % (_BUMP_DISTANCE_WHEN_UNSET, bump_built_default))
                              if bump_distance_filled and bump_built_default != _BUMP_DISTANCE_WHEN_UNSET else None),
             "target": target_desc,
+            "inputSocket": target.name if which is not None else None,
+            "toSocketResolvedFrom": factor_resolved_from(to_socket_name, target),
+            "socketMatchedBy": how if to_node_name is not None else None,
             "fromSocket": source_out.name if source_out is not None else None,
             "fromSocketNote": from_note,
             "replacedLinkFrom": None if layer_node is not None else replaced,
@@ -6680,6 +7527,8 @@ def op_transfer_face_materials(params):
                          % (dst.name, " within maxDistance %g" % max_d if max_d is not None else ""))
     # Slots by material name - the target's own order kept, any missing material appended.
     have = {s.material.name: i for i, s in enumerate(dst.material_slots) if s.material is not None}
+    before_idx = [p.material_index for p in dme.polygons]
+    slots_before = len(dme.materials)
     added = []
     for name in sorted({n for _f, n in plan}):
         if name not in have:
@@ -6694,13 +7543,33 @@ def op_transfer_face_materials(params):
             changed += 1
         by_mat[name] = by_mat.get(name, 0) + 1
     dme.update()
+    # THE READ-BACK IS COMPARED, NOT ECHOED (1.5.6, audit A-15): the reply was the plan. Each face's material is read
+    # back through the OBJECT's slots - what renders, an object-linked slot included - and a face showing another
+    # material than it was given puts every index back, drops the slots this call added, and refuses naming the faces.
+    slot_mats = [sl.material.name if sl.material is not None else None for sl in dst.material_slots]
+    wrong = [(fi, name, slot_mats[dme.polygons[fi].material_index]
+              if 0 <= dme.polygons[fi].material_index < len(slot_mats) else None)
+             for fi, name in plan if (slot_mats[dme.polygons[fi].material_index]
+                                      if 0 <= dme.polygons[fi].material_index < len(slot_mats) else None) != name]
+    if wrong:
+        for p_, k in zip(dme.polygons, before_idx):
+            p_.material_index = k
+        while len(dme.materials) > slots_before:
+            dme.materials.pop()
+        dme.update()
+        raise MifOpError("%d face(s) of '%s' read back another material than they were given (face %s: given '%s', "
+                         "shows %r%s) - a slot linked to the OBJECT holds its own material over the mesh's. Every face "
+                         "index was put back and the %d slot(s) added were removed. NOTHING was changed."
+                         % (len(wrong), dst.name, wrong[0][0], wrong[0][1], wrong[0][2],
+                            "; first faces %s" % [w[0] for w in wrong[:10]] if len(wrong) > 1 else "", len(added)))
     dists.sort()
     return {"source": src.name, "target": dst.name, "faces": len(dme.polygons), "facesAssigned": len(plan),
             "facesChanged": changed, "byMaterial": by_mat, "slotsAdded": added, "fartherThanMax": far,
             "sourceSlotEmpty": empty,
             "distance": {"max": round(dists[-1], 6), "p95": round(dists[int(0.95 * (len(dists) - 1))], 6)}
             if dists else None,
-            "slots": [s.material.name if s.material else None for s in dst.material_slots]}
+            "slots": [s.material.name if s.material else None for s in dst.material_slots],
+            "readBack": {"facesChecked": len(plan), "mismatched": 0}}
 
 
 def op_reload_image(params):

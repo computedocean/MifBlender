@@ -533,7 +533,8 @@ def _studio_row(name, kind, out):
     try:
         OC.log_upload(None, name, out, asset_type=kind, route=STUDIO_ROUTE)
     except TypeError:  # an opencloud.py without route: never fail the save for the log
-        pass
+        out["logWriteFailed"] = True
+    return {"logWriteFailed": True} if out.get("logWriteFailed") else {}
 
 
 def _compare(tree, desc):
@@ -670,7 +671,7 @@ def _create_asset(kind, target, name, description, confirm, dry_run, again):
         if not r.get("ok"):
             err = str(r.get("error") or "")
             if r.get("outcomeUnknown"):
-                _studio_row(name, kind, {"made": "unknown", "outcomeUnknown": True})
+                out.update(_studio_row(name, kind, {"made": "unknown", "outcomeUnknown": True}))
                 return dict(out, ok=False, ran=True, sent=True, made="unknown", outcomeUnknown=True,
                             error="the call did not answer in time: whether an asset was made is unknown. Check Creator "
                                   "Hub (Creations) before saving again; a second save needs again true")
@@ -691,7 +692,7 @@ def _create_asset(kind, target, name, description, confirm, dry_run, again):
             return dict(out, ok=False, ran=True, sent=True, made="no", refusedRule="failed",
                         error="CreateAssetAsync answered %r, not Success with an id" % (vals,))
         aid = int(aid)
-        _studio_row(name, kind, {"assetId": str(aid)})
+        out.update(_studio_row(name, kind, {"assetId": str(aid)}))
         out.update(assetId=aid, made="yes", sent=True, ran=True)
         out["readBack"] = _read_back(T, OC, kind, aid, desc)
         out.update(ok=bool(out["readBack"].get("verified")), verified=bool(out["readBack"].get("verified")))

@@ -642,21 +642,23 @@ def op_render_viewport(params):
 # for form, and a final judged under a stage that does not tint it. Every one of them changes the scene for one render
 # and puts it back: review_apply returns the undo steps, review_restore runs them newest first.
 
-STILL_MODES = ("final", "clay", "wire", "clay+wire", "normals", "flat", "materialId", "objectId", "uvChecker")
+STILL_MODES = ("final", "clay", "wire", "clay+wire", "normals", "flat", "materialId", "objectId", "uvChecker", "baseColor", "roughness")
 # THE DEBUG MODES (1.5.2, FOUND in the op audit: three scripts rendered normals, flat shading and material or object ID
 # by hand). Each is an override for this render only, put back by the same undo list as the review modes.
-DEBUG_MODES = ("normals", "flat", "materialId", "objectId", "uvChecker")
+DEBUG_MODES = ("normals", "flat", "materialId", "objectId", "uvChecker", "baseColor", "roughness")
 # the unlit ones: an emission per pixel, so lights, the world and soloLight change nothing in them
-_UNLIT_MODES = ("normals", "materialId", "objectId", "uvChecker")
+_UNLIT_MODES = ("normals", "materialId", "objectId", "uvChecker", "baseColor", "roughness")
 # a mode's name with case, spaces, _ - and + dropped -> the mode
 _MODE_NAMES = {m.lower().replace("+", ""): m for m in STILL_MODES}
 _MODE_NAMES.update({"normal": "normals", "material": "materialId", "object": "objectId", "uv": "uvChecker",
                     "uvgrid": "uvChecker", "checker": "uvChecker"})
-REVIEW_KEYS = ("mode", "clayColor", "wireColor", "wirePx", "silhouette", "preview", "soloLight", "castCheck")
+REVIEW_KEYS = ("mode", "clayColor", "wireColor", "wirePx", "silhouette", "preview", "soloLight", "castCheck",
+               "normalSpace")
+_NORMAL_SPACES = ("world", "camera")
 _TMP = "MifReview_"
 _WIRE_PROP = "mif_review_wire"
 _SIL_PROP = "mif_review_sil"
-_SIL_KEYS = ("color", "background", "collections")
+_SIL_KEYS = ("color", "background", "collections", "materials", "objects")
 
 
 def _rgb(raw, default, key, tail):
@@ -702,13 +704,19 @@ def _rendered_meshes(sc):
 
 
 def silhouette_plan(raw, tail):
-    """silhouette true | {color, background, collections {name: [r,g,b]}} -> a plan, or None for false / absent."""
+    """silhouette true | {color, background, collections | objects | materials {name: [r,g,b]}} -> a plan, or None for
+    false / absent. BY MATERIAL (1.5.6, L13015, FOUND 2026-12-06): which material renders a region of a painted
+    reference was found by one render per material with its colour swapped by hand and put back - and a mesh with several
+    slots cannot be split by collection. materials colours each material's faces (Workbench's MATERIAL colour, the
+    material's viewport colour set for this render and put back); objects colours named objects. Workbench colours by
+    material or by object in one render, so materials goes alone."""
     if raw is None or raw is False:
         return None
     if raw is True:
         raw = {}
     if not isinstance(raw, dict):
-        raise MifOpError("silhouette is true or {color, background, collections}, got %r. %s" % (raw, tail))
+        raise MifOpError("silhouette is true or {color, background, collections, objects, materials}, got %r. %s"
+                         % (raw, tail))
     bad = sorted(set(raw) - set(_SIL_KEYS))
     if bad:
         raise MifOpError("silhouette takes %s, not %s. %s" % (", ".join(_SIL_KEYS), ", ".join(bad), tail))
@@ -721,9 +729,24 @@ def silhouette_plan(raw, tail):
         if coll is None:
             raise MifOpError("silhouette.collections names '%s', which is not a collection. %s" % (name, tail))
         by_coll[coll.name] = _rgb(col, (0, 0, 0), "silhouette.collections.%s" % name, tail)
+    by_name = {}
+    for key, store in (("objects", bpy.data.objects), ("materials", bpy.data.materials)):
+        given = raw.get(key) or {}
+        if not isinstance(given, dict):
+            raise MifOpError("silhouette.%s is {%s name: [r, g, b]}, got %r. %s" % (key, key[:-1], given, tail))
+        by_name[key] = {}
+        for name, col in given.items():
+            db = store.get(str(name))
+            if db is None:
+                raise MifOpError("silhouette.%s names '%s', which is not %s. %s"
+                                 % (key, name, "an object" if key == "objects" else "a material", tail))
+            by_name[key][db.name] = _rgb(col, (0, 0, 0), "silhouette.%s.%s" % (key, name), tail)
+    if by_name["materials"] and (by_coll or by_name["objects"]):
+        raise MifOpError("silhouette colours by material or by object in one render (Workbench's colour type is one or "
+                         "the other) - pass materials alone, or collections / objects. %s" % tail)
     return {"color": _rgb(raw.get("color"), (0.0, 0.0, 0.0), "silhouette.color", tail),
             "background": _rgb(raw.get("background"), (1.0, 1.0, 1.0), "silhouette.background", tail),
-            "collections": by_coll}
+            "collections": by_coll, "objects": by_name["objects"], "materials": by_name["materials"]}
 
 
 def review_plan(params, sc, tail="NOTHING was rendered."):
@@ -751,6 +774,14 @@ def review_plan(params, sc, tail="NOTHING was rendered."):
     sil = silhouette_plan(params.get("silhouette"), tail)
     if sil is not None and mode != "final":
         raise MifOpError("silhouette draws every object one flat colour, so mode %s would not show - pass one. %s"
+                         % (mode, tail))
+    # NORMALS IN CAMERA SPACE (1.5.6, L6479): the normals mode drew world space only; a review of a surface as the camera
+    # sees it (facing the lens is +Z, blue) needed a hand-built Vector Transform.
+    space = str(take(params, "normalSpace", default="world", kind=str)).lower()
+    if space not in _NORMAL_SPACES:
+        raise MifOpError("normalSpace is world or camera, got %r. %s" % (params.get("normalSpace"), tail))
+    if params.get("normalSpace") is not None and mode != "normals":
+        raise MifOpError("normalSpace shapes mode normals and mode is %s, so it would change nothing. %s"
                          % (mode, tail))
     preview = take_bool(params, "preview", default=False)
     if preview and mode in DEBUG_MODES:
@@ -787,7 +818,7 @@ def review_plan(params, sc, tail="NOTHING was rendered."):
                              "%s" % ("a silhouette" if sil is not None else "Workbench", tail))
     return {"mode": mode, "clay": _rgb(params.get("clayColor"), (0.8, 0.8, 0.8), "clayColor", tail),
             "wire": _rgb(params.get("wireColor"), (0.02, 0.02, 0.02), "wireColor", tail), "wirePx": wire_px,
-            "silhouette": sil, "preview": preview, "solo": solo, "castThreshold": cast_thr}
+            "silhouette": sil, "preview": preview, "solo": solo, "castThreshold": cast_thr, "normalSpace": space}
 
 
 def _set(undo, holder, attr, value):
@@ -851,19 +882,29 @@ def _wire_copies(sc, undo, wire_px):
     made = []
     # EVERY MESH THE FRAME RENDERS, not only the ones the viewport shows (1.5.4): a mesh with hide_render false and the
     # monitor or the eye off still renders as clay, and used to get no wire. The copy is made visible, so it draws.
-    for obj in _rendered_meshes(sc):
+    # AND EVERY MESH A COLLECTION INSTANCE DRAWS (1.5.6, L12811, FOUND 2026-12-04): instanced props rendered as clay with
+    # no wire, because only scene meshes were copied. Each instance is copied at the world matrix the depsgraph gives it.
+    jobs = [(obj, None, None) for obj in _rendered_meshes(sc)]
+    inst, skipped = _instance_meshes(sc)
+    jobs += inst
+    for obj, world_m, instancer in jobs:
         cp = obj.copy()
         coll.objects.link(cp)
         undo.append(lambda o=cp: remove_objects([o]))
+        if world_m is not None:
+            cp.parent = None
+            cp.matrix_world = world_m
+            cp["mif_review_instance_of"] = instancer
         if cp.hide_viewport:
             cp.hide_viewport = False
         if cp.hide_get():
             cp.hide_set(False)
         for m in [m for m in cp.modifiers if m.type == "PARTICLE_SYSTEM"]:
             cp.modifiers.remove(m)
-        corners = [obj.matrix_world @ mathutils.Vector(c) for c in obj.bound_box]
+        mw = world_m if world_m is not None else obj.matrix_world
+        corners = [mw @ mathutils.Vector(c) for c in obj.bound_box]
         centre = sum(corners, mathutils.Vector()) / 8.0
-        scale = max(sum(abs(v) for v in obj.matrix_world.to_scale()) / 3.0, 1e-9)
+        scale = max(sum(abs(v) for v in mw.to_scale()) / 3.0, 1e-9)
         mod = cp.modifiers.new(_TMP + "Wireframe", "WIREFRAME")
         mod.thickness = _pixel_world(sc, cam, centre) * wire_px / scale
         mod.use_even_offset = False
@@ -878,7 +919,30 @@ def _wire_copies(sc, undo, wire_px):
             if hasattr(cp, attr):
                 setattr(cp, attr, False)
         made.append(cp.name)
+    _wire_copies.skipped_instances = skipped
     return made
+
+
+_INSTANCE_WIRE_CAP = 2000          # design choice: wire copies made for instanced meshes in one render
+
+
+def _instance_meshes(sc):
+    """[(original mesh object, its instance's world matrix, instancer name)] for every mesh a render-visible collection
+    instance draws (nested ones included, as the depsgraph flattens them), at most _INSTANCE_WIRE_CAP; and how many past
+    the cap were left out. Read from the depsgraph before anything is made - its instances go stale on any change."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    rows, over = [], 0
+    for inst in dg.object_instances:
+        if not inst.is_instance or inst.object.type != "MESH":
+            continue
+        top = inst.parent.original if inst.parent is not None else None
+        if top is None or getattr(top, "instance_type", None) != "COLLECTION" or top.hide_render:
+            continue
+        if len(rows) >= _INSTANCE_WIRE_CAP:
+            over += 1
+            continue
+        rows.append((inst.object.original, inst.matrix_world.copy(), top.name))
+    return rows, over
 
 
 def _clay_wire(sc, plan, undo):
@@ -905,14 +969,21 @@ def _clay_wire(sc, plan, undo):
     for vl in sc.view_layers:
         _set(undo, vl, "material_override", mat)
     missed = []
+    skipped = 0
     if "wire" in mode:
         wires = _wire_copies(sc, undo, plan["wirePx"])
+        skipped = getattr(_wire_copies, "skipped_instances", 0)
         # SAID, NEVER A QUIET ZERO (1.5.4): a mesh the frame renders that got no wire is named.
         have = {w.get("mif_review_src") for w in map(bpy.data.objects.get, wires) if w is not None}
         missed = [o.name for o in _rendered_meshes(sc) if o.name not in have and o.get("mif_review_src") is None]
+    inst_wires = sum(1 for w in map(bpy.data.objects.get, wires) if w is not None and w.get("mif_review_instance_of"))
+    warns = ["%d rendered mesh(es) got no wire: %s" % (len(missed), ", ".join(missed[:8]))] if missed else []
+    if skipped:
+        warns.append("%d instanced mesh(es) past the first %d got no wire" % (skipped, _INSTANCE_WIRE_CAP))
     return {"mode": mode, "overrideMaterial": mat.name, "wireObjects": len(wires),
+            "instanceWires": inst_wires if "wire" in mode else None,
             "wireMissing": missed,
-            "warnings": (["%d rendered mesh(es) got no wire: %s" % (len(missed), ", ".join(missed[:8]))] if missed else []),
+            "warnings": warns,
             "clayColor": list(plan["clay"]) if mode != "wire" else None,
             "wireColor": list(plan["wire"]) if "wire" in mode else None,
             "wirePx": plan["wirePx"] if "wire" in mode else None}
@@ -923,8 +994,9 @@ def silhouette_apply(sc, sil, undo):
     background colour, the Standard view, no dither - two values in the file. Every write is in undo."""
     _set(undo, sc.render, "engine", "BLENDER_WORKBENCH")
     sh = sc.display.shading
+    by_material = bool(sil.get("materials"))
     _set(undo, sh, "light", "FLAT")
-    _set(undo, sh, "color_type", "OBJECT")
+    _set(undo, sh, "color_type", "MATERIAL" if by_material else "OBJECT")
     for attr in ("show_object_outline", "show_cavity", "show_shadows", "show_specular_highlight", "show_xray",
                  "show_backface_culling", "use_dof"):
         if hasattr(sh, attr):
@@ -951,16 +1023,36 @@ def silhouette_apply(sc, sil, undo):
     world.color = sil["background"]
     _set(undo, sc, "world", world)
     by_obj = {}
+    by_obj.update(sil.get("objects") or {})                 # a named object wins over its collection
     for cname, col in sil["collections"].items():
         for o in bpy.data.collections[cname].all_objects:
             by_obj.setdefault(o.name, col)
     coloured = 0
-    for o in sc.objects:
-        if o.type in ("MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES", "POINTCLOUD", "VOLUME"):
-            _set(undo, o, "color", tuple(by_obj.get(o.name, sil["color"])) + (1.0,))
-            coloured += 1
+    mats_done, bare = {}, []
+    if by_material:
+        # EVERY MATERIAL THE FRAME DRAWS gets a colour - a listed one its own, the rest the silhouette colour - so no
+        # material shows its viewport colour; an object with no material draws Workbench's default and is named.
+        for o in _render_visible_meshes(sc, ("MESH", "CURVE", "SURFACE", "META", "FONT")):
+            filled = [sl.material for sl in o.material_slots if sl.material is not None]
+            if not filled:
+                bare.append(o.name)
+            for m in filled:
+                if m.name not in mats_done:
+                    col = tuple(sil["materials"].get(m.name, sil["color"]))
+                    _set(undo, m, "diffuse_color", col + (1.0,))
+                    mats_done[m.name] = list(col)
+    else:
+        for o in sc.objects:
+            if o.type in ("MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES", "POINTCLOUD", "VOLUME"):
+                _set(undo, o, "color", tuple(by_obj.get(o.name, sil["color"])) + (1.0,))
+                coloured += 1
+    by_mat_reply = ({"colorBy": "MATERIAL", "materialsColoured": mats_done, "objectsWithoutMaterial": bare[:50] or None}
+                    if by_material else {"colorBy": "OBJECT"})
     return {"silhouette": True, "color": list(sil["color"]), "background": list(sil["background"]),
-            "collections": {k: list(v) for k, v in sil["collections"].items()} or None, "objectsColoured": coloured,
+            "collections": {k: list(v) for k, v in sil["collections"].items()} or None,
+            "objects": {k: list(v) for k, v in (sil.get("objects") or {}).items()} or None,
+            "materials": {k: list(v) for k, v in (sil.get("materials") or {}).items()} or None,
+            **by_mat_reply, "objectsColoured": coloured,
             "engine": "BLENDER_WORKBENCH", "silhouetteNote": "a Workbench render, flat light, anti-aliasing off: every "
             "pixel is the background or an object's colour. Shader displacement does not draw in Workbench."}
 
@@ -1099,15 +1191,77 @@ def _pixel(rgb):
     return [int(round(max(0.0, min(1.0, c)) * 255)) for c in rgb]
 
 
+def _id_sharp(sc, undo):
+    """An ID render's pixels each one colour (1.5.6, L6488, FOUND 2026-12-03: a per-material mask compare needs regions
+    with no blend between them): one sample a pixel, the pixel filter at its minimum and denoising off for this render,
+    each put back by undo. With one sample a pixel holds one surface's emission whatever the filter; the minimum filter
+    stops EEVEE spreading a sample into its neighbours. -> what was written."""
+    done = {}
+    eng = sc.render.engine
+    cy = getattr(sc, "cycles", None)
+    if "CYCLES" in eng and cy is not None:
+        for attr, v in (("samples", 1), ("use_denoising", False), ("filter_width", 0.01),
+                        ("use_adaptive_sampling", False)):
+            if hasattr(cy, attr):
+                _set(undo, cy, attr, v)
+                done["cycles." + attr] = v
+    else:
+        ev = getattr(sc, "eevee", None)
+        if ev is not None and hasattr(ev, "taa_render_samples"):
+            _set(undo, ev, "taa_render_samples", 1)
+            done["eevee.taa_render_samples"] = 1
+        if hasattr(sc.render, "filter_size"):
+            _set(undo, sc.render, "filter_size", 0.0)
+            done["render.filter_size"] = 0.0
+    return {"off": True, "written": done,
+            "note": "one sample a pixel and the smallest pixel filter for this render, put back after"}
+
+
+def _channel_review(sc, mode, undo):
+    # Copy each material once. Snapshot the slots first as several objects may share mesh data.
+    slots = [(slot, slot.material) for obj in _render_visible_meshes(sc) for slot in obj.material_slots
+             if slot.material is not None]
+    copies, skipped = {}, []
+    for mat in {m.name: m for _, m in slots}.values():
+        tmp = mat.copy()
+        undo.append(lambda m=tmp: bpy.data.materials.remove(m))
+        tmp.use_nodes = True
+        nt = tmp.node_tree
+        output = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+        links = output.inputs["Surface"].links if output else []
+        if not links or links[0].from_node.type != "BSDF_PRINCIPLED":
+            skipped.append(mat.name)
+            continue
+        src = links[0].from_node.inputs["Base Color" if mode == "baseColor" else "Roughness"]
+        em = nt.nodes.new("ShaderNodeEmission")
+        if src.is_linked:
+            nt.links.new(src.links[0].from_socket, em.inputs["Color"])
+        else:
+            v = src.default_value
+            em.inputs["Color"].default_value = v if mode == "baseColor" else (v, v, v, 1)
+        nt.links.new(em.outputs[0], output.inputs["Surface"])
+        copies[mat.name] = tmp
+    for vl in sc.view_layers:
+        if vl.material_override:
+            _set(undo, vl, "material_override", None)
+    for slot, mat in slots:
+        if mat.name in copies:
+            _set(undo, slot, "material", copies[mat.name])
+    return {"mode": mode, "materials": len(copies), "unchangedMaterials": skipped,
+            "viewTransform": _raw_view(sc, undo, "Standard" if mode == "baseColor" else "Raw")}
+
+
 def _debug_mode(sc, plan, undo):
     """render_still's debug modes, every write in undo:
-      normals     each pixel 0.5 * world-space shading normal + 0.5, Raw view (a normal map's encoding)
+      normals     each pixel 0.5 * shading normal + 0.5, world space or (normalSpace camera) camera space, Raw view
       flat        clay lit with the faces' true normals: smoothing and normal maps off, the facets shown
-      materialId  each material one flat colour (its slots swapped for a temporary emission), Raw view
-      objectId    each object one flat colour (Object Info colour into an emission override), Raw view
+      materialId  each material one flat colour (its slots swapped for a temporary emission), Raw view, no antialiasing
+      objectId    each object one flat colour (Object Info colour into an emission override), Raw view, no antialiasing
       uvChecker   a generated colour grid through the render UV map, unlit, Standard view"""
     mode = plan["mode"]
     out = {"mode": mode}
+    if mode in ("baseColor", "roughness"):
+        return _channel_review(sc, mode, undo)
     if mode == "flat":
         mat, nt, mout = _new_material(undo, "Flat")
         bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
@@ -1127,14 +1281,22 @@ def _debug_mode(sc, plan, undo):
         ma.operation = "MULTIPLY_ADD"
         ma.inputs[1].default_value = (0.5, 0.5, 0.5)
         ma.inputs[2].default_value = (0.5, 0.5, 0.5)
-        nt.links.new(geo.outputs["Normal"], ma.inputs[0])
+        if plan.get("normalSpace") == "camera":
+            vt = nt.nodes.new("ShaderNodeVectorTransform")
+            vt.vector_type, vt.convert_from, vt.convert_to = "NORMAL", "WORLD", "CAMERA"
+            nt.links.new(geo.outputs["Normal"], vt.inputs[0])
+            nt.links.new(vt.outputs[0], ma.inputs[0])
+        else:
+            nt.links.new(geo.outputs["Normal"], ma.inputs[0])
         em = nt.nodes.new("ShaderNodeEmission")
         em.inputs["Strength"].default_value = 1.0
         nt.links.new(ma.outputs[0], em.inputs["Color"])
         nt.links.new(em.outputs[0], mout.inputs["Surface"])
         _override(sc, undo, mat)
-        out.update(overrideMaterial=mat.name, viewTransform=_raw_view(sc, undo, "Raw"), normalSpace="world",
-                   encoding="rgb = 0.5 * normal + 0.5 (the shading normal, smoothing included, normal maps not)")
+        space = plan.get("normalSpace") or "world"
+        out.update(overrideMaterial=mat.name, viewTransform=_raw_view(sc, undo, "Raw"), normalSpace=space,
+                   encoding="rgb = 0.5 * normal + 0.5 (the shading normal, smoothing included, normal maps not)"
+                   + ("; camera space: +Z faces the lens (blue), +X right, +Y up" if space == "camera" else ""))
         return out
     if mode == "objectId":
         objs = sorted(_render_visible_meshes(sc, ("MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES",
@@ -1151,8 +1313,9 @@ def _debug_mode(sc, plan, undo):
             _set(undo, o, "color", tuple(col) + (1.0,))
             ids[o.name] = {"rgb": list(col), "pixel": _pixel(col)}
         out.update(overrideMaterial=mat.name, viewTransform=_raw_view(sc, undo, "Raw"), objects=len(ids),
-                   ids=ids, idsNote="pixel is the 0-255 value an object's own pixels hold (Raw view, no dither); "
-                   "edges blend two colours")
+                   ids=ids, antialiasing=_id_sharp(sc, undo),
+                   idsNote="pixel is the 0-255 value an object's own pixels hold (Raw view, no dither, no antialiasing: "
+                   "every pixel is one object's colour)")
         return out
     if mode == "materialId":
         objs = _render_visible_meshes(sc, ("MESH", "CURVE", "SURFACE", "META", "FONT"))
@@ -1175,7 +1338,7 @@ def _debug_mode(sc, plan, undo):
         for sl, m in slots:
             _set(undo, sl, "material", temp[m.name])
         out.update(viewTransform=_raw_view(sc, undo, "Raw"), materials=len(ids), ids=ids,
-                   objectsWithoutMaterial=bare[:50] or None,
+                   antialiasing=_id_sharp(sc, undo), objectsWithoutMaterial=bare[:50] or None,
                    idsNote="each material's slots held a temporary emission of its colour for this render; pixel is "
                    "the 0-255 value (Raw view, no dither). An object with no material renders Blender's default grey")
         return out
@@ -1678,7 +1841,7 @@ def _ss_groups(raw, tail):
     return out
 
 
-def op_silhouette_stats(params):
+def op_silhouette_stats(params, *, review_edges=False):
     """Each group of parts' share of the silhouette from a view - own projected area, the area left visible after the
     rest of the scene occludes it, and the share of the whole silhouette - in pixels at a stated resolution.
 
@@ -1746,6 +1909,9 @@ def op_silhouette_stats(params):
 
         def ray(x, y):
             return camera_ray(sc, cam, (x + 0.5) * sx - 0.5, (y + 0.5) * sy - 0.5)
+    edges = [set() for _ in trees]
+    gaps = [0] * len(trees)
+    above = [None] * w
     own = [0] * len(trees)
     vis = [0] * len(trees)
     sil = 0
@@ -1763,8 +1929,22 @@ def op_silhouette_stats(params):
                 own[i] += 1
                 if best_d is None or hit[3] < best_d:
                     best, best_d = i, hit[3]
+            if review_edges:
+                for neighbour in (above[x] if y else best, above[x - 1] if x else best):
+                    if (best is None) != (neighbour is None):
+                        gaps[best if neighbour is None else neighbour] += 1
+                above[x] = best
             if best is not None:
                 vis[best] += 1
+                if review_edges:
+                    if x == 0:
+                        edges[best].add("left")
+                    if x == w - 1:
+                        edges[best].add("right")
+                    if y == 0:
+                        edges[best].add("top")
+                    if y == h - 1:
+                        edges[best].add("bottom")
                 sil += 1
     if sil == 0:
         raise MifOpError("nothing covers a pixel of the %d x %d view: the groups and the scene are out of frame. %s"
@@ -1774,6 +1954,8 @@ def op_silhouette_stats(params):
         rows.append({"group": name, "objects": [o.name for o in objs][:50], "objectCount": len(objs),
                      "projectedPx": own[i], "visiblePx": vis[i], "occludedShare": round(1.0 - vis[i] / own[i], 4)
                      if own[i] else None, "shareOfSilhouette": round(vis[i] / float(sil), 4)})
+        if review_edges:
+            rows[-1].update(frameEdges=sorted(edges[i]), backgroundEdges=gaps[i])
     other = {"objectCount": len(others), "projectedPx": own[-1], "visiblePx": vis[-1],
              "shareOfSilhouette": round(vis[-1] / float(sil), 4)}
     return {"view": view, "width": w, "height": h, "silhouettePx": sil, "groups": rows, "others": other,
@@ -1791,8 +1973,34 @@ def op_silhouette_stats(params):
 # the subject's bounds - every object in one collection, removed as one group with the scene's world and camera put back.
 
 _STUDIO_KEYS = ("subject", "hdri", "hdriStrength", "hdriRotation", "neutralHdri", "background", "lights", "lightScale",
-            "floor", "camera", "azimuth", "elevation", "lens", "castCheck", "remove")
+            "floor", "camera", "azimuth", "elevation", "lens", "castCheck", "remove", "preset")
 _LS = "MifLookStudio"
+
+
+# lens (mm), elevation (degrees), environment strength, exposure (stops).
+_STUDIO_PRESETS = {
+    "assetReview": (60, 15, 1.0, 0.0),
+    "vehicleHero": (70, 6, 0.65, -0.5),
+    "foliageReview": (55, 10, 0.65, -0.5),
+    "industrialDay": (50, 15, 0.9, -1.0),
+    "industrialNight": (50, 12, 0.12, -0.75),
+}
+
+
+def _studio_light(data, preset, name, radius, k, scale):
+    if data.type == "SUN":
+        # Irradiance is independent of the bounding radius.
+        data.energy = (3.0 if preset == "industrialDay" else 2.0) * scale
+        return
+    data.size = radius * 1.5
+    data.color = (1.0, 1.0, 1.0)
+    if preset == "vehicleHero":
+        data.shape = "RECTANGLE"
+        data.size, data.size_y = radius * 3.0, radius * 0.55
+    elif preset == "industrialNight":
+        data.color = (1.0, 0.48, 0.2) if name == "Key" else (0.32, 0.55, 1.0)
+        k *= 0.45
+    data.energy = 5.0 * (4.0 * radius) ** 2 * k * scale
 
 
 def _ls_remove(sc):
@@ -1801,6 +2009,8 @@ def _ls_remove(sc):
     coll = bpy.data.collections.get(_LS)
     if coll is None:
         return None
+    if "mif_prev_exposure" in coll:
+        sc.view_settings.exposure = coll["mif_prev_exposure"]
     prev_world, prev_cam = coll.get("mif_prev_world"), coll.get("mif_prev_camera")
     objs = list(coll.all_objects)
     datas = [o.data for o in objs if o.data is not None]
@@ -1873,6 +2083,9 @@ def op_look_studio(params):
     framed on the subject - every object in the MifLookStudio collection, removable as one group.
 
     params:
+      preset (str)              assetReview, vehicleHero, foliageReview, industrialDay or industrialNight
+                                sets exposure until removal, plus lens, elevation and hdriStrength defaults.
+                                foliageReview adds a reverse camera. Omit for the original studio.
       subject (str | [str])     the objects to light and frame - default every render-visible mesh
       hdri (str)                a bundled studio-light world name or an image file - default "studio"
       hdriStrength (float)      default 1.0;  hdriRotation (radians) default 0
@@ -1899,6 +2112,10 @@ def op_look_studio(params):
         if gone is None:
             raise MifOpError("there is no %s collection to remove. %s" % (_LS, tail))
         return dict(gone, collection=_LS)
+    preset = take(params, "preset", default=None, kind=str)
+    if preset is not None and preset not in _STUDIO_PRESETS:
+        raise MifOpError("preset must be one of %s. %s" % (", ".join(_STUDIO_PRESETS), tail))
+    mm, elev, sky, exposure = _STUDIO_PRESETS.get(preset, (50.0, 15.0, 1.0, None))
     raw = params.get("subject")
     if raw is None:
         subjects = [o for o in _render_visible_meshes(sc, ("MESH", "CURVE", "SURFACE", "META", "FONT"))
@@ -1917,7 +2134,7 @@ def op_look_studio(params):
         from .ops_world import bundled_world_hdris                                           # noqa: PLC0415
         raise MifOpError("hdri %r is neither a file nor one of this Blender's bundled worlds (%s). %s"
                          % (word, ", ".join(sorted(bundled_world_hdris())), tail))
-    strength = take_float(params, "hdriStrength", default=1.0)
+    strength = take_float(params, "hdriStrength", default=sky)
     rotation = take_float(params, "hdriRotation", default=0.0)
     neutral = take_bool(params, "neutralHdri", default=True)
     background = _rgb(params.get("background"), (0.18, 0.18, 0.18), "background", tail)
@@ -1926,8 +2143,8 @@ def op_look_studio(params):
     want_floor = take_bool(params, "floor", default=True)
     want_cam = take_bool(params, "camera", default=True)
     az = math.radians(take_float(params, "azimuth", default=35.0))
-    el = math.radians(take_float(params, "elevation", default=15.0))
-    lens = take_float(params, "lens", default=50.0)
+    el = math.radians(take_float(params, "elevation", default=elev))
+    lens = take_float(params, "lens", default=mm)
     if strength < 0 or scale < 0 or not 1.0 <= lens <= 5000.0:
         raise MifOpError("hdriStrength and lightScale are 0 or more, lens 1-5000 mm. %s" % tail)
     cast = params.get("castCheck")
@@ -1951,6 +2168,9 @@ def op_look_studio(params):
     replaced = _ls_remove(sc) is not None
     coll = bpy.data.collections.new(_LS)
     sc.collection.children.link(coll)
+    if exposure is not None:
+        coll["mif_prev_exposure"] = sc.view_settings.exposure
+        sc.view_settings.exposure = exposure
     coll["mif_prev_world"] = sc.world.name if sc.world is not None else ""
     coll["mif_prev_camera"] = sc.camera.name if sc.camera is not None else ""
     made = []
@@ -1969,14 +2189,18 @@ def op_look_studio(params):
     if want_lights:
         d = 4.0 * radius
         for name, daz, del_, k in (("Key", 45.0, 40.0, 1.0), ("Fill", -60.0, 15.0, 0.35), ("Rim", 160.0, 35.0, 0.6)):
-            data = bpy.data.lights.new(_LS + "_" + name, "AREA")
-            data.size = radius * 1.5
-            data.color = (1.0, 1.0, 1.0)
-            data.energy = 5.0 * d * d * k * scale
+            sun = name == "Key" and preset in ("industrialDay", "foliageReview")
+            data = bpy.data.lights.new(_LS + "_" + name, "SUN" if sun else "AREA")
+            _studio_light(data, preset, name, radius, k, scale)
             ob = bpy.data.objects.new(_LS + "_" + name, data)
             coll.objects.link(ob)
             place(ob, at(az + math.radians(daz), math.radians(del_), d), centre)
-            lights.append({"name": ob.name, "energy": round(data.energy, 3), "size": round(data.size, 4)})
+            row = {"name": ob.name, "energy": round(data.energy, 3), "size": None if sun else round(data.size, 4)}
+            if preset:
+                row.update(type=data.type, color=list(data.color))
+                if preset == "vehicleHero":
+                    row.update(shape=data.shape, sizeY=data.size_y)
+            lights.append(row)
             made.append(ob.name)
     floor = None
     if want_floor:
@@ -2011,6 +2235,12 @@ def op_look_studio(params):
         place(ob, at(az, el, dist), centre)
         sc.camera = ob
         cam_row = {"name": ob.name, "location": rnd(list(ob.location), 5), "lens": lens, "distance": round(dist, 5)}
+        if preset == "foliageReview":
+            back = bpy.data.objects.new(_LS + "_Backlit", cd.copy())
+            coll.objects.link(back)
+            place(back, at(az + math.pi, el, dist), centre)
+            made.append(back.name)
+            cam_row["backlitCamera"] = back.name
         made.append(ob.name)
     bpy.context.view_layer.update()
     out = {"collection": coll.name, "objects": made, "replaced": replaced, "world": world.name,
@@ -2022,6 +2252,8 @@ def op_look_studio(params):
            "note": "the HDRI lights the subject and shows in reflections; camera rays see the flat background colour "
                    "instead (Light Path Is Camera Ray), so the bright ring of the HDRI behind the subject is gone. "
                    "look_studio remove:true takes it all out and puts the world and camera back."}
+    if preset:
+        out.update(preset=preset, exposure=sc.view_settings.exposure)
     if cast_thr is not None:
         out["castCheck"] = cast_check(sc, cast_thr, tail="The studio was built.", bounds=(centre, radius))
     return out
@@ -2296,6 +2528,45 @@ def _instancer_of(inst_map, obj, matrix):
     return None
 
 
+def _shading_normal(cache, hit, ev_me, idx, loc, imx):
+    """The SHADING normal at a hit, in world space: the hit face's corner normals (what smooth shading, sharp edges and
+    custom normals make of it) interpolated at the hit point - ray_cast's normal is the face's flat one, which on a
+    smooth surface is not the normal the render shaded with (2026-12-11). None when the mesh offers no corner normals."""
+    from .ops_kit import _corner_normals
+    key = hit.name
+    if key not in cache:
+        try:
+            tris = {}
+            for t in ev_me.loop_triangles:
+                tris.setdefault(t.polygon_index, []).append((tuple(t.vertices), tuple(t.loops)))
+            cache[key] = (_corner_normals(ev_me), tris)
+        except (RuntimeError, AttributeError, TypeError):
+            cache[key] = None
+    got = cache[key]
+    if got is None or idx is None or idx < 0:
+        return None
+    cn, tris = got
+    p = imx.inverted_safe() @ loc
+    best = None
+    for verts, loops in tris.get(idx, ()):
+        a, b, c = (ev_me.vertices[v].co for v in verts)
+        n = (b - a).cross(c - a)
+        area = n.length_squared
+        if area <= 1e-30:
+            continue
+        w = [((c - b).cross(p - b)).dot(n) / area, ((a - c).cross(p - c)).dot(n) / area]
+        w.append(1.0 - w[0] - w[1])
+        err = -min(w)                                    # how far outside this triangle the point lies (0 inside)
+        if best is None or err < best[0]:
+            best = (err, w, loops)
+    if best is None:
+        return None
+    _e, w, loops = best
+    local = cn[loops[0]] * w[0] + cn[loops[1]] * w[1] + cn[loops[2]] * w[2]
+    world = imx.to_3x3().inverted_safe().transposed() @ local
+    return list(world.normalized()) if world.length > 1e-12 else None
+
+
 def op_pick_pixel(params):
     """Which object, face and material a camera sees at given pixels of a render.
 
@@ -2304,8 +2575,10 @@ def op_pick_pixel(params):
       resolutionX/Y (int) the render size the pixels are in (default the scene's, percentage applied)
       pixels [[x, y], ...]  top-left origin, x right, y down; a pixel's centre is x+0.5, y+0.5 (fractions are taken as given)
     Per pixel: hit, object (the instanced object when instanced, with instancer naming what instances it), polygon (index in
-    the EVALUATED mesh - modifiers change it; polygonSpace says so), materialSlot and material, point and normal (world),
-    distance (from the camera, along the ray; an orthographic camera measures from its plane). A miss is a row with hit false.
+    the EVALUATED mesh - modifiers change it; polygonSpace says so), materialSlot and material, point and normal (world: the
+    face's flat normal), shadingNormal (world: the corner normals interpolated at the hit - what smooth shading renders
+    with), distance (from the camera, along the ray; an orthographic camera measures from its plane). A miss is a row with hit false
+    and world: the scene's world (or null), which is what the render shows there.
     The ray goes from the clip start to the clip end, over what the depsgraph holds for the viewport - a mesh with the
     monitor icon off is not tested (the note says so when one is in the scene).
     """
@@ -2347,6 +2620,8 @@ def op_pick_pixel(params):
     origin_cam = mw.to_translation()
     inst_map = _instance_map(dg)
     rows = []
+    normals_cache = {}
+    world_name = sc.world.name if sc.world is not None else None
     for x, y in pts:
         nx, ny = x / W * 2.0 - 1.0, 1.0 - y / H * 2.0
         near = inv @ mathutils.Vector((nx, ny, -1.0, 1.0))
@@ -2361,6 +2636,10 @@ def op_pick_pixel(params):
             start = origin_cam + direction * clip0
         ok, loc, nrm, idx, hit, imx = sc.ray_cast(dg, start, direction, distance=max(clip1 - clip0, 1e-6))
         row = {"pixel": [x, y], "hit": bool(ok)}
+        if not (ok and hit is not None):
+            # A MISS IS THE WORLD, said by name, never a guess at the nearest object
+            row.update({"hit": False, "world": world_name, "shows": "the world background" if world_name else
+                        "nothing - the scene has no world, so the render is transparent or black there"})
         if ok and hit is not None:
             orig = hit.original
             ev_me = None
@@ -2381,6 +2660,9 @@ def op_pick_pixel(params):
             row.update({"object": orig.name, "instancer": instancer, "polygon": int(idx) if idx is not None else None,
                         "polygonSpace": "evaluated", "materialSlot": slot, "material": mat,
                         "point": rnd(list(loc)), "normal": rnd(list(nrm)), "distance": round(float(dist), 6)})
+            sn = _shading_normal(normals_cache, hit, ev_me, idx, loc, imx) if ev_me is not None and hasattr(
+                ev_me, "loop_triangles") else None
+            row["shadingNormal"] = rnd(sn) if sn is not None else None
         rows.append(row)
     return {"camera": cam.name, "resolution": [W, H], "orthographic": ortho, "clip": [clip0, clip1],
             "sensorFit": cam.data.sensor_fit, "shift": [round(cam.data.shift_x, 6), round(cam.data.shift_y, 6)],

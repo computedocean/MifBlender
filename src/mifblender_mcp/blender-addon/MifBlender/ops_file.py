@@ -72,6 +72,27 @@ def _orphans():
     return out, total
 
 
+# THE ORPHANS THE LAST SAVE ALREADY NAMED, {(type, name)} - cleared when a file is opened. A copy save drops them from
+# the written file and the session keeps them, so every later save found the same list again (FOUND 2026-12-06: 122
+# stale image names, ~3k tokens a save, five saves in one bake pass). A save names only the ones new since the last.
+_NAMED_ORPHANS = set()
+
+
+def _new_orphans(orphans):
+    """(the orphans no earlier save named, by type; how many were named before). Remembers this save's."""
+    seen = set(_NAMED_ORPHANS)
+    fresh, repeated = {}, 0
+    for kind, names in orphans.items():
+        for n in names:
+            if (kind, n) in seen:
+                repeated += 1
+            else:
+                fresh.setdefault(kind, []).append(n)
+    _NAMED_ORPHANS.clear()
+    _NAMED_ORPHANS.update((k, n) for k, names in orphans.items() for n in names)
+    return fresh, repeated
+
+
 def _counts():
     """How much of each thing this file holds. The cheap census a caller needs to resume work."""
     out = {}
@@ -173,6 +194,61 @@ _APPEND_KINDS = (
 )
 
 
+def _source_library(path):
+    return next((lib for lib in bpy.data.libraries
+                 if _same_file(bpy.path.abspath(lib.filepath), path)), None)
+
+
+def _drop_append_library(path, previous):
+    """A fresh empty Library prevents saving over the append source. Never unlink real dependencies."""
+    lib = _source_library(path)
+    if (lib is None or lib in previous or lib.parent is not None or lib.use_fake_user
+            or getattr(lib, "packed_file", None) or any(other.parent == lib for other in bpy.data.libraries)):
+        return None
+    # A library's own user count does not count the linked IDs. Check every kind, including indirect links.
+    if getattr(lib, "users_id", None) or any(idb.library == lib for idb in bpy.data.user_map()):
+        return None
+    name = lib.name
+    try:
+        bpy.data.libraries.remove(lib)
+    except RuntimeError:
+        return None                  # save_file names the library if the path stays blocked
+    return name
+
+
+def _append_parents(collections, requested, before, in_file, reuse, reused):
+    """Only a copied parent outside the imported hierarchy may be folded onto an existing local object."""
+    members = {ob for coll in collections for ob in coll.all_objects}
+    local = {ob.name: ob for ob in before if ob.library is None}
+    copies = {}
+    for child in members - before:
+        parent = getattr(child, "parent", None)
+        if parent is not None and parent not in members and parent not in before and parent.library is None:
+            copies.setdefault(parent, set()).add(child)
+    users = bpy.data.user_map(subset=set(copies)) if reuse and copies else {}
+    kept = []
+    for parent, children in sorted(copies.items(), key=lambda pair: pair[0].name):
+        name = parent.name
+        base = _suffix_base(name, in_file, local)
+        if base is None or base not in in_file:
+            continue
+        existing = local[base]
+        if (reuse and base not in requested and existing.type == parent.type and not parent.users_collection
+                and not parent.use_fake_user and users.get(parent) == children
+                and all(child.library is None for child in children)):
+            # Remap the ID so bone parenting, inverse matrices and transforms stay intact.
+            parent.user_remap(existing)
+            if any(child.parent != existing for child in children):
+                kept.append({"parent": name, "existing": base,
+                             "children": sorted(c.name for c in children if c.parent == parent)})
+                continue
+            remove_objects([parent], do_unlink=False)
+            reused.append({"kind": "parents", "kept": base, "removed": name})
+        else:
+            kept.append({"parent": name, "existing": base, "children": sorted(c.name for c in children)})
+    return kept
+
+
 def op_append_from_file(params):
     """Bring datablocks IN from another .blend - the half of the file ops that did not exist.
 
@@ -202,6 +278,14 @@ def op_append_from_file(params):
     NAMES ARE MATCHED EXACTLY AND A MISS IS REFUSED, naming what the file does contain. Blender's
     own append silently imports nothing for a name that is not there, which is the failure mode this
     repo refuses everywhere: a call that reports success and does nothing.
+
+    An append drops a new, empty Library for the source so save_file can write there. copiedParents names children
+    using a copied external parent. Explicit reuseData ["parents"] reuses a same-named local parent of the same type
+    when only these children use the copy. reuseData true still covers look data alone.
+
+    COLLECTIONS: only the top of what was asked is placed. A collection named in the call goes to the target unless a
+    collection this call brought in holds it as a child (nestedUnder names it and its parent); a collection the loader
+    brought only because something uses it - a light-linking set - stays out of the scene as in the source (notPlaced).
 
     Objects are linked into the scene's active collection so they are VISIBLE. bpy.data.libraries
     .load puts them in bpy.data and nothing else - an appended object that is in no collection is
@@ -275,19 +359,21 @@ def op_append_from_file(params):
     elif isinstance(reuse_raw, list) and reuse_raw and all(isinstance(k, str) for k in reuse_raw):
         spell = {"nodeGroups": "node_groups"}
         reuse = tuple(spell.get(k, k) for k in reuse_raw)
-        bad = [k for k in reuse if k not in _REUSE_KINDS]
+        bad = [k for k in reuse if k not in _REUSE_KINDS and k != "parents"]
         if bad:
             raise MifOpError("reuseData cannot reuse %s - it folds shared look data onto the same-named datablock "
-                             "already here: %s (true takes all four). A mesh or an action is one object's own, so a "
-                             "same name there is not a share. NOTHING was imported."
+                             "already here: %s (true takes all four), or parents by list only. A mesh or an action "
+                             "is one object's own, so a same name there is not a share. NOTHING was imported."
                              % (", ".join(bad), ", ".join(_REUSE_KINDS)))
     else:
         raise MifOpError("reuseData is true, or a list of kinds from %s; got %r. NOTHING was imported."
-                         % (", ".join(_REUSE_KINDS), reuse_raw))
+                         % (", ".join(_REUSE_KINDS + ("parents",)), reuse_raw))
     if reuse and (link or list_only):
         raise MifOpError("reuseData folds appended copies onto data already here; %s. NOTHING was imported."
                          % ("linked data is not copied, so there is no copy to fold" if link
                             else "listOnly imports nothing"))
+    if "parents" in reuse and not params.get("collections"):
+        raise MifOpError("reuseData ['parents'] needs collections to append. NOTHING was imported.")
     if instance_empty and (list_only or not params.get("collections")):
         raise MifOpError("instanceEmpty places collections as instancing empties - it needs collections, and does "
                          "nothing with listOnly. NOTHING was imported.")
@@ -310,6 +396,7 @@ def op_append_from_file(params):
     available = {}
     in_file = {}
     try:
+        libraries_before = set(bpy.data.libraries) if not link and not list_only else set()
         with bpy.data.libraries.load(path, link=link) as (src, _dst):
             for _key, attr in _APPEND_KINDS:
                 available[attr] = sorted(getattr(src, attr, []) or [])
@@ -384,12 +471,19 @@ def op_append_from_file(params):
     with bpy.data.libraries.load(path, link=link, **({"pack": True} if packed else {})) as (src, dst):
         for attr, names in wanted.items():
             setattr(dst, attr, list(names))
+    # THE COLLECTIONS ASKED FOR, as the loader hands them back: after the block dst holds the loaded datablocks.
+    asked_colls = [c for c in (getattr(dst, "collections", None) or []) if c is not None]
 
     # REUSE, then the SUFFIX REPORT. A new datablock is a suffixed copy when its name is not one the file holds and
     # stripping a .NNN gives a name that was here before the call. reuseData remaps a copy's users onto that one and
     # removes the copy - only a local one: a linked datablock of the same name is somebody else's file.
     reused = []
+    removed_library = _drop_append_library(path, libraries_before) if not link else None
+    copied_parents = _append_parents(asked_colls, wanted.get("objects", ()), before["objects"], in_file["objects"],
+                                     "parents" in reuse, reused) if not link and asked_colls else []
     for attr in reuse:
+        if attr == "parents":
+            continue
         coll = getattr(bpy.data, attr)
         for name in sorted({d.name for d in coll} - before_all[attr]):
             base = _suffix_base(name, in_file[attr], before_all[attr])
@@ -437,9 +531,31 @@ def op_append_from_file(params):
             target.objects.link(obj)
             here_objs.add(obj)
             placed.append(obj.name)
+    # ONLY THE TOP OF WHAT WAS BROUGHT IN IS PLACED (FOUND 2026-12-06): linking 22 top-level collections placed every
+    # nested child (and six light-linking sets the source keeps out of its scene) at the root as well as under its
+    # parent, so the tree held each twice. The loader brings a collection's children and the collections its objects
+    # refer to; those keep their place in the source. A collection goes to the target only when the call named it and
+    # no collection this call brought in holds it as a child; the rest are named in nestedUnder and notPlaced.
+    new_colls = new_ids.get("collections", [])
+    if "collections" in wanted and not asked_colls:
+        asked_colls = list(new_colls)          # a loader that did not hand the datablocks back: every new one was asked
+    parent_of = {}
+    for coll in new_colls:
+        for ch in coll.children:
+            parent_of.setdefault(ch, coll)
+    nested_under = {c.name: parent_of[c].name for c in new_colls if c in parent_of}
+    asked_set = set(asked_colls)
+    to_place = [c for c in new_colls if c in asked_set and c not in parent_of]
+    # A COLLECTION THE FILE ALREADY LINKS (FOUND 2026-12-11, audit): linking it again brings no new datablock - the
+    # loader hands back the one already here - so a second instanceEmpty was never made and nothing said why. An asked
+    # collection that was already here is placed like a new one: another instancer, or linked under the target.
+    new_set = set(new_colls)
+    already_here = [c for c in asked_colls if c not in new_set and c not in parent_of]
+    to_place += already_here
+    not_placed = sorted(c.name for c in new_colls if c not in asked_set and c not in parent_of)
     instancers = []
     here_children = set(target.children)
-    for child in new_ids.get("collections", []):
+    for child in to_place:
         if instance_empty:
             emp = bpy.data.objects.new(child.name, None)
             emp.instance_type = "COLLECTION"
@@ -461,9 +577,25 @@ def op_append_from_file(params):
         "importedCounts": {k: len(v) for k, v in imported.items()},
         "placedInCollection": target.name,
         "placed": placed,
+        "nestedUnder": nested_under or None,
+        "alreadyInFile": sorted(c.name for c in already_here) or None,
+        "alreadyInFileNote": ("already in this file before the call (no new datablock came in): %s placed anyway, as "
+                              "asked" % ("each got another instancing empty" if instance_empty else
+                                         "each was linked under %s unless already there" % target.name))
+                             if already_here else None,
+        "notPlaced": not_placed or None,
+        "notPlacedNote": ("brought in because something placed uses them (a light-linking set, a collection an object "
+                          "refers to), and left out of the scene as the source keeps them: %s" % ", ".join(not_placed[:20])
+                          ) if not_placed else None,
         "renamed": sorted(n for names in imported.values() for n in names if n not in asked),
         "suffixed": suffixed,
     }
+    if removed_library:
+        out["removedLibrary"] = removed_library
+    if copied_parents:
+        out["copiedParents"] = copied_parents
+        out["parentNote"] = ("These children use imported parent copies. The existing objects were not reused. "
+                             "Only explicit reuseData ['parents'] folds eligible external parents.")
     if reuse:
         out["reused"] = reused
     if suffixed:
@@ -471,7 +603,7 @@ def op_append_from_file(params):
                                "on its own brings a copy of every material it shares with one already appended. "
                                "Append the objects in one call, or pass reuseData:true to keep the data already "
                                "here%s." % ("" if not reuse else " (materials, node groups, images and textures are "
-                                            "the kinds it folds)"))
+                                            "the kinds true folds)"))
     if instance_empty:
         out["instancers"] = instancers
     # 5.3 WRITES A PACKED LINK ONLY WHILE SOMETHING LOCAL USES IT (Core: "only directly linked packed IDs are written").
@@ -525,15 +657,21 @@ def op_save_file(params):
       copy (bool)                Blender's own name for the same choice, the other way round: true is the default
                                  save-a-copy, false is repointSession true. copy and repointSession that disagree
                                  (both true, or both false) are refused - the call asks for two different saves.
+                                 A save to the session's own file is always a plain save (copy false), whatever copy
+                                 says: copyIgnored names an ignored copy true / repointSession false.
       compress (bool)            default False, Blender's own default.
       keepUnused (bool|list)     default False. true gives every datablock with no users a fake user before the write,
                                  so the file keeps it (a material made and not yet assigned); a list of type names
                                  ("materials", "images", ...) limits it to those. keptUnused names each one.
 
+    purgedOrphans counts every datablock the save left out; purgedOrphansByType NAMES only the ones no earlier save in
+    this session named (purgedOrphansNew counts them, purgedOrphansNamedBefore the rest, purgedOrphansCounts all by
+    type), so a session that keeps its orphans through copy saves is not told the same list every time.
+
     REFUSES BEFORE WRITING in every case, so a rejected call leaves the disk untouched.
 
     externalFiles (1.3) counts the images, sounds, fonts, clips, caches, libraries and volumes the saved file reads from
-    disk, naming the missing ones and the ones at absolute paths; externalFilesWarning says so when there are any (the
+    disk - only datablocks the file holds, so one this save purged is left out (leftOutPurged counts them) - naming the missing ones and the ones at absolute paths; externalFilesWarning says so when there are any (the
     file opens elsewhere with them missing) and names manage_external_data.
     """
     reject_unknown(params, {"filepath", "path", "overwrite", "repointSession", "copy", "compress", "keepUnused"},
@@ -602,18 +740,49 @@ def op_save_file(params):
     repoint = repoint_asked if repoint_asked is not None else copy_asked is False
     # A SAVE TO THE SESSION'S OWN PATH IS NOT A COPY (FOUND 2026-12-06): with copy and repointSession both left out it
     # replied copy true and dirtyAfterNative true though the file it wrote IS the session's file. Asked for nothing,
-    # a save to the path the session is already on saves the session (copy false); an explicit copy true still copies.
-    own_path = bool(was_filepath) and os.path.normcase(os.path.abspath(was_filepath)) == os.path.normcase(path)
-    if own_path and repoint_asked is None and copy_asked is None:
+    # a save to the path the session is already on saves the session (copy false).
+    # AN EXPLICIT COPY ONTO THE SESSION'S OWN FILE IS A SAVE TOO (FOUND 2026-12-10): filepath equal to the open .blend
+    # with copy true (or repointSession false) replied "a copy: wrote X, and the session stays on X" and left Blender's
+    # dirty flag set, so a GUI Blender still asked to save on quit. A copy of the session onto its own file writes the
+    # same file a save writes, and only the save clears the flag - so it is a plain save, and copyIgnored says why.
+    own_path = _same_file(was_filepath, path)
+    copy_ignored = None
+    if own_path:
+        if copy_asked is True or repoint_asked is False:
+            copy_ignored = ("%s on the session's own file is the same file a save writes: saved as the session (copy "
+                            "false), which also clears Blender's unsaved flag. Name another path for a copy."
+                            % ("copy true" if copy_asked is True else "repointSession false"))
         repoint = True
 
+    stat_before = os.stat(path) if os.path.isfile(path) else None
     try:
-        bpy.ops.wm.save_as_mainfile(filepath=path,
-                                    copy=not repoint,
-                                    compress=take_bool(params, "compress", default=False))
+        ret = bpy.ops.wm.save_as_mainfile(filepath=path,
+                                          copy=not repoint,
+                                          compress=take_bool(params, "compress", default=False))
     except (RuntimeError, OSError) as exc:
+        if "used library" in str(exc).lower():
+            lib = _source_library(path)
+            if lib is not None:
+                raise MifOpError("Blender refused to save to '%s' because Library '%s' points there. "
+                                 "Save to another path or inspect list_libraries and clear the dependency first. %s"
+                                 % (path, lib.name, exc))
         raise MifOpError("Blender refused to save to '%s': %s. Nothing was written unless the "
                          "error says otherwise - check the path and permissions." % (path, exc))
+    # A CANCELLED SAVE OVER AN EXISTING FILE (FOUND 2026-12-11, audit): the operator's answer was dropped and the check
+    # below is "a non-empty file is there" - which the OLD file passes - so a save that wrote nothing answered
+    # overwrote true. The answer is read, and an overwrite must have changed the file.
+    if "FINISHED" not in set(ret or ()):
+        raise MifOpError("Blender did not save to '%s' (it answered %s)%s. Treat the file as not written."
+                         % (path, sorted(ret or ()), ": the file there is the one from before the call"
+                            if stat_before is not None else ""))
+    if stat_before is not None:
+        st = os.stat(path)
+        # Blender writes '<path>@' and renames it over the file, so a real save gives it a new file id: all three
+        # matching is a file nobody wrote, even on a filesystem whose times are coarse.
+        if (st.st_ino, st.st_mtime_ns, st.st_size) == (stat_before.st_ino, stat_before.st_mtime_ns,
+                                                       stat_before.st_size):
+            raise MifOpError("Blender answered FINISHED but '%s' is unchanged (same file, size and modification time "
+                             "as before the call). Treat the file as not written." % path)
 
     # MEASURED OFF DISK. save_as_mainfile raises on most failures but a zero-byte or missing file
     # is still the question worth asking, and the answer is a stat rather than the absence of an
@@ -634,11 +803,16 @@ def op_save_file(params):
     # pink textures when its images are missing, or point at absolute paths of this one. manage_external_data's report,
     # taken after the save; a warning names them, and that op packs or relativizes them.
     from .ops_datablock import _external_rows   # noqa: PLC0415 - the one external-file reader
-    ext_rows = _external_rows(["IMAGE", "SOUND", "FONT", "MOVIECLIP", "CACHE_FILE", "LIBRARY", "VOLUME"])
+    # ONLY WHAT THE FILE HOLDS (FOUND 2026-12-06): purgedOrphans named bump_tip10.png and externalFiles.absolute still
+    # listed it - the session keeps a purged image, the written file does not. written_only reads the rows the way
+    # the save wrote them; leftOutPurged counts the external files the purge took with it.
+    kinds = ["IMAGE", "SOUND", "FONT", "MOVIECLIP", "CACHE_FILE", "LIBRARY", "VOLUME"]
+    ext_rows = _external_rows(kinds, written_only=True)
+    left_out = len(_external_rows(kinds)) - len(ext_rows)
     missing = [r["name"] for r in ext_rows if not r["exists"] and not r["packed"]]
     absolute = [r["name"] for r in ext_rows if not r["relative"] and not r["packed"]]
     external = {"files": len(ext_rows), "packed": sum(r["packed"] for r in ext_rows), "missing": missing[:50],
-                "absolute": absolute[:50]}
+                "absolute": absolute[:50], "leftOutPurged": left_out}
     ext_warning = None
     parts = []
     if missing:
@@ -652,8 +826,9 @@ def op_save_file(params):
     # THE ONES A CALLER MADE AND MEANT TO KEEP: a material, image, node group, action or world with no users is most
     # often work in progress, and purgedOrphansByType alone read as a footnote. Named in a warning, with the way to
     # keep them and why the live session's next create of the same name is suffixed.
-    unused = {k: v for k, v in orphans.items() if k in ("materials", "images", "node_groups", "actions", "worlds",
-                                                         "textures")}
+    fresh, repeated = _new_orphans(orphans)
+    unused = {k: v for k, v in fresh.items() if k in ("materials", "images", "node_groups", "actions", "worlds",
+                                                       "textures")}
     unused_warning = None
     if unused:
         unused_warning = ("not in the saved file - no users, no fake user: %s. This session still holds them, so a "
@@ -672,6 +847,7 @@ def op_save_file(params):
         "repointedSession": repoint,
         "savedToSessionPath": own_path,
         "copy": not repoint,
+        "copyIgnored": copy_ignored,
         "sessionFilepath": bpy.data.filepath or "",
         "sessionFilepathBefore": was_filepath,
         "sessionFilepathUnchanged": (bpy.data.filepath or "") == was_filepath,
@@ -683,14 +859,36 @@ def op_save_file(params):
             ops_undo.bridge_writes() > 0 and os.path.normcase(bpy.data.filepath or "") != os.path.normcase(path)),
         "dirtyBeforeNative": dirty_before_native,
         "dirtyAfterNative": bool(bpy.data.is_dirty),
+        "dirtyAfterNativeNote": ("Blender's own flag stays true after a save in a background Blender (3.6-5.0, an "
+                                 "engine behaviour); dirtyAfter is the count that decides here, and a windowed Blender "
+                                 "clears its flag on this save.") if (repoint and bpy.data.is_dirty
+                                                                       and bpy.app.background) else None,
         # THE PART BLENDER NEVER TELLS YOU. These no longer exist in the saved file.
         "purgedOrphans": orphan_total,
-        "purgedOrphansByType": orphans,
+        "purgedOrphansCounts": {k: len(v) for k, v in orphans.items()},
+        # NAMES ONLY FOR WHAT IS NEW since the last save (the rest were named then, and are still left out).
+        "purgedOrphansNew": sum(len(v) for v in fresh.values()),
+        "purgedOrphansByType": fresh,
+        "purgedOrphansNamedBefore": repeated,
         "purgeNote": ("A save DELETES datablocks with no users and no fake user. The counts above "
                       "are what this save removed - an unlinked action, an unused image, a node "
                       "group nobody instanced. Give one a fake user first to keep it."),
         "copyNote": _copy_note(path, was_filepath, bpy.data.filepath or "", repoint),
     }
+
+
+def _same_file(session_path, path):
+    """Whether `path` is the file the session is on: the same spelling, or (both on disk) the same file reached by
+    another spelling - a junction, a mapped drive, an 8.3 short name."""
+    if not session_path:
+        return False
+    a = os.path.normcase(os.path.abspath(session_path))
+    if a == os.path.normcase(path):
+        return True
+    try:
+        return os.path.isfile(a) and os.path.isfile(path) and os.path.samefile(a, path)
+    except OSError:
+        return False
 
 
 def _copy_note(written, before, after, repoint):
@@ -743,6 +941,76 @@ def _is_dirty():
     return ops_undo.bridge_writes() > 0 or (bool(bpy.data.is_dirty) and not bpy.app.background)
 
 
+def _guard_load(doing, into, discard, tail):
+    """The two refusals before anything replaces the session (open_file, new_file): unsaved work without discard, and a
+    job that still has work to do in this session. Returns the jobs that only write files (they keep running)."""
+    writes = ops_undo.bridge_writes()
+    native = bool(bpy.data.is_dirty) and not bpy.app.background
+    if (native or writes > 0) and not discard:
+        raise MifOpError(
+            "this session has UNSAVED changes (%s) and %s would discard them permanently - "
+            "there is no undo across a file load. Save first with save_file, or pass "
+            "discardUnsaved:true if the work is genuinely disposable. %s"
+            % ("; ".join(x for x in ("Blender marks the file modified" if native else "",
+                                     "%d bridge call(s) that can change the scene since it was loaded or saved"
+                                     % writes if writes else "") if x), doing, tail))
+    ties, file_jobs = _session_jobs()
+    if ties:
+        raise MifOpError(
+            "%d job(s) started from this session still have work to do IN it when they finish: %s. %s now "
+            "would leave that step to run in %s. Poll each until it reports complete (or an error), then "
+            "try again. %s"
+            % (len(ties), "; ".join("%s %s (poll %s)" % (t["kind"], t["jobId"], t["poll"]) for t in ties),
+               doing[0].upper() + doing[1:], into, tail))
+    return file_jobs
+
+
+def op_new_file(params):
+    """File > New: a clean file from Blender's factory startup, without restarting Blender.
+
+    WHY (FOUND 2026-12-06): no op left a large file that must not be saved - the only way out was to stop the process
+    and start another. This reads the FACTORY startup (not the user's own startup.blend, which differs per machine), so
+    a new file is the same everywhere; preferences and add-ons stay as they are.
+
+    params:
+      discardUnsaved (bool)   required true when the session has unsaved changes - the same guard as open_file
+      empty (bool)            default false: the factory scene (a cube, a camera, a light); true: no objects at all
+
+    Reply: the session's filepath (empty - never saved), objects (their names), isDirty, counts, and jobsStillRunning.
+    """
+    reject_unknown(params, {"discardUnsaved", "empty"}, "new_file",
+                   notes={"filepath": "a new file has no path until save_file names one (repointSession true)",
+                          "factoryStartup": "it always reads the factory startup; empty true leaves no objects"})
+    discard = take_bool(params, "discardUnsaved", default=False)
+    empty = take_bool(params, "empty", default=False)
+    was = bpy.data.filepath or ""
+    file_jobs = _guard_load("starting a new file", "the new file", discard, "NOTHING was changed.")
+    try:
+        bpy.ops.wm.read_homefile(use_factory_startup=True, use_empty=empty)
+    except (RuntimeError, OSError, TypeError) as exc:
+        raise MifOpError("Blender could not start a new file: %s. The previous session may or may not still be "
+                         "loaded - call file_info to find out." % exc)
+    _NAMED_ORPHANS.clear()
+    now = bpy.data.filepath or ""
+    if now:
+        raise MifOpError("asked for a new file but the session reports '%s' afterwards. Do not trust this state - call "
+                         "file_info." % now)
+    objects = sorted(o.name for o in bpy.data.objects)
+    if empty and objects:
+        raise MifOpError("asked for an empty file but it holds %s. Do not trust this state." % ", ".join(objects[:10]))
+    return {
+        "filepath": now,
+        "previousFilepath": was or None,
+        "empty": empty,
+        "objects": objects,
+        "jobsStillRunning": file_jobs or None,
+        "isDirty": _is_dirty(),
+        "counts": _counts(),
+        "readBack": {"filepath": now, "objects": len(objects), "matches": not now and not (empty and objects)},
+        "note": "a new, unsaved file: save_file {filepath, repointSession: true} gives it a path.",
+    }
+
+
 def op_open_file(params):
     """Open a .blend, discarding whatever is in memory.
 
@@ -792,24 +1060,7 @@ def op_open_file(params):
     # or as the first call in an untouched factory session, was refused and agents learned to pass discardUnsaved:true -
     # the habit this guard exists to prevent. Nobody edits a background Blender by hand; every change comes through the
     # bridge, which counts it (run_python included).
-    writes = ops_undo.bridge_writes()
-    native = bool(bpy.data.is_dirty) and not bpy.app.background
-    if (native or writes > 0) and not discard:
-        raise MifOpError(
-            "this session has UNSAVED changes (%s) and opening '%s' would discard them permanently - "
-            "there is no undo across a file load. Save first with save_file, or pass "
-            "discardUnsaved:true if the work is genuinely disposable. NOTHING was opened."
-            % ("; ".join(x for x in ("Blender marks the file modified" if native else "",
-                                     "%d bridge call(s) that can change the scene since it was loaded or saved"
-                                     % writes if writes else "") if x), path))
-
-    ties, file_jobs = _session_jobs()
-    if ties:
-        raise MifOpError(
-            "%d job(s) started from this session still have work to do IN it when they finish: %s. Opening '%s' now "
-            "would leave that step to run in the opened file. Poll each until it reports complete (or an error), then "
-            "open. NOTHING was opened."
-            % (len(ties), "; ".join("%s %s (poll %s)" % (t["kind"], t["jobId"], t["poll"]) for t in ties), path))
+    file_jobs = _guard_load("opening '%s'" % path, "the opened file", discard, "NOTHING was opened.")
 
     try:
         bpy.ops.wm.open_mainfile(filepath=path, use_scripts=run_scripts)
@@ -817,6 +1068,7 @@ def op_open_file(params):
         raise MifOpError("Blender could not open '%s': %s. The previous session may or may not "
                          "still be loaded - call file_info to find out." % (path, exc))
 
+    _NAMED_ORPHANS.clear()                 # another file: its orphans are new to the next save
     # READ BACK. open_mainfile replaces bpy.data wholesale, so the check is that we are now looking
     # at the file we asked for rather than at whatever survived a partial load.
     now = bpy.data.filepath or ""
@@ -829,9 +1081,17 @@ def op_open_file(params):
     # honest way to test it would be to have a suite actually destroy its own session mid-run.
     # The warning belongs where it is read BEFORE the call - the tool help and this docstring - not
     # in the reply that arrives after the work is already irreversible.
+    # A FILE SAVED MID-EDIT OPENS MID-EDIT (FOUND 2026-12-10): the mesh came up in EDIT mode and every mesh op refused
+    # until Python switched it back. The mode is the file's, so it is named here rather than changed, with the op that
+    # leaves it.
+    in_mode = sorted("%s (%s)" % (o.name, o.mode) for o in bpy.data.objects
+                     if getattr(o, "mode", "OBJECT") not in ("OBJECT", None))
     return {
         "filepath": now,
         "opened": True,
+        "notInObjectMode": in_mode or None,
+        "modeNote": ("opened in the mode it was saved in: %s. Mesh ops that need Object Mode refuse until "
+                     "set_object_mode {object, mode: OBJECT} leaves it." % ", ".join(in_mode[:10])) if in_mode else None,
         "scriptsRun": run_scripts,
         "jobsStillRunning": file_jobs or None,
         "jobsNote": ("%d out-of-process job(s) keep running across the load and write only their own files; poll them "
@@ -842,7 +1102,8 @@ def op_open_file(params):
     }
 
 
-_PURGE_KEYS = ("confirm", "recursive", "only", "clearFakeUser", "dryRun", "previewId", "previewTtlSeconds")
+_PURGE_KEYS = ("confirm", "recursive", "only", "clearFakeUser", "dryRun", "previewId", "previewTtlSeconds",
+               "maxReported")
 
 # WHAT TAKES A DATABLOCK'S LAST USER AWAY, per type - so a refusal over a datablock still in use can say
 # how to unlink it first. Blender's lifecycle is unlink-then-purge (see op_purge_orphans).
@@ -914,6 +1175,22 @@ def _purge_named(entries, recursive, clear_fake=False):
                      "they were." % max(untouched, 0))}
 
 
+def _id_key(block):
+    """One datablock's identity across lookups: two reads of the same ID need not be the same Python object."""
+    ptr = getattr(block, "as_pointer", None)
+    return ptr() if callable(ptr) else id(block)
+
+
+def _orphan_entry(block):
+    """'type:name' for a purgeable datablock, as `only` takes it, or None."""
+    for coll_name in _PURGEABLE:
+        coll = getattr(bpy.data, coll_name, None)
+        found = coll.get(getattr(block, "name", None)) if coll is not None else None
+        if found is not None and _id_key(found) == _id_key(block):
+            return "%s:%s" % (coll_name, block.name)
+    return None
+
+
 def _purge_named_targets(entries, recursive, clear_fake):
     """`only`'s every check, writing nothing: [(collection name, datablock)] - or the whole call refused. The purge and
     its bulk preview plan both run this."""
@@ -925,6 +1202,7 @@ def _purge_named_targets(entries, recursive, clear_fake):
         raise MifOpError("only is a non-empty list of 'type:name' entries (or bare names), e.g. "
                          "['materials:Rust', 'node_groups:Leaves'] - got %r. NOTHING was purged." % (entries,))
     targets, problems, seen = [], [], set()
+    resolved = []
     for raw in entries:
         if not isinstance(raw, str) or not raw:
             problems.append("%r is not a name" % (raw,))
@@ -948,7 +1226,13 @@ def _purge_named_targets(entries, recursive, clear_fake):
             problems.append("'%s' names a datablock in %s - say which, as 'type:%s'" % (
                 name, " and ".join(c for c, _ in found), name))
             continue
-        coll_name, db = found[0]
+        resolved.append(found[0])
+    # A USER THAT IS BEING PURGED TOO DOES NOT KEEP A TARGET (FOUND 2026-12-07): after LINK_DATA an orphan mesh still
+    # holds the targets' old materials, and naming the material refused on a mesh nobody sees. Naming both now purges
+    # both; a user left out that is itself an orphan is named in the refusal, to add.
+    named = {_id_key(db) for _c, db in resolved}
+    for coll_name, db in resolved:
+        name = db.name
         fake = bool(getattr(db, "use_fake_user", False))
         if fake and not clear_fake:
             problems.append("%s:%s has a FAKE USER - that is somebody asking for it to be kept; pass "
@@ -957,13 +1241,24 @@ def _purge_named_targets(entries, recursive, clear_fake):
         # A fake user counts as one of db.users, so the in-use test below discounts it when it is being cleared.
         if db.users - (1 if fake else 0) > 0:
             try:
-                users = sorted("%s '%s'" % (type(u).__name__, u.name)
-                               for u in bpy.data.user_map(subset={db}).get(db, ()))
+                user_ids = [u for u in bpy.data.user_map(subset={db}).get(db, ()) if _id_key(u) != _id_key(db)]
             except Exception:                                       # noqa: BLE001 - the hint is extra, the refusal is not
-                users = []
-            problems.append("%s:%s still has %d user(s)%s - unlink it first (%s), then purge it" % (
+                user_ids = None
+            if user_ids and all(_id_key(u) in named for u in user_ids):
+                if (coll_name, db.name) not in seen:
+                    seen.add((coll_name, db.name))
+                    targets.append((coll_name, db))
+                continue
+            users = sorted("%s '%s'" % (type(u).__name__, u.name) for u in user_ids or ())
+            orphans = sorted(_orphan_entry(u) for u in user_ids or () if _id_key(u) not in named
+                             and getattr(u, "users", 1) == 0 and _orphan_entry(u))
+            problems.append("%s:%s still has %d user(s)%s - %s" % (
                 coll_name, name, db.users - (1 if fake else 0), (": " + ", ".join(users[:8])) if users else "",
-                _UNLINK_HINTS.get(coll_name, "take it off whatever uses it")))
+                ("%s %s no user of its own (an orphan the next save deletes): name it in `only` too (%s) and both "
+                 "are purged" % (", ".join(orphans[:8]), "has" if len(orphans) == 1 else "have",
+                                 ", ".join(repr(o) for o in orphans[:8])))
+                if orphans else
+                ("unlink it first (%s), then purge it" % _UNLINK_HINTS.get(coll_name, "take it off whatever uses it"))))
             continue
         if (coll_name, db.name) in seen:
             continue                              # named twice - once is enough
@@ -1004,6 +1299,10 @@ def op_purge_orphans(params):
     `only` SCOPES IT (2026-09-20): a list of "type:name" entries takes exactly those orphans and leaves
     every other one - see _purge_named. Still unlink-then-purge: a named datablock with users is refused.
 
+    A PREVIEW NAMES AT MOST 20 (2026-12-11): wouldPurgeCount and wouldPurgeByType count every one, wouldPurge and the
+    changes rows name the first 20 (maxReported, up to 200, names more), wouldPurgeOmitted says how many were left out,
+    and the commit still takes every data-block the preview planned.
+
     dryRun:true IS THE BULK PREVIEW: every data-block the purge would take, with its users
     and fake user before, and a previewId - no confirm needed to look. {previewId} alone commits it and stands in for
     confirm:true: it is planned again, refused on any difference, and takes EXACTLY the previewed data-blocks (as
@@ -1025,8 +1324,8 @@ def op_purge_orphans(params):
     if take_bool(params, "dryRun", default=False):
         # Reached inside a batch: a call of its own previews through the handshake (server._dispatch, ops_preview.py).
         plan = _plan_purge_orphans(params)
-        return {"dryRun": True, "changed": False, "wouldPurge": [c["target"] for c in plan["changes"]],
-                "wouldPurgeCount": len(plan["changes"]), "note": "DRY RUN - nothing was purged."}
+        return dict(_would_purge([c["target"] for c in plan["changes"]], params), dryRun=True, changed=False,
+                    note="DRY RUN - nothing was purged.")
     if not take_bool(params, "confirm", default=False):
         if only is not None:
             raise MifOpError(
@@ -1067,6 +1366,24 @@ def op_purge_orphans(params):
 # commit purges exactly those through `only`, so a data-block that became an orphan after the preview is not taken.
 # ---------------------------------------------------------------------------------------------------------------------
 _PURGE_NO_ROLLBACK = "a purged data-block is freed, and no inverse brings it back"
+# A PREVIEW NAMES AT MOST THIS MANY (FOUND 2026-12-06): a preview after deleting 363 objects listed all 130 data-blocks
+# twice, in wouldPurge and as 130 changes rows, ~10k tokens for a decision "130: 85 meshes, 11 cameras, ..." answers.
+# wouldPurgeByType counts them all; the commit still takes every one the preview planned.
+_PURGE_SHOWN = 20
+
+
+def _would_purge(targets, request=None):
+    """The preview's answer: the count, the count by type, at most _PURGE_SHOWN names (maxReported, up to 200, for more)
+    and how many were left out."""
+    from . import ops_preview      # noqa: PLC0415 - the handshake's own cap, so the names and the rows agree
+    shown = ops_preview.shown_cap(request or {}, {"inline": _PURGE_SHOWN})
+    by_type = {}
+    for t in targets:
+        kind = t.partition(":")[0]
+        by_type[kind] = by_type.get(kind, 0) + 1
+    return {"wouldPurge": targets[:shown], "wouldPurgeCount": len(targets),
+            "wouldPurgeByType": dict(sorted(by_type.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "wouldPurgeOmitted": max(0, len(targets) - shown)}
 
 
 def _purge_state(db):
@@ -1096,7 +1413,7 @@ def _plan_purge_orphans(request):
     if clear_fake:
         commit["clearFakeUser"] = True
     return {"changes": changes, "unchanged": [], "context": [], "commit": commit,
-            "response": {"wouldPurge": commit["only"], "wouldPurgeCount": len(changes), "recursive": False}}
+            "response": dict(_would_purge(commit["only"], request), recursive=False)}
 
 
 def _read_purge_orphans(change, _kept):
@@ -1534,7 +1851,32 @@ def op_set_library(params):
 
 _OVR_ACTIONS = ("MAKE", "EDITABLE", "SYSTEM", "RESYNC", "RESYNC_ENFORCE", "RESET", "CLEAR", "MAKE_LOCAL")
 _OVR_SCOPES = ("SELECTED", "CONTENT", "SELECTED_AND_CONTENT")
-_OVR_KEYS = ("target", "kind", "action", "scope", "editable", "fullyEditable", "data", "hierarchy")
+_OVR_KEYS = ("target", "kind", "action", "scope", "editable", "fullyEditable", "data", "hierarchy", "rows")
+
+
+def _hier_summary(ids, full, key="hierarchy"):
+    """Beside `hierarchy` (every row with rows 'all', else None): the counts by state and the editable rows.
+
+    THE SUMMARY IS THE DEFAULT (FOUND 2026-12-06): a large override answered ~80k characters of hierarchy rows, over a
+    client's limit, to say which few members were editable. `hierarchy` stays a key of each reply literal, so the
+    readBack map still derives it."""
+    if full:
+        return {}
+    rows = _rows(ids)
+    by = {}
+    for r in rows:
+        by[r["state"]] = by.get(r["state"], 0) + 1
+    edit = [r for r in rows if r["state"] == "EDITABLE_OVERRIDE"]
+    return {key + "Count": len(rows), key + "ByState": by, key + "Editable": edit[:200],
+            key + "Note": "rows 'all' lists every member of the hierarchy"}
+
+
+def _overrides_not_in_scene():
+    """Override collections the scene does not hold - made as a dependency of another override and never placed."""
+    sc = bpy.context.scene
+    held = list(sc.collection.children_recursive)
+    return sorted(c.name for c in bpy.data.collections
+                  if c.library is None and c.override_library is not None and c not in held)
 
 
 def _find_ids(name, kind, want):
@@ -1624,10 +1966,16 @@ def op_library_override(params):
       data (list)             MAKE / EDITABLE: objects whose data block (a mesh, so its shape keys can be edited) is
                               overridden too
       hierarchy (bool)        RESET, CLEAR, MAKE_LOCAL: the whole hierarchy (default true) or the target only
+      rows (str)              summary (default): the hierarchy as counts by state plus the editable rows; all:
+                              every member's row (2026-12-11)
 
     MAKE also does what the outliner does around the call: a scene empty instancing the linked collection is removed
     and the linked collection is unlinked from the scene's collections, so the override is not drawn on top of the
-    linked copy. Every refusal comes before any write. Reply: the hierarchy's rows (name, kind, state, reference,
+    linked copy. MAKE on a linked datablock that is ALREADY overridden (one made as a dependency of another override)
+    places that override and marks the named members editable instead of duplicating the hierarchy (reused true);
+    MAKE resolves editable and data by their linked names even if the local override has a different name.
+    overridesNotInScene names override collections the scene does not hold. Every refusal comes before any write.
+    Reply: the hierarchy's rows (name, kind, state, reference,
     overridden), what changed, and removedInstancers / unlinkedFrom for MAKE.
     """
     reject_unknown(params, _OVR_KEYS, "library_override", {
@@ -1657,6 +2005,11 @@ def op_library_override(params):
     fully = take_bool(params, "fullyEditable", default=False)
     hier = take(params, "hierarchy")
     hier = True if hier is None else take_bool(params, "hierarchy")
+    rows_mode = str(take(params, "rows", default="summary", kind=str)).lower()
+    if rows_mode not in ("summary", "all"):
+        raise MifOpError("rows is 'summary' (the default: counts and the editable rows) or 'all', got %r. NOTHING was "
+                         "changed." % params.get("rows"))
+    full = rows_mode == "all"
     if action not in ("MAKE", "EDITABLE", "SYSTEM") and (scope or editable is not None):
         raise MifOpError("scope and editable apply to MAKE, EDITABLE and SYSTEM, not %s. NOTHING was changed." % action)
     if action not in ("MAKE", "EDITABLE") and data_names is not None:
@@ -1697,7 +2050,12 @@ def op_library_override(params):
         for o in data_objs:
             if not isinstance(o, bpy.types.Object) or o.data is None:
                 raise MifOpError("data: '%s' is not an object with a data block. NOTHING was changed." % o.name)
-        return _make_override(ref, sel, scope, fully, data_objs)
+        # AN OVERRIDE OF THIS REFERENCE MAY EXIST ALREADY (FOUND 2026-12-06): overriding one collection overrode a second
+        # one it depends on (an object parented across them) without placing it, and MAKE on that second collection
+        # then built a whole duplicate hierarchy (every object .001). The existing override is placed and used.
+        existing = [i for i in _all_overrides()
+                    if i.override_library.reference == ref and _id_kind(i) == _id_kind(ref)]
+        return _make_override(ref, sel, scope, fully, data_objs, existing[0] if existing else None, full)
 
     hits = _find_ids(name, kind, lambda i: i.library is None and i.override_library is not None)
     if not hits:
@@ -1725,9 +2083,10 @@ def op_library_override(params):
                 i.override_library.is_system_override = want_sys
                 changed.append(i.name)
         made = _override_data(data_objs)
-        return {"action": action, "scope": scope, "changed": changed, "dataOverrides": made,
-                "hierarchy": _rows(_hierarchy(root))}
-    return _override_maintain(action, target, root, hier)
+        return dict({"action": action, "scope": scope, "changed": changed, "dataOverrides": made,
+                     "hierarchy": _rows(_hierarchy(root)) if full else None},
+                    **_hier_summary(_hierarchy(root), full))
+    return _override_maintain(action, target, root, hier, full)
 
 
 def _override_data(objs):
@@ -1744,14 +2103,20 @@ def _override_data(objs):
     return made
 
 
-def _make_override(ref, sel, scope, fully, data_objs):
+def _make_override(ref, sel, scope, fully, data_objs, existing=None, full=False):
     sc = bpy.context.scene
     instancers = _scene_instancers(ref) if isinstance(ref, bpy.types.Collection) else []
     parents = [c for c in [sc.collection] + list(sc.collection.children_recursive)
                if c.library is None and ((isinstance(ref, bpy.types.Collection) and ref in c.children.values())
                                          or (isinstance(ref, bpy.types.Object) and ref in c.objects.values()))]
-    sel_names = [(type(s), s.name) for s in sel]
-    member_keys = {(type(m), m.name) for m in [ref] + _content(ref)}
+    # A local override may have a suffix or have been renamed. Capture the linked keys before
+    # hierarchy creation can invalidate RNA handles, then match both requests through the references.
+    def source_key(idb):
+        return type(idb), idb.name, idb.library.name if idb.library is not None else None
+
+    sel_keys = [source_key(s) for s in sel]
+    data_keys = [source_key(o) for o in data_objs]
+    member_keys = {source_key(m) for m in [ref] + _content(ref)}
     ref_name, ref_lib = ref.name, ref.library
     kw = {"do_fully_editable": fully}
     if instancers:
@@ -1760,18 +2125,21 @@ def _make_override(ref, sel, scope, fully, data_objs):
     # (measured on 5.3.0; 5.2.1 and before made it and linked the override in). So on 5.3 a linked collection with no
     # parent and no instancer is linked into the scene's collection first, as the earlier builds did themselves, and
     # unlinked again if Blender still makes nothing.
-    staged = (bpy.app.version >= (5, 3, 0) and isinstance(ref, bpy.types.Collection) and not parents
-              and not instancers)
+    staged = (existing is None and bpy.app.version >= (5, 3, 0) and isinstance(ref, bpy.types.Collection)
+              and not parents and not instancers)
     if staged:
         sc.collection.children.link(ref)
         parents = [sc.collection]
-    root = ref.override_hierarchy_create(sc, bpy.context.view_layer, **kw)
-    if root is None:
-        if staged and ref in sc.collection.children.values():
-            sc.collection.children.unlink(ref)
-        raise MifOpError("Blender made no override of '%s'. NOTHING was changed." % ref_name)
-    ref = next(i for i in getattr(bpy.data, _LIB_ATTR[_id_kind(root)])
-               if i.name == ref_name and i.library == ref_lib)
+    if existing is not None:
+        root = existing
+    else:
+        root = ref.override_hierarchy_create(sc, bpy.context.view_layer, **kw)
+        if root is None:
+            if staged and ref in sc.collection.children.values():
+                sc.collection.children.unlink(ref)
+            raise MifOpError("Blender made no override of '%s'. NOTHING was changed." % ref_name)
+        ref = next(i for i in getattr(bpy.data, _LIB_ATTR[_id_kind(root)])
+                   if i.name == ref_name and i.library == ref_lib)
     removed = []
     for e in instancers:
         removed.append(e.name)
@@ -1784,29 +2152,49 @@ def _make_override(ref, sel, scope, fully, data_objs):
         elif isinstance(ref, bpy.types.Object) and ref in c.objects.values():
             c.objects.unlink(ref)
             unlinked.append(c.name)
+    placed = False
     if isinstance(root, bpy.types.Collection) and root not in sc.collection.children_recursive:
         sc.collection.children.link(root)
+        placed = True
     elif isinstance(root, bpy.types.Object) and root not in list(sc.objects):
         sc.collection.objects.link(root)
-    members = _hierarchy(root)
-    by_key = {(type(m), m.name): m for m in members}
+        placed = True
+    h_root = (root.override_library.hierarchy_root or root) if existing is not None else root
+    members = _hierarchy(h_root)
+    by_key = {source_key(m.override_library.reference): m for m in members
+              if m.override_library.reference is not None}
     editable = []
     if not fully:
-        sel_ids = [by_key[k] for k in sel_names if k in by_key]
-        for i in members:
+        sel_ids = [by_key[k] for k in sel_keys if k in by_key]
+        # A REUSED OVERRIDE KEEPS WHAT AN EARLIER MAKE MADE EDITABLE: only a new hierarchy starts all-system.
+        for i in members if existing is None else ():
             if i.override_library.is_system_override is False and i not in sel_ids:
                 i.override_library.is_system_override = True
         for i in _scope_set(sel_ids, scope, members):
             i.override_library.is_system_override = False
             editable.append(i.name)
-    data_made = _override_data([by_key[(type(o), o.name)] for o in data_objs if (type(o), o.name) in by_key])
-    return {"action": "MAKE", "root": root.name, "scope": None if fully else scope, "fullyEditable": fully,
-            "editable": editable if not fully else [m.name for m in members], "dataOverrides": data_made,
-            "removedInstancers": removed, "unlinkedFrom": unlinked,
-            "hierarchy": _rows(_hierarchy(root)), "memberCount": len(member_keys)}
+    data_made = _override_data([by_key[k] for k in data_keys if k in by_key])
+    if fully and existing is not None:
+        for i in members:
+            i.override_library.is_system_override = False
+    not_placed = _overrides_not_in_scene()
+    return dict({"action": "MAKE", "root": root.name, "scope": None if fully else scope, "fullyEditable": fully,
+                 "editable": editable if not fully else [m.name for m in members], "dataOverrides": data_made,
+                 "removedInstancers": removed, "unlinkedFrom": unlinked, "memberCount": len(member_keys),
+                 "reused": existing is not None,
+                 "reusedNote": ("'%s' was already overridden (as part of %s's hierarchy): that override was %s and its "
+                                "members marked editable; nothing was duplicated."
+                                % (ref_name, h_root.name, "placed in the scene" if placed else "used"))
+                 if existing is not None else None,
+                 "placed": placed,
+                 "overridesNotInScene": not_placed or None,
+                 "overridesNotInSceneNote": ("override collections the scene does not hold (made as a dependency of "
+                                             "another): MAKE on one places it" if not_placed else None),
+                 "hierarchy": _rows(_hierarchy(h_root)) if full else None},
+                **_hier_summary(members, full))
 
 
-def _override_maintain(action, target, root, hier):
+def _override_maintain(action, target, root, hier, full=False):
     kind, tname = _id_kind(target), target.name
     rname, rkind = root.name, _id_kind(root)
     before = _rows(_hierarchy(root))
@@ -1824,14 +2212,16 @@ def _override_maintain(action, target, root, hier):
         for i in (_hierarchy(root) if hier else [target]):
             i.make_local(clear_liboverride=True)
     after_root = next((i for i in getattr(bpy.data, _LIB_ATTR[rkind]) if i.name == rname and i.library is None), None)
-    after = _rows(_hierarchy(after_root)) if after_root is not None and after_root.override_library else []
+    after_ids = _hierarchy(after_root) if after_root is not None and after_root.override_library else []
+    after = _rows(after_ids)
     b = {(r["kind"], r["name"]): r for r in before}
     a = {(r["kind"], r["name"]): r for r in after}
     out = {"action": action, "target": tname, "kind": kind, "root": rname, "hierarchyApplied": hier,
-           "before": before, "hierarchy": after,
+           "before": before if full else None, "beforeCount": len(before), "hierarchy": after if full else None,
            "added": sorted("%s %s" % k for k in set(a) - set(b)),
            "removed": sorted("%s %s" % k for k in set(b) - set(a)),
            "reset": sorted("%s %s" % k for k in set(a) & set(b) if b[k].get("overridden") and not a[k].get("overridden"))}
+    out.update(_hier_summary(after_ids, full))
     if action in ("CLEAR", "MAKE_LOCAL"):
         out["targetStates"] = [r["state"] for r in _rows([i for i in getattr(bpy.data, _LIB_ATTR[kind])
                                                           if i.name == tname])]
@@ -1839,7 +2229,7 @@ def _override_maintain(action, target, root, hier):
 
 
 PREVIEW = {"purge_orphans": {"plan": _plan_purge_orphans, "read": _read_purge_orphans, "capture": None,
-                             "restore": None, "noRollback": _PURGE_NO_ROLLBACK}}
+                             "restore": None, "noRollback": _PURGE_NO_ROLLBACK, "inline": _PURGE_SHOWN}}
 
 # ------------------------------------------------------------------------------------------------------ open_for_review
 # FOUND 2026-11-19: a GUI hand-over showed an empty view three times. A 3D view's clip end belongs to its
@@ -2169,6 +2559,7 @@ OPS = {
     "save_file": op_save_file,
     "append_from_file": op_append_from_file,
     "open_file": op_open_file,
+    "new_file": op_new_file,
     "list_asset_libraries": op_list_asset_libraries,
     "set_asset_library": op_set_asset_library,
     "list_libraries": op_list_libraries,

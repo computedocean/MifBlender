@@ -1,6 +1,7 @@
 # Copyright 2026 Mifsopo. All Rights Reserved.
 """PNG in and out with the standard library, for rbx_screenshot: Studio hands back either PNG bytes or raw RGBA8, and the
-answer must say whether the frame shows anything. Not a general PNG library: 8-bit RGB and RGBA, no interlace."""
+answer must say whether the frame shows anything. Not a general PNG library: 8-bit RGB, RGBA, grey and grey+alpha (grey
+expanded to RGBA), no interlace."""
 import struct
 import zlib
 
@@ -29,14 +30,16 @@ def header(data):
 
 
 def decode_rgba(data):
-    """PNG bytes (8-bit RGB or RGBA, not interlaced) -> (width, height, RGBA bytes). A cut or damaged file raises
-    ValueError, never struct.error, zlib.error or IndexError: the callers catch (OSError, ValueError)."""
+    """PNG bytes (8-bit RGB, RGBA, grey or grey+alpha, not interlaced) -> (width, height, RGBA bytes). Grey expands to
+    R = G = B (FOUND 2026-12-10: Roblox's roughness, metalness and emissive mask maps are single-channel, RB218, and an
+    8-bit greyscale mask was refused). A cut or damaged file raises ValueError, never struct.error, zlib.error or
+    IndexError: the callers catch (OSError, ValueError)."""
     hd = header(data)
     if hd is None:
         raise ValueError("not a PNG")
     w, h, depth, ctype = hd
-    if depth != 8 or ctype not in (2, 6) or data[28] != 0:
-        raise ValueError("only 8-bit RGB/RGBA, not interlaced: depth %d, color type %d, interlace %d" % (depth, ctype, data[28]))
+    if depth != 8 or ctype not in (0, 2, 4, 6) or data[28] != 0:
+        raise ValueError("only 8-bit RGB/RGBA/grey/grey+alpha, not interlaced: depth %d, color type %d, interlace %d" % (depth, ctype, data[28]))
     try:
         return _decode(data, w, h, ctype)
     except (struct.error, zlib.error, IndexError) as exc:
@@ -52,7 +55,7 @@ def _decode(data, w, h, ctype):
             idat += data[pos + 8:pos + 8 + n]
         pos += 12 + n
     raw = zlib.decompress(idat)
-    bpp = 4 if ctype == 6 else 3
+    bpp = {0: 1, 2: 3, 4: 2, 6: 4}[ctype]
     stride = w * bpp
     out, prev = bytearray(), bytearray(stride)
     for y in range(h):
@@ -75,9 +78,15 @@ def _decode(data, w, h, ctype):
         prev = line
         if bpp == 4:
             out += line
-        else:
+        elif bpp == 3:
             for i in range(0, stride, 3):
                 out += line[i:i + 3] + b"\xff"
+        elif bpp == 2:
+            for i in range(0, stride, 2):
+                out += bytes((line[i], line[i], line[i], line[i + 1]))
+        else:
+            for g in line:
+                out += bytes((g, g, g, 255))
     return w, h, bytes(out)
 
 

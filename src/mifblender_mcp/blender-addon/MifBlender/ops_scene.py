@@ -7,6 +7,7 @@ import io
 import math
 import os
 import sys
+import time
 import traceback
 from contextlib import redirect_stdout, redirect_stderr
 
@@ -14,7 +15,7 @@ import bpy
 
 from .ops_common import (remove_objects, MifOpError, UU_PER_BU, VIS_FLAGS, assign_id_name, children_by_parent,
                          exclude_rows, finite_float,
-                         finite_floats, get_object, jsonable,
+                         finite_floats, finite_int, get_object, jsonable,
                          limit_rows, material_slot_names, mesh_counts, object_info, reject_unknown,
                          require_editable, rnd, take,
                          take_bool, take_float, take_int, vis_target, visibility_readback)
@@ -51,6 +52,9 @@ def op_ping(params):
         "blenderVersionString": bpy.app.version_string,
         "background": bpy.app.background,
         "pid": os.getpid(),
+        # WHERE THIS BLENDER WRITES SCRATCH (X-23, 2026-12-11): a send's work folder made under the server's own temp
+        # can sit outside the write roots this Blender allows; the server reads this and makes it here instead
+        "tempDir": {"python": __import__("tempfile").gettempdir(), "blender": bpy.app.tempdir or None},
         "python": sys.version.split()[0],
         "blendFile": bpy.data.filepath or None,
         "sceneName": bpy.context.scene.name if bpy.context.scene else None,
@@ -144,13 +148,24 @@ def op_call_log(params):
 
     writesOnly:true keeps the calls that changed the scene (memory only). Such a row carries `write`, `verified` when the
     reply said whether it read back, and `undoToHere` - what undo {toCall: seq} would take back now.
+
+    summary:true (1.5.6, spec L12879) answers one Blender session's counts instead of rows - {pid, calls, typed,
+    runPython, failed, unfinished, inBatch, byOp} - read from the WHOLE journal file, so a build's typed-vs-Python count
+    is one call however long the build ran. pid picks another Blender's newest session (default: this one). With the
+    disk half off it counts this Blender's memory, which holds the last 64 calls, and says so.
     """
-    reject_unknown(params, {"limit", "disk", "writesOnly"}, "call_log")
+    reject_unknown(params, {"limit", "disk", "writesOnly", "summary", "pid"}, "call_log")
     from_disk = take_bool(params, "disk", default=False)
     writes_only = take_bool(params, "writesOnly", default=False)
+    summary = take_bool(params, "summary", default=False)
     if from_disk and writes_only:
         raise MifOpError("writesOnly reads this Blender's memory, not the file - drop disk or writesOnly")
     from . import journal
+    if params.get("pid") is not None and not summary:
+        raise MifOpError("pid goes with summary:true - it picks whose calls are counted; the rows of disk:true "
+                         "already carry each call's pid")
+    if summary:
+        return _call_log_summary(params, writes_only, journal)
     out = journal.status()
     if from_disk:
         calls, sessions, info = journal.read_disk()
@@ -187,18 +202,65 @@ def op_call_log(params):
     return out
 
 
+def _call_log_summary(params, writes_only, journal):
+    """call_log {summary: true}: see op_call_log."""
+    if writes_only or params.get("limit") is not None:
+        raise MifOpError("summary:true answers counts, not rows - drop %s" % (
+            "writesOnly" if writes_only else "limit"))
+    me = os.getpid()
+    pid = take(params, "pid", default=me, kind=int)
+    out = journal.status()
+    if not journal.disk_enabled():
+        if pid != me:
+            raise MifOpError("the call journal's disk half is off in this add-on's preferences, so only this Blender's "
+                             "own calls (pid %d) can be counted, from memory - drop pid or turn the journal on" % me)
+        rows = [r for r in journal.recent(None) if r.get("ok") is not None]
+        sessions = [{"pid": me, "t": "memory", "blender": None, "port": None}]
+        for r in rows:
+            r.update(pid=me, session="memory", ended=True)
+        counts = journal.summarize_calls(rows, sessions, me)
+        counts.update(sessionStarted=journal.iso(out["sessionStarted"]) if out.get("sessionStarted") else None,
+                      partial=out["totalCalls"] > len(rows))
+        out.update(source="memory", summary=counts)
+        out["note"] = ("counted from memory, which holds this Blender's last %d calls - the disk half is off. partial:"
+                       "true means earlier calls fell out of it." % journal.RING_CAPACITY)
+        return out
+    calls, sessions, info = journal.read_disk(None)
+    out.update(info)
+    counts = journal.summarize_calls(calls, sessions, pid)
+    if counts is None:
+        pids = sorted({s.get("pid") for s in sessions if s.get("pid") is not None})
+        raise MifOpError("the call journal (%s) holds no session for pid %d%s. Pids in it: %s" % (
+            out.get("path"), pid, " - this Blender has not written its header yet" if pid == me else "",
+            ", ".join(str(p) for p in pids[-20:]) or "(none)"))
+    out.update(source="disk", summary=counts)
+    out["note"] = ("counted from the whole journal file: every op the session ran through the bridge, an op inside a "
+                   "batch counted on its own (inBatch). runPython is run_python calls; typed is every other op. The "
+                   "call_log answering this is not counted.")
+    return out
+
+
 # ---------------------------------------------------------------------------
 # list_objects
 # ---------------------------------------------------------------------------
 
 def op_list_objects(params):
-    """Every object in the file, filtered by type, a name pattern (a glob when it holds * ? or [, else a substring),
-    collection (with recursive, default true: its child collections too), near {point, radius} and nameContains (a
+    """Every object in the file, filtered by type, a name pattern (a glob when it holds * ? or [, else a substring; `|`
+    separates alternatives and a list is taken too, a name matching any part kept),
+    collection (with recursive, default true: its child collections too), near {point, radius}, box {min, max, mode}
+    (the current scene's objects inside or touching a world box, objects_in_box's test) and nameContains (a
     case-sensitive substring, list_bones' rule); each row names its parent, and detail adds object_info's full record
-    per object (its collections among them). A zero carries emptyResult (ops_common.empty_listing)."""
+    per object (its collections among them). A zero carries emptyResult (ops_common.empty_listing).
+    insideBox (MCP inside_box) is an alias for box. Give min and max in world space and by ORIGIN (world origin),
+    BOUNDS (intersects, including contact) or CONTAINED (fully inside, the default) in place of mode."""
     reject_unknown(params, {"type", "objectType", "pattern", "detail", "limit", "nameExcludes", "near", "collection",
-                            "recursive", "nameContains", "renderable"}, "list_objects")
+                            "recursive", "nameContains", "renderable", "box", "insideBox"}, "list_objects")
     near = _near_filter(params.get("near"))
+    # A BOX FILTER (1.5.6, spec L12828): "what is in this part of the scene" was run_python over bounds; box keeps the
+    # objects objects_in_box finds (ops_lookup - one test for both ops), so only the current scene's objects can match
+    from .ops_lookup import box_names                       # noqa: PLC0415
+    box_key = "insideBox" if params.get("insideBox") is not None else "box"
+    in_box, box_spec = box_names(take(params, "box", "insideBox"), "Nothing was listed.")
     # A COLLECTION FILTER (FOUND 2026-11-10): no key filtered by collection, so mapping objects to collections needed
     # raw Python. collection names one; recursive (default true) takes its child collections' objects too.
     coll_name = take(params, "collection", default=None, kind=str)
@@ -250,12 +312,23 @@ def op_list_objects(params):
     # and answered count 0 - a plausible empty answer while a UCX_ object existed (hand check, 2026-09-13). A
     # pattern holding * ? or [ is now matched as a case-insensitive glob; anything else stays a substring, so
     # every existing caller gets exactly the answer it got before. filteredBy says which one was used.
-    pat = str(pattern).lower() if pattern else ""
-    glob_mode = any(ch in pat for ch in "*?[")
+    # `|` IS ALTERNATION, AND A LIST IS TOO (2026-12-11, found 2026-12-06 on a 1137-object file): "CabBack*|Underfloor*"
+    # answered a measured zero while both objects existed, because fnmatch reads `|` as a literal. Each part is matched
+    # by the rule above on its own (a glob part as a glob, a plain part as a substring) and a name matching any part is
+    # kept. An object name holding `|` is still found by a pattern part that does not split it (a substring of it).
+    if isinstance(pattern, (list, tuple)):
+        if not pattern or not all(isinstance(p, str) and p for p in pattern):
+            raise MifOpError("pattern as a list takes non-empty name patterns, got %r." % (pattern,))
+        parts = [p.lower() for p in pattern]
+    else:
+        parts = [p.strip() for p in str(pattern).lower().split("|")] if pattern else []
+        parts = [p for p in parts if p] or ([str(pattern).lower()] if pattern else [])
+    part_modes = [(p, any(ch in p for ch in "*?[")) for p in parts]
+    glob_mode = any(g for _p, g in part_modes)
 
     def matches(name):
         low = name.lower()
-        return fnmatch.fnmatchcase(low, pat) if glob_mode else pat in low
+        return any(fnmatch.fnmatchcase(low, p) if g else p in low for p, g in part_modes)
 
     rows = []
     kids = children_by_parent() if detail else None         # one pass, not one scan per object - see object_info
@@ -269,6 +342,8 @@ def op_list_objects(params):
         if renderable is not None and renderable == bool(obj.hide_render):
             continue
         if in_coll is not None and obj.name not in in_coll:
+            continue
+        if in_box is not None and obj.name not in in_box:
             continue
         dist = _near_distance(obj, near) if near else None
         if near and dist > near["radius"]:
@@ -310,12 +385,12 @@ def op_list_objects(params):
     from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
     extra.update(empty_listing("objects", matched, len(bpy.data.objects), present=bpy.data.objects.keys(), filters={
         "type": want_type, "pattern": pattern, "nameContains": name_contains, "collection": coll_name, "renderable": renderable,
-        "near": near and dict(near, point=list(near["point"])), "nameExcludes": params.get("nameExcludes")}))
+        box_key: box_spec, "near": near and dict(near, point=list(near["point"])), "nameExcludes": params.get("nameExcludes")}))
     return dict({"count": matched, "objects": rows,
                  "filteredBy": {"type": want_type, "pattern": pattern,
-                                "collection": coll_name,
+                                "collection": coll_name, box_key: box_spec,
                                 "recursive": recursive if coll_name is not None else None,
-                                "patternMode": ("glob" if glob_mode else "substring") if pattern else None,
+                                "patternMode": (("glob" if glob_mode else "substring") + (" (any of %d parts)" % len(parts) if len(parts) > 1 else "")) if pattern else None,
                                 "nameContains": name_contains, "renderable": renderable,
                                 "nameExcludes": params.get("nameExcludes"),
                                 "near": dict(near, point=list(near["point"])) if near else None}}, **extra)
@@ -1156,8 +1231,18 @@ def op_run_python(params):
     pre-imported modules only - and leaves the shared one exactly as it was; nothing the fresh call defines carries
     over. The default stays shared, decided after benchmark round six, where 4 of 9 failed Blender calls used a
     name an earlier call had defined.
+
+    A STATED LIMIT, AND A WATCHDOG (1.5.6, audit A-11): a `while True` held Blender until it was killed. timeoutSeconds
+    (default RUN_PYTHON_TIMEOUT, 600; 0 = no limit, at most 86400) ends the script past it: a watchdog thread raises
+    RunPythonTimeout in the main thread, which Python checks between bytecodes, so a Python loop stops within moments
+    and the reply is ok:false, timedOut true, with what it printed. A single long C call (one bpy operator, one bake)
+    is not interrupted inside itself: the script stops when it returns. RunPythonTimeout is a BaseException, so a
+    script's `except Exception` does not swallow it. This is a limit, not a sandbox.
+
+    A BLACK BAKE IS NAMED (1.5.6, spec L13620): an image the script baked, wrote or saved whose colour channels are all
+    zero is listed in blackImages, with the typed bakes that guard it (_black_image_report).
     """
-    reject_unknown(params, {"code", "script", "file", "filepath", "returnLocals", "fresh"},
+    reject_unknown(params, {"code", "script", "file", "filepath", "returnLocals", "fresh", "timeoutSeconds"},
                    "run_python", {"reset": "fresh:true runs one call in a clean namespace; the shared one is cleared "
                                            "when a .blend loads.",
                                   "persistent": "names persist by default; fresh:true opts one call out."})
@@ -1189,14 +1274,44 @@ def op_run_python(params):
             "open a file, bl_open_file." % teardown)
 
     fresh = take_bool(params, "fresh", default=False)
+    limit = params.get("timeoutSeconds", RUN_PYTHON_TIMEOUT)
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not 0 <= limit <= 86400 or limit != limit:
+        raise MifOpError("timeoutSeconds is how long the script may run before it is stopped, 0 (no limit) to 86400, "
+                         "got %r. NOTHING was run." % (limit,))
     namespace = _new_run_python_namespace() if fresh else _run_python_namespace()
     namespace["result"] = None          # a result is this call's alone; every other name carries over
     carried = [] if fresh else _names_from_earlier_calls(code, namespace)
 
     out_buf, err_buf = io.StringIO(), io.StringIO()
+    images_before = _image_marks()
+    # THE SCRIPT'S OWN CALLS CARRY NO DEADLINE (1.5.6, found 2026-12-06): an op a script calls in process (a loop of
+    # bake_texture_set starts) read run_python's deadline as its own caller's, so after ~180 s every start was refused
+    # "the caller stopped waiting" - 13 of 32 leaf bakes in one loop. This call was admitted on time, and the script runs
+    # to its end whatever the caller's read does; what it starts is the script's to own. Put back after.
+    from . import ops_common as _oc                         # noqa: PLC0415
+    outer_deadline, _oc.CALL_DEADLINE[0] = _oc.CALL_DEADLINE[0], None
+    dog = _Watchdog(float(limit))
     try:
-        with redirect_stdout(out_buf), redirect_stderr(err_buf):
-            exec(compile(code, "<mifblender:run_python>", "exec"), namespace)  # noqa: S102
+        before_meshes = _mesh_signature()
+    except Exception:  # noqa: BLE001 - no readback rather than no run
+        before_meshes = None
+    try:
+        try:
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                dog.arm()
+                try:
+                    exec(compile(code, "<mifblender:run_python>", "exec"), namespace)  # noqa: S102
+                finally:
+                    dog.disarm()
+        except RunPythonTimeout:
+            dog.disarm()
+            return {
+                "ok": False, "timedOut": True, "timeoutSeconds": limit,
+                "error": "run_python stopped the script after %.0f s (timeoutSeconds; 0 is no limit). Whatever it had "
+                         "changed before that stays changed - check the scene." % limit,
+                "stdout": out_buf.getvalue(), "stderr": err_buf.getvalue(),
+                "namespace": "fresh" if fresh else "shared",
+            }
     # SystemExit IS AN ANSWER, NOT AN EXIT (FOUND 2026-11-22): sys.exit() and exit() raise SystemExit, which is not an
     # Exception, so it passed this handler and the server's own, ended the accept loop, and took a headless Blender down.
     except (Exception, SystemExit) as exc:  # noqa: BLE001 - returned as the call's error, with the traceback
@@ -1209,7 +1324,10 @@ def op_run_python(params):
             "namespace": "fresh" if fresh else "shared",
             "namesFromEarlierCalls": carried or None,
             "warning": _carried_warning(carried),
+            **_black_image_report(images_before),
         }
+    finally:
+        _oc.CALL_DEADLINE[0] = outer_deadline
 
     response = {
         "stdout": out_buf.getvalue(),
@@ -1219,9 +1337,235 @@ def op_run_python(params):
         "namesFromEarlierCalls": carried or None,
         "warning": _carried_warning(carried),
     }
+    response.update(_black_image_report(images_before))
     if take_bool(params, "returnLocals", default=False):
         response["names"] = sorted(k for k in namespace if not k.startswith("__") and k not in _RUN_PYTHON_GIVEN)
+    built = _meshes_changed_readback(before_meshes)
+    if built:
+        response["meshesChanged"] = built
     return response
+
+
+# WHAT THE CODE LEFT IN EACH MESH IT BUILT, READ BACK (2026-12-09). A cold Haiku worker built a minigun in run_python
+# under a rule that the ammo chute be one piece; the chute came out in two and nothing it read said so, because a typed
+# tool reads its result back and run_python does not. Each mesh object this call created or changed (its vertex or face
+# count, or its mesh datablock, differs from before) now comes back with its loose parts and its edges that do not have
+# exactly two faces. Facts only, and only for what changed: an unchanged scene adds nothing to the reply.
+_READBACK_MAX_OBJECTS = 24
+_READBACK_MAX_VERTS = 200000
+# A BUDGET OVER THE WHOLE READ-BACK, NOT ONLY PER MESH (2026-12-11, audit A-03): 24 meshes under the per-mesh cap could
+# still walk 4.8M vertices in Python after the caller's code had finished. Past either the total vertex budget or the
+# time cap, the meshes left are named with "not counted" and the reason, never silently dropped.
+_READBACK_TOTAL_VERTS = 400000
+_READBACK_SECONDS = 1.0
+
+
+def _mesh_signature():
+    sig = {}
+    for o in bpy.data.objects:
+        if o.type == "MESH" and o.data is not None:
+            sig[o.name] = (o.data.name, len(o.data.vertices), len(o.data.polygons))
+    return sig
+
+
+def _mesh_parts_and_open_edges(me):
+    nv, ne = len(me.vertices), len(me.edges)
+    if nv > _READBACK_MAX_VERTS:
+        return {"faces": len(me.polygons), "parts": None, "note": "over %d vertices, not counted" % _READBACK_MAX_VERTS}
+    ev = [0] * (2 * ne)
+    me.edges.foreach_get("vertices", ev)
+    parent = list(range(nv))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    used = set()
+    for k in range(ne):
+        a, b = ev[2 * k], ev[2 * k + 1]
+        used.add(a)
+        used.add(b)
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+    faces_per_edge = [0] * ne
+    loop_edges = [0] * len(me.loops)
+    me.loops.foreach_get("edge_index", loop_edges)
+    for e in loop_edges:
+        faces_per_edge[e] += 1
+    return {"faces": len(me.polygons), "parts": len({find(i) for i in used}),
+            "edgesNotOnTwoFaces": sum(1 for c in faces_per_edge if c != 2)}
+
+
+def _meshes_changed_readback(before):
+    if before is None:
+        return None
+    after = _mesh_signature()
+    changed = [n for n, s in after.items() if before.get(n) != s]
+    if not changed:
+        return None
+    out = {}
+    t0 = time.perf_counter()
+    walked = 0
+    for n in changed[:_READBACK_MAX_OBJECTS]:
+        try:
+            me = bpy.data.objects[n].data
+            nv = len(me.vertices)
+            if walked + nv > _READBACK_TOTAL_VERTS and nv <= _READBACK_MAX_VERTS:
+                out[n] = {"faces": len(me.polygons), "parts": None,
+                          "note": "not counted: the read-back's %d-vertex budget for one call is spent"
+                                  % _READBACK_TOTAL_VERTS}
+                continue
+            if time.perf_counter() - t0 > _READBACK_SECONDS:
+                out[n] = {"faces": len(me.polygons), "parts": None,
+                          "note": "not counted: the read-back's %.1f s cap for one call is spent" % _READBACK_SECONDS}
+                continue
+            out[n] = _mesh_parts_and_open_edges(me)
+            if out[n].get("parts") is not None:
+                walked += nv
+        except Exception as exc:  # noqa: BLE001 - a readback never fails the call that ran
+            out[n] = {"error": str(exc)[:200]}
+    if len(changed) > _READBACK_MAX_OBJECTS:
+        out["_more"] = len(changed) - _READBACK_MAX_OBJECTS
+    return out
+
+
+# A SCRIPT THAT BAKED A BLACK IMAGE IS TOLD SO (1.5.6, spec L13620). FOUND 2026-12-08: a run baked its maps with its own
+# bpy script, they came out all black, and the model graded wrong; the typed bakes read their result back (bake_texture
+# fills a magenta sentinel first, so a bake that wrote nothing is refused), but a script never reaches them. So
+# run_python marks every image before the script and, after it, reads the pixels of each image the script baked (dirty
+# now and not before, or new and dirty) or saved (its file's mtime moved): one whose colour channels are all zero is
+# listed in blackImages, with the typed tools that guard a bake. Bounded: images past BLACK_CHECK_FLOATS in all are
+# named in imagesNotChecked, not read.
+BLACK_CHECK_FLOATS = 64 * 1024 * 1024
+_BLACK_GUARD = ("bl_bake_texture and bl_bake_texture_set bake with the result read back (a bake that wrote nothing is "
+                "refused); a black map usually means no light reached the bake (DIFFUSE/COMBINED with no lamp or "
+                "world), a metal baked as DIFFUSE, or the image was not the active Image Texture node")
+
+
+def _image_file_mtime(img):
+    try:
+        raw = img.filepath_raw or img.filepath
+        if not raw:
+            return None
+        full = bpy.path.abspath(raw)
+        return os.path.getmtime(full) if os.path.isfile(full) else None
+    except Exception:                                                      # noqa: BLE001
+        return None
+
+
+def _image_marks():
+    """{pointer: (is_dirty, file mtime)} for every image, before a run_python script. Never raises."""
+    marks = {}
+    try:
+        for img in bpy.data.images:
+            if getattr(img, "type", "IMAGE") in ("RENDER_RESULT", "COMPOSITING"):
+                continue
+            marks[img.as_pointer()] = (bool(getattr(img, "is_dirty", False)), _image_file_mtime(img))
+    except Exception:                                                      # noqa: BLE001
+        pass
+    return marks
+
+
+def _all_black(img):
+    """True when every colour channel of every pixel is zero, False when one is not, None when it cannot be read."""
+    w, h = (int(v) for v in img.size[:2])
+    ch = int(getattr(img, "channels", 4) or 4)
+    n = w * h * ch
+    if n <= 0:
+        return None
+    try:
+        import numpy as np                                                 # noqa: PLC0415
+        buf = np.empty(n, dtype=np.float32)
+        img.pixels.foreach_get(buf)
+        rgb = buf.reshape(-1, ch)[:, :min(3, ch)]
+        return not bool(np.any(rgb))
+    except ImportError:
+        px = img.pixels[:]
+        return not any(px[i + c] for i in range(0, len(px), ch) for c in range(min(3, ch)))
+
+
+def _black_image_report(before):
+    """run_python's blackImages / imagesNotChecked keys: {} when nothing the script baked or saved is all black."""
+    black, skipped, budget = [], [], BLACK_CHECK_FLOATS
+    try:
+        for img in bpy.data.images:
+            if getattr(img, "type", "IMAGE") in ("RENDER_RESULT", "COMPOSITING"):
+                continue
+            dirty, mtime = bool(getattr(img, "is_dirty", False)), _image_file_mtime(img)
+            was = before.get(img.as_pointer())
+            baked = dirty and (was is None or not was[0])
+            saved = mtime is not None and (was is None or was[1] != mtime)
+            if not (baked or saved):
+                continue
+            w, h = (int(v) for v in img.size[:2])
+            floats = w * h * int(getattr(img, "channels", 4) or 4)
+            if floats > budget:
+                skipped.append(img.name)
+                continue
+            budget -= floats
+            if _all_black(img):
+                row = {"image": img.name, "size": [w, h], "how": "saved" if saved else "written"}
+                if saved:
+                    row["file"] = bpy.path.abspath(img.filepath_raw or img.filepath)
+                black.append(row)
+    except Exception as exc:                                               # noqa: BLE001
+        return {"imageCheckError": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
+    out = {}
+    if black:
+        out["blackImages"] = black
+        out["blackImagesWarning"] = ("%d image(s) this script baked, wrote or saved are all black (every colour channel 0): %s. "
+                                     "%s." % (len(black), ", ".join(r["image"] for r in black[:8]), _BLACK_GUARD))
+    if skipped:
+        out["imagesNotChecked"] = skipped[:20]
+    return out
+
+
+RUN_PYTHON_TIMEOUT = 600.0
+
+
+class RunPythonTimeout(BaseException):
+    """Raised in the main thread by run_python's watchdog. A BaseException, so a script's `except Exception` lets it by."""
+
+
+class _Watchdog:
+    """Stops a run_python script that outruns its limit: a timer thread sets RunPythonTimeout as the main thread's
+    pending exception (PyThreadState_SetAsyncExc), raised at its next bytecode. disarm() cancels it, and clears an
+    exception set but not yet raised, so a script that ends on the line is not stopped after it ended."""
+
+    def __init__(self, seconds):
+        import threading
+        self.seconds = seconds
+        self.tid = threading.get_ident()
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.armed = False
+        self.fired = False
+
+    def arm(self):
+        if self.seconds <= 0:
+            return
+        import threading
+        self.armed = True
+        threading.Thread(target=self._run, name="MifBlenderRunPythonWatchdog", daemon=True).start()
+
+    def _run(self):
+        if self.done.wait(self.seconds):
+            return
+        import ctypes
+        with self.lock:
+            if self.armed:
+                self.fired = True
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self.tid), ctypes.py_object(RunPythonTimeout))
+
+    def disarm(self):
+        with self.lock:
+            was, self.armed = self.armed, False
+            self.done.set()
+            if was and self.fired:
+                import ctypes
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(self.tid), None)
 
 
 # CALLS THAT STOP THE ADD-ON RUNNING THEM. Benchmark round ten (X2, 2026-10-01): an agent began with
@@ -1302,10 +1646,16 @@ def _run_python_namespace():
 
 def _names_from_earlier_calls(code, namespace):
     """The names `code` reads before it binds them that an earlier call left in `namespace` - what a persistent
-    namespace changes about this run. Read from the parsed code: a name is counted when its first read is on or
-    before the line of its first binding (assignment, import, def, class) - by LINE, because `x = x + 1` reads x
-    before it binds it while its target sits left of its value - and never when it is a function's own parameter.
-    Code that does not parse is left for exec to report."""
+    namespace changes about this run. Code that does not parse is left for exec to report.
+
+    JUDGED BY EXECUTION ORDER AND SCOPE, NOT BY LINE (1.5.6; found 2026-12-10, three correct scripts warned). The module's
+    statements are walked in the order they run, each statement's reads before its binds (so `x = x + 1` and `x += 1`
+    still read x first, while `qq = 1; print(qq + 1)` on one line does not); a for-loop, with-as, except-as, import,
+    def and class bind their names; a comprehension, a lambda and a function are scopes of their own - their own
+    targets and parameters are never reads of the shared namespace (found 2026-12-06: `[... for c in o.bound_box]`).
+    A function's free reads count where it is first named at module level (its call, or passing it on), so
+    `def f(): return K` ... `K = 1` ... `f()` reads nothing old; a function never named there (a handler, a method)
+    counts them at the end, so only a name the code never binds is reported."""
     import ast
     try:
         tree = ast.parse(code)
@@ -1314,39 +1664,184 @@ def _names_from_earlier_calls(code, namespace):
     earlier = {k for k in namespace if not k.startswith("__") and k not in _RUN_PYTHON_GIVEN and k != "result"}
     if not earlier:
         return []
-    first_load, first_bind, params = {}, {}, set()
+    bound, carried, pending = set(), set(), {}
+    funcs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+    comps = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
-    def note(table, name, node):
-        pos = getattr(node, "lineno", 0)
-        if name not in table or pos < table[name]:
-            table[name] = pos
+    def free_reads(fn):
+        """The names a function or lambda reads that it does not bind itself (its parameters, its assignments,
+        its nested defs, imports and targets) - read from the enclosing namespace when it runs."""
+        loads, local, glob = [], set(), set()
+        a = fn.args
+        for arg in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg]:
+            if arg is not None:
+                local.add(arg.arg)
+        body = fn.body if isinstance(fn.body, list) else [fn.body]
+        for stmt in body:
+            for n in ast.walk(stmt):
+                if isinstance(n, ast.Name):
+                    (loads.append(n.id) if isinstance(n.ctx, ast.Load) else local.add(n.id))
+                elif isinstance(n, ast.arg):
+                    local.add(n.arg)
+                elif isinstance(n, ast.Global):
+                    glob.update(n.names)
+                elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    local.add(n.name)
+                elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                    local.update((al.asname or al.name).split(".")[0] for al in n.names)
+                elif isinstance(n, ast.ExceptHandler) and n.name:
+                    local.add(n.name)
+        local -= glob
+        seen = []
+        for name in loads:
+            if name not in local and name not in seen:
+                seen.append(name)
+        return seen
 
-    # A COMPREHENSION'S OWN TARGETS ARE ITS OWN SCOPE (1.5.4, found 2026-12-06: `[... for c in o.bound_box]` after a call that
-    # left `c` warned on every clean script): the target's store and every load of that name inside the comprehension are
-    # not reads of, or binds in, the shared namespace.
-    scoped = set()
-    for comp in ast.walk(tree):
-        if isinstance(comp, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            targets = {n.id for g in comp.generators for n in ast.walk(g.target) if isinstance(n, ast.Name)}
-            for n in ast.walk(comp):
-                if isinstance(n, ast.Name) and n.id in targets:
-                    scoped.add(id(n))
-    for node in ast.walk(tree):
+    def read(name):
+        if name in pending:                         # naming a function runs (or hands on) its body's reads
+            for inner in pending.pop(name):
+                read(inner)
+        if name not in bound and name in earlier:
+            carried.add(name)
+
+    def bind_target(target):
+        """An assignment target: a name binds; an attribute or subscript reads its object and index."""
+        if isinstance(target, ast.Name):
+            bound.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                bind_target(elt)
+        elif isinstance(target, ast.Starred):
+            bind_target(target.value)
+        else:
+            expr(target)
+
+    def expr(node, shadow=frozenset()):
+        """Walk an expression in evaluation order; `shadow` holds the targets of the comprehensions around it."""
+        if node is None:
+            return
         if isinstance(node, ast.Name):
-            if id(node) in scoped:
-                continue
-            note(first_load if isinstance(node.ctx, ast.Load) else first_bind, node.id, node)
-        elif isinstance(node, ast.arg):
-            params.add(node.arg)
-        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-            note(first_load, node.target.id, node)      # x += 1 reads x first; its Name says only Store
+            if isinstance(node.ctx, ast.Load):
+                if node.id not in shadow:
+                    read(node.id)
+            elif node.id not in shadow:
+                bound.add(node.id)
+        elif isinstance(node, ast.Lambda):
+            for d in node.args.defaults + [d for d in node.args.kw_defaults if d is not None]:
+                expr(d, shadow)
+            for name in free_reads(node):           # a lambda is called where it is written, near enough
+                if name not in shadow:
+                    read(name)
+        elif isinstance(node, comps):
+            # The first iterable runs in the enclosing scope; everything else sees the comprehension's own targets.
+            gens = node.generators
+            expr(gens[0].iter, shadow)
+            inner = shadow | {n.id for g in gens for n in ast.walk(g.target) if isinstance(n, ast.Name)}
+            parts = [g.iter for g in gens[1:]] + [c for g in gens for c in g.ifs]
+            parts += [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+            for part in parts:
+                expr(part, inner)
+        elif isinstance(node, ast.NamedExpr):
+            expr(node.value, shadow)
+            bound.add(node.target.id)
+        else:
+            for child in ast.iter_child_nodes(node):
+                expr(child, shadow)
+
+    def define(fn):
+        for dec in fn.decorator_list:
+            expr(dec)
+        for d in fn.args.defaults + [d for d in fn.args.kw_defaults if d is not None]:
+            expr(d)
+        pending[fn.name] = free_reads(fn)
+        bound.add(fn.name)
+
+    def stmt(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            define(node)
+        elif isinstance(node, ast.ClassDef):
+            for part in node.decorator_list + node.bases + [k.value for k in node.keywords]:
+                expr(part)
+            for inner in node.body:                 # a class body runs now; its methods run later
+                if isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for dec in inner.decorator_list:
+                        expr(dec)
+                    pending["%s.%s" % (node.name, inner.name)] = free_reads(inner)
+                else:
+                    stmt(inner)
+            bound.add(node.name)
+        elif isinstance(node, ast.Assign):
+            expr(node.value)
+            for target in node.targets:
+                bind_target(target)
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name):
+                read(node.target.id)                # x += 1 reads x first; its Name says only Store
+            expr(node.value)
+            bind_target(node.target)
+        elif isinstance(node, ast.AnnAssign):
+            expr(node.value)
+            if node.value is not None:
+                bind_target(node.target)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            expr(node.iter)
+            bind_target(node.target)
+            block(node.body)
+            block(node.orelse)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                expr(item.context_expr)
+                if item.optional_vars is not None:
+                    bind_target(item.optional_vars)
+            block(node.body)
+        elif isinstance(node, (ast.If, ast.While)):
+            expr(node.test)
+            block(node.body)
+            block(node.orelse)
+        elif isinstance(node, ast.Try) or type(node).__name__ == "TryStar":
+            block(node.body)
+            for handler in node.handlers:
+                expr(handler.type)
+                if handler.name:
+                    bound.add(handler.name)
+                block(handler.body)
+            block(node.orelse)
+            block(node.finalbody)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
-                note(first_bind, (alias.asname or alias.name).split(".")[0], node)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            note(first_bind, node.name, node)
-    return sorted(n for n, pos in first_load.items()
-                  if n in earlier and n not in params and (n not in first_bind or pos <= first_bind[n]))
+                if alias.name != "*":
+                    bound.add((alias.asname or alias.name).split(".")[0])
+        elif isinstance(node, (ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)):
+            pass
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                if not isinstance(target, ast.Name):
+                    expr(target)
+        else:                                       # Expr, Return, Raise, Assert, Match, ...: reads, then binds
+            stores = []
+            for n in ast.walk(node):
+                if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+                    stores.append(n.id)
+                elif type(n).__name__ in ("MatchAs", "MatchStar") and getattr(n, "name", None):
+                    stores.append(n.name)
+            for child in ast.iter_child_nodes(node):
+                if not isinstance(child, ast.AST) or type(child).__name__ != "match_case":
+                    expr(child)
+            for case in getattr(node, "cases", []):
+                expr(case.guard)
+                block(case.body)
+            bound.update(stores)
+
+    def block(body):
+        for node in body:
+            stmt(node)
+
+    block(tree.body)
+    for name in list(pending):                      # functions never named at module level: read at the end
+        for inner in pending.pop(name, []):
+            read(inner)
+    return sorted(carried)
 
 
 def _carried_warning(carried):
@@ -1407,6 +1902,9 @@ _VISIBILITY_KEYS = {
     # MANY OBJECTS IN ONE CALL (FOUND 2026-11-18): hiding ~110 bake sources took one call each - read by
     # visibility_selection, which the change cap counts through too (cap._count_set_object_visibility)
     "objects", "pattern", "collection",
+    # previewId is the change cap's commit (cap.PREVIEWABLE, 1.5.6): server.py hands {previewId} alone to cap.take_commit,
+    # which swaps in the stored request before this runs - listed so the declared contract matches what a caller sends
+    "previewId",
     "hideViewport", "hideRender", "hiddenInViewLayer",
     "visibleCamera", "visibleDiffuse", "visibleGlossy", "visibleTransmission",
     "visibleVolumeScatter", "visibleShadow",
@@ -1596,7 +2094,7 @@ _VIS_SELECTORS = ("object", "objects", "pattern", "collection")
 def visibility_selection(params):
     """([objects], selector) for set_object_visibility - exactly one of object / objects / pattern / collection.
 
-    pattern is an fnmatch glob over object names ('*_high', 'SM_Bolt*'), case-sensitive; collection takes every object in
+    pattern is an fnmatch glob over object names ('*_high', 'SM_Bolt*'), case-sensitive, `|` between alternatives; collection takes every object in
     the collection and its children. A selector that matches nothing is REFUSED: an empty change is not a clean one.
     The change cap counts what this returns (cap._count_set_object_visibility)."""
     given = [k for k in _VIS_SELECTORS if params.get(k) is not None] + (["name"] if params.get("name") is not None
@@ -1630,10 +2128,12 @@ def visibility_selection(params):
         return objs, sel
     if sel == "pattern":
         pat = take(params, "pattern", kind=str)
-        objs = [o for o in bpy.data.objects if fnmatch.fnmatchcase(o.name, str(pat))]
+        # `|` separates alternatives here as in list_objects (2026-12-11): fnmatch reads it as a literal.
+        alts = [a.strip() for a in str(pat).split("|") if a.strip()] or [str(pat)]
+        objs = [o for o in bpy.data.objects if any(fnmatch.fnmatchcase(o.name, a) for a in alts)]
         if not objs:
-            raise MifOpError("pattern %r matches no object name (a case-sensitive glob: '*_high', 'SM_Bolt*'). NOTHING "
-                             "was changed." % pat)
+            raise MifOpError("pattern %r matches no object name (a case-sensitive glob: '*_high', 'SM_Bolt*'; `|` "
+                             "separates alternatives). NOTHING was changed." % pat)
         return sorted(objs, key=lambda o: o.name), sel
     cname = take(params, "collection", kind=str)
     coll = bpy.data.collections.get(cname)
@@ -1772,6 +2272,9 @@ def op_set_custom_property(params):
       min / max (float)        UI range - a rig slider without one is not a control
       description (str)
       delete (bool)            remove the property instead
+      type (str)               FLOAT | INT | BOOL | STRING: store the value as this type. A JSON client writes 1.0 as
+                               1, so a whole float arrives as an int; without type, a whole number written over an
+                               existing float property stays a float (typeFrom says which rule decided)
       libraryOverridable (bool) mark the property overridable (property_overridable_library_set), so an animator can
                                key it on a library override of this object or bone - set in the SOURCE file, read
                                back with is_property_overridable_library. With no value it marks an existing key
@@ -1781,7 +2284,7 @@ def op_set_custom_property(params):
     the caller thinks they stored.
     """
     reject_unknown(params, {"object", "name", "key", "value", "bone", "min", "max",
-                            "description", "delete", "data", "libraryOverridable"}, "set_custom_property")
+                            "description", "delete", "data", "libraryOverridable", "type"}, "set_custom_property")
     obj = get_object(take(params, "object", "name", required=True))
     holder, label = _custom_holder(obj, take(params, "bone", default=None, kind=str), "changed",
                                    take_bool(params, "data", default=False))
@@ -1830,6 +2333,9 @@ def op_set_custom_property(params):
     value = params.get("value")
     if isinstance(value, (list, tuple)):
         value = list(value)
+    want = take(params, "type", default=None, kind=str)
+    value, type_from = custom_value_type(value, want.upper() if want else None,
+                                         holder[key] if key in holder.keys() else None, key)
 
     # THE RANGE IS CHECKED BEFORE THE VALUE IS WRITTEN, and typed to it. An INT property's UI range takes ints only:
     # MEASURED 2026-09-16 on 3.6.23, 4.2.17, 4.4.0, 5.0.1 and 5.2.1, id_properties_ui(key).update(min=0.0, max=9.0) on
@@ -1894,7 +2400,53 @@ def op_set_custom_property(params):
         "storedType": type(holder[key]).__name__,
         "requestedType": type(value).__name__,
         "typeChanged": type(holder[key]).__name__ != type(value).__name__,
+        "typeFrom": type_from,
     }
+
+
+# A WHOLE FLOAT STORED AS AN INT (2026-12-11, found 2026-12-10): value 1.0 and 44.0 became int properties, because a
+# JSON client writes 1.0 as 1. A later float key on the property was refused ("expected an int type"), and a Cycles
+# Attribute node of type OBJECT reads an int property as 0, so a material driven by it ignored it without a word.
+_CUSTOM_TYPES = ("FLOAT", "INT", "BOOL", "STRING")
+
+
+def _is_num(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def custom_value_type(value, want, existing, key):
+    """(value as it will be stored, typeFrom). want FLOAT/INT/BOOL/STRING converts (an int list as floats, and back
+    only when whole); with no want, a whole number written over an existing float (or float array) stays a float."""
+    if want is not None:
+        if want not in _CUSTOM_TYPES:
+            raise MifOpError("type is one of %s, got %r. NOTHING was changed." % (", ".join(_CUSTOM_TYPES), want))
+        items = value if isinstance(value, list) else [value]
+        if want in ("FLOAT", "INT") and not all(_is_num(x) for x in items):
+            raise MifOpError("type %s takes a number or a list of numbers, got %r. NOTHING was changed." % (want, value))
+        if want in ("FLOAT", "INT"):
+            items = finite_floats(items, key) if want == "FLOAT" else items
+            if want == "INT":
+                finite_floats(items, key)                # NaN and Infinity refused by name, before the whole-number test
+        if want == "INT" and any(x != round(x) for x in items):
+            raise MifOpError("type INT takes whole numbers, got %r - pass type FLOAT to keep the fraction. NOTHING was "
+                             "changed." % (value,))
+        if want == "BOOL" and not all(isinstance(x, bool) for x in items):
+            raise MifOpError("type BOOL takes true or false, got %r. NOTHING was changed." % (value,))
+        if want == "STRING" and not isinstance(value, str):
+            raise MifOpError("type STRING takes a string, got %r. NOTHING was changed." % (value,))
+        if want == "INT":
+            items = [finite_int(x, key) for x in items]  # and its 32-bit bound
+        if want in ("FLOAT", "INT"):
+            value = items if isinstance(value, list) else items[0]
+        return value, "type"
+    kept = "existing FLOAT property '%s' kept its type" % key
+    if isinstance(existing, float) and _is_num(value) and isinstance(value, int):
+        return finite_float(value, key), kept
+    if (isinstance(value, list) and hasattr(existing, "__len__") and not isinstance(existing, str)
+            and len(existing) == len(value) and all(isinstance(x, float) for x in existing)
+            and all(_is_num(x) for x in value) and any(isinstance(x, int) for x in value)):
+        return finite_floats(value, key), kept
+    return value, "value"
 
 
 _SCENE_COPY_TYPES = ("NEW", "EMPTY", "LINK_COPY", "FULL_COPY")
@@ -2028,7 +2580,8 @@ def op_create_scene(params):
     }
 
 
-_DELETE_SCENE_KEYS = {"name", "scene", "sceneName"}
+# previewId: the change cap's commit (cap.PREVIEWABLE, 1.5.6) - take_commit swaps in the stored request before this runs
+_DELETE_SCENE_KEYS = {"name", "scene", "sceneName", "previewId"}
 
 
 def op_delete_scene(params):

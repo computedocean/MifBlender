@@ -111,14 +111,16 @@ def _ttl(params):
     return ttl
 
 
-def shown_cap(request):
+def shown_cap(request, plan_spec=None):
     """How many changes a preview or a commit lists inline: INLINE, or fewer when the request carries maxReported (1.5.4:
     transform_selection's max_reported trimmed a plain call and was ignored by a dry run and by the commit of its preview,
-    two ~25k-character replies for one 132-vertex move). The totals and the summary stay exact; list_previews pages the rest."""
+    two ~25k-character replies for one 132-vertex move). The totals and the summary stay exact; list_previews pages the rest.
+    An op whose spec gives `inline` lists that many by default (purge_orphans 20, 2026-12-11: a preview of 130 orphans
+    was ~10k tokens for a decision a count by type answers)."""
     v = request.get("maxReported") if isinstance(request, dict) else None
     if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
         return min(INLINE, v)
-    return INLINE
+    return min(INLINE, (plan_spec or {}).get("inline", INLINE))
 
 
 def request_of(params):
@@ -237,7 +239,7 @@ def preview_payload(op, params, plan_spec=None):
     plan_spec = plan_spec or spec(op)
     ttl = _ttl(params)
     request = request_of(params)
-    shown = shown_cap(request)
+    shown = shown_cap(request, plan_spec)
     plan = plan_spec["plan"](request)
     changes = plan["changes"]
     unchanged = plan.get("unchanged") or []
@@ -271,7 +273,7 @@ def preview_payload(op, params, plan_spec=None):
     now = time.monotonic()
     cap._PREVIEWS[pid] = {"op": op, "params": request, "plan": plan, "lines": lines(plan), "created": now,
                           "createdUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "expires": now + ttl,
-                          "ttl": ttl, "spent": False}
+                          "ttl": ttl, "spent": False, "made": cap.file_identity()}
     out.update(previewId=pid, expiresInSeconds=ttl,
                expiresAtUtc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + ttl)))
     if evicted:
@@ -362,7 +364,7 @@ def _answer_commit(op, params, fn, plan_spec, holder):
     global FORCE_MISMATCH_AT
     force, FORCE_MISMATCH_AT = FORCE_MISMATCH_AT, None
     rows, mismatches = [], []
-    shown = shown_cap(request)
+    shown = shown_cap(request, plan_spec)
     for i, c in enumerate(fresh["changes"]):
         row = _public(c, i)
         try:
@@ -971,7 +973,7 @@ def op_list_previews(params):
     """The live previews of this Blender, or one preview's changes a page at a time - Unreal's list_previews.
 
     Without previewId: {pid, previews[{previewId, endpoint, createdUtc, expiresInSeconds, changes, unchanged, refused,
-    spent, outcome?, expired}], count}. With one: {preview{...}, changes[page], offset, limit, changesTotal, context[],
+    spent, outcome?, expired, ops? (a batch's op names)}], count}. With one: {preview{...}, changes[page], offset, limit, changesTotal, context[],
     refused[]}. offset from 0, limit 1 to 1000 (default 200). A preview the change cap made for a batch lists with its
     targets as changes. Read-only."""
     from .ops_common import reject_unknown, take_int
@@ -993,6 +995,12 @@ def op_list_previews(params):
                "expired": now > r["expires"]}
         if r["spent"]:
             out["outcome"] = r.get("outcome") or "committed"
+        if r["op"] == "batch":
+            # The op names a batch preview will run, once each: what the MCP server's generative switch reads before it
+            # relays a commit it did not see previewed (the commit carries the previewId alone).
+            entries = (r.get("params") or {}).get("ops") or []
+            out["ops"] = list(dict.fromkeys(e.get("op") or e.get("endpoint") for e in entries
+                                            if isinstance(e, dict) and (e.get("op") or e.get("endpoint"))))
         return out
 
     pid = params.get("previewId")

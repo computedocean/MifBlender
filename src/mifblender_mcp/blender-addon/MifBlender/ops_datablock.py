@@ -81,6 +81,21 @@ def _sock_value(sock):
             return str(v)
 
 
+def _curve_settings(held):
+    """A ColorRamp's or a curve mapping's points as plain numbers - what the node computes with, behind a pointer."""
+    if held is None:
+        return None
+    els = getattr(held, "elements", None)
+    if els is not None:                                     # ColorRamp
+        return (str(getattr(held, "interpolation", "")), str(getattr(held, "color_mode", "")),
+                tuple((round(e.position, 5), tuple(round(float(c), 5) for c in e.color)) for e in els))
+    curves = getattr(held, "curves", None)
+    if curves is not None:                                  # CurveMapping (RGB Curves, Float Curve, Vector Curves)
+        return tuple(tuple((tuple(round(float(c), 5) for c in pt.location), str(getattr(pt, "handle_type", "")))
+                           for pt in cv.points) for cv in curves)
+    return str(held)
+
+
 def _tree_fingerprint(tree, seen=None):
     """What a node tree computes: each node's type, its settings that are not names, its unlinked input values, and
     the links - named by node TYPE and order, so a copy whose nodes are called 'Principled BSDF.001' still matches."""
@@ -94,7 +109,7 @@ def _tree_fingerprint(tree, seen=None):
         props = []
         for p in n.bl_rna.properties:
             if p.identifier in ("name", "label", "location", "width", "height", "select", "dimensions", "location_absolute",
-                                "show_options", "show_preview", "show_texture", "hide", "mute", "parent",
+                                "show_options", "show_preview", "show_texture", "hide", "parent",
                                 "width_hidden", "use_custom_color", "color", "warning_propagation", "color_tag"):
                 continue
             if p.type in ("POINTER", "COLLECTION"):
@@ -104,6 +119,8 @@ def _tree_fingerprint(tree, seen=None):
                 elif p.identifier == "node_tree":
                     sub = getattr(n, "node_tree", None)
                     props.append(("tree", sub.name if sub is not None else None))
+                elif p.identifier in ("color_ramp", "mapping"):
+                    props.append((p.identifier, _curve_settings(getattr(n, p.identifier, None))))
                 continue
             try:
                 held = getattr(n, p.identifier)
@@ -118,10 +135,51 @@ def _tree_fingerprint(tree, seen=None):
                     held = str(held)
             props.append((p.identifier, held))
         ins = [(s.identifier, _sock_value(s)) for s in n.inputs if not s.is_linked]
-        rows.append((n.bl_idname, tuple(props), tuple(ins)))
+        # A VALUE OR RGB NODE HOLDS ITS NUMBER ON ITS OUTPUT (FOUND 2026-12-11, audit): with outputs left out, roughness
+        # 0.1 and 0.9 through a Value node hashed the same and DEDUPE merged the two materials.
+        outs = [(s.identifier, _sock_value(s)) for s in n.outputs]
+        rows.append((n.bl_idname, tuple(props), tuple(ins), tuple(outs)))
     links = sorted((order[k.from_node.name], k.from_socket.identifier, order[k.to_node.name], k.to_socket.identifier)
                    for k in tree.links)
     return hashlib.sha1(repr((rows, links)).encode("utf-8")).hexdigest()
+
+
+def _attribute_bytes(a):
+    """An attribute's values as bytes, through foreach_get on the field and width its data_type has."""
+    import numpy as np                                     # noqa: PLC0415 - Blender bundles it
+    field, width, dtype = {
+        "FLOAT": ("value", 1, np.float32), "INT": ("value", 1, np.int32), "INT8": ("value", 1, np.int32),
+        "BOOLEAN": ("value", 1, bool), "FLOAT_VECTOR": ("vector", 3, np.float32), "FLOAT2": ("vector", 2, np.float32),
+        "INT32_2D": ("value", 2, np.int32), "FLOAT_COLOR": ("color", 4, np.float32),
+        "BYTE_COLOR": ("color", 4, np.float32), "QUATERNION": ("value", 4, np.float32),
+    }.get(a.data_type, (None, 0, None))
+    n = len(a.data)
+    if field is None or n == 0:
+        return repr((a.data_type, n)).encode()
+    buf = np.empty(n * width, dtype=dtype)
+    try:
+        a.data.foreach_get(field, buf)
+    except (AttributeError, RuntimeError, TypeError):
+        return repr((a.data_type, n, "unread")).encode()
+    return np.round(buf, 5).tobytes() if dtype is np.float32 else buf.tobytes()
+
+
+def _action_curves(act):
+    """(slot or '', fcurve) for every curve of an action - action.fcurves up to 4.4, layers/strips/channelbags in 5.x.
+
+    BLENDER 5 ACTIONS HAVE NO .fcurves (FOUND 2026-12-11, audit): the fingerprint read getattr(block, 'fcurves', []),
+    which is empty there, so every action hashed alike and DEDUPE remapped any 'X.001' onto 'X'."""
+    layers = list(getattr(act, "layers", ()) or ())
+    if layers:
+        out = []
+        for layer in layers:
+            for strip in getattr(layer, "strips", ()):
+                for cb in getattr(strip, "channelbags", ()):
+                    slot = getattr(getattr(cb, "slot", None), "identifier", "") or ""
+                    out.extend((slot, fc) for fc in getattr(cb, "fcurves", ()))
+        if out or not hasattr(act, "fcurves"):
+            return out
+    return [("", fc) for fc in getattr(act, "fcurves", ())]
 
 
 def _fingerprint(kind, block):
@@ -149,14 +207,42 @@ def _fingerprint(kind, block):
         block.vertices.foreach_get("co", co)
         loops = np.empty(len(block.loops), dtype=np.int32)
         block.loops.foreach_get("vertex_index", loops)
-        return hashlib.sha1(np.round(co, 5).tobytes() + loops.tobytes()
-                            + repr([m.name if m else None for m in block.materials]).encode()).hexdigest()
+        # THE MESH IS MORE THAN ITS POINTS (FOUND 2026-12-11, audit): a copy with re-laid UVs, other face material
+        # indices, shape keys or weights hashed the same as the original and DEDUPE merged it. Every attribute (UV
+        # maps, material_index, sharp_face and the custom ones), the shape keys and the vertex-group weights count.
+        h = hashlib.sha1(np.round(co, 5).tobytes() + loops.tobytes()
+                         + repr([m.name if m else None for m in block.materials]).encode())
+        for a in sorted(getattr(block, "attributes", ()), key=lambda a: a.name):
+            if a.name.startswith(".select") or a.name == "position":
+                continue
+            h.update(repr((a.name, a.domain, a.data_type)).encode())
+            h.update(_attribute_bytes(a))
+        for uv in getattr(block, "uv_layers", ()):               # 3.6 and up keep these as attributes too; cheap
+            buf = np.empty(len(block.loops) * 2, dtype=np.float32)
+            try:
+                uv.data.foreach_get("uv", buf)
+            except (RuntimeError, TypeError, AttributeError):
+                continue
+            h.update(uv.name.encode() + np.round(buf, 5).tobytes())
+        keys = getattr(block, "shape_keys", None)
+        for kb in (keys.key_blocks if keys is not None else ()):
+            buf = np.empty(len(kb.data) * 3, dtype=np.float32)
+            kb.data.foreach_get("co", buf)
+            h.update(repr((kb.name, kb.relative_key.name, round(kb.value, 5), kb.mute)).encode()
+                     + np.round(buf, 5).tobytes())
+        weights = [(v.index, g.group, round(g.weight, 5)) for v in block.vertices for g in v.groups]
+        h.update(repr(weights).encode())
+        return h.hexdigest()
     if kind == "ACTION":
         rows = []
-        for fc in getattr(block, "fcurves", []):
+        for slot, fc in _action_curves(block):
             pts = [0.0] * (len(fc.keyframe_points) * 2)
             fc.keyframe_points.foreach_get("co", pts)
-            rows.append((fc.data_path, fc.array_index, tuple(round(p, 5) for p in pts)))
+            shape = tuple((str(k.interpolation), tuple(round(c, 5) for c in k.handle_left),
+                           tuple(round(c, 5) for c in k.handle_right)) for k in fc.keyframe_points)
+            rows.append((slot, fc.data_path, fc.array_index, tuple(round(p, 5) for p in pts), shape))
+        if not rows and len(getattr(block, "layers", ()) or ()):
+            return None                                   # layered and nothing read: never call two of these equal
         return hashlib.sha1(repr(sorted(rows)).encode()).hexdigest()
     if kind == "WORLD":
         return hashlib.sha1(repr((tuple(round(c, 5) for c in block.color),
@@ -179,8 +265,11 @@ def op_remap_datablock(params):
       DEDUPE:
         names (list)        optional: only these base names (default every base with a numbered copy)
                             A copy `Name.001` is remapped onto `Name` only when their CONTENT matches (materials and
-                            node groups: node types, settings, unlinked values and links; images: pixels; meshes:
-                            vertices, loops, material slots; actions: keys; worlds: color and tree). A copy that differs
+                            node groups: node types, settings, mute, unlinked input values, output values (a Value
+                            or RGB node), ColorRamp and curve points, and links; images: pixels; meshes: vertices,
+                            loops, material slots, every attribute (UV maps, material indices, sharp and custom),
+                            shape keys and vertex-group weights; actions: every slot's keys, interpolation and handles,
+                            on Blender 5 too; worlds: color and tree). A copy that differs
                             is listed in kept with the reason, never merged.
       remove (bool)         remove the replaced datablocks once they have no users (default false)
       dryRun (bool)         report what would move; nothing changes
@@ -271,7 +360,8 @@ def op_remap_datablock(params):
 # --------------------------------------------------------------------------------------------- batch_rename
 
 _RENAME_KEYS = ("kind", "type", "armature", "names", "match", "find", "replace", "regex", "caseSensitive", "prefix",
-                "suffix", "removePrefix", "removeSuffix", "case", "skipIfPrefixed", "dryRun", "limit", "fromObject")
+                "suffix", "removePrefix", "removeSuffix", "case", "skipIfPrefixed", "dryRun", "limit", "fromObject",
+                "object", "objects")
 _RENAME_NOTES = {
     "pattern": "find (plain text, or a regular expression with regex:true) and replace",
     "allowCollision": "a rename onto a name in use is refused - Blender would silently suffix one of the two .001",
@@ -315,6 +405,11 @@ def op_batch_rename(params):
       kind (str)              OBJECT | MESH | MATERIAL | IMAGE | ACTION | COLLECTION | NODE_GROUP | ... | BONE
       armature (str)          with kind BONE: the armature object whose bones are renamed (vertex groups, constraints'
                               subtargets and F-curve paths follow, as Blender's own rename does)
+      object / objects (str | list)   with kind VERTEX_GROUP (2026-12-11): the mesh objects whose vertex groups are
+                              renamed - a mirrored part's EarL_* to EarR_* - each object's groups checked for collisions
+                              on their own; weights are untouched. Rows name the object; groupsAfter reads each object's
+                              groups back, and modifiersNamingOld names a modifier whose vertex_group still holds an old
+                              name (a modifier keeps the name it was given)
       names (list)            only these; default every datablock of the kind (linked ones are never renamed)
       match (str)             only names this regular expression matches (re.search)
       find, replace (str)     replace every occurrence; regex true takes find as a regular expression (\\1 groups)
@@ -334,7 +429,30 @@ def op_batch_rename(params):
     tail = "NOTHING was renamed."
     raw_kind = str(take(params, "kind", "type", required=True, kind=str)).upper()
     arm = None
-    if raw_kind == "BONE":
+    vg_objects = None
+    if raw_kind != "VERTEX_GROUP" and (params.get("object") is not None or params.get("objects") is not None):
+        raise MifOpError("object / objects go with kind VERTEX_GROUP. %s" % tail)
+    from_object = take_bool(params, "fromObject", default=False)      # read for every kind, so a bad value is refused for all
+    if raw_kind == "VERTEX_GROUP":
+        # VERTEX GROUPS BY NAME (FOUND 2026-12-06): mirroring a skinned left part needed its groups renamed EarL_* ->
+        # EarR_*, and kind BONE renames groups only alongside the bones of an armature - run_python did it.
+        if params.get("armature") is not None or from_object:
+            raise MifOpError("kind VERTEX_GROUP takes object or objects, not armature or fromObject. %s" % tail)
+        raw = params.get("objects", params.get("object"))
+        names = [raw] if isinstance(raw, str) else raw
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+            raise MifOpError("kind VERTEX_GROUP needs object (a name) or objects (a list): whose groups are renamed. %s"
+                             % tail)
+        vg_objects = [get_object(n) for n in dict.fromkeys(names)]
+        bad = [o.name for o in vg_objects if not hasattr(o, "vertex_groups")]
+        if bad:
+            raise MifOpError("%s cannot hold vertex groups. %s" % (", ".join(bad), tail))
+        linked = [o.name for o in vg_objects if getattr(o, "library", None) is not None]
+        if linked:
+            raise MifOpError("%s linked from a library - its groups are the library's. %s" % (", ".join(linked), tail))
+        kind = "VERTEX_GROUP"
+        pool = [(o, g) for o in vg_objects for g in o.vertex_groups]
+    elif raw_kind == "BONE":
         arm = get_object(take(params, "armature", required=True, kind=str))
         if arm.type != "ARMATURE":
             raise MifOpError("'%s' is a %s, not an armature. %s" % (arm.name, arm.type, tail))
@@ -380,13 +498,13 @@ def op_batch_rename(params):
     if only is not None:
         if not isinstance(only, list) or not all(isinstance(n, str) for n in only):
             raise MifOpError("names is a list of %s names. %s" % (kind.lower(), tail))
-        have = {b.name for b in pool}
+        have = {_rn(b).name for b in pool}
         absent = [n for n in only if n not in have]
         if absent:
-            raise MifOpError("no %s named %s. %s" % (kind.lower(), ", ".join(absent[:20]), tail))
-        pool = [b for b in pool if b.name in set(only)]
+            raise MifOpError("no %s named %s. %s" % (kind.lower().replace("_", " "), ", ".join(absent[:20]), tail))
+        pool = [b for b in pool if _rn(b).name in set(only)]
     if mrx is not None:
-        pool = [b for b in pool if mrx.search(b.name)]
+        pool = [b for b in pool if mrx.search(_rn(b).name)]
     p2 = dict(params)
     p2["skipIfPrefixed"] = take_bool(params, "skipIfPrefixed", default=True)
     plan = []
@@ -405,11 +523,35 @@ def op_batch_rename(params):
                 shared_skipped.append({"name": b.name, "objects": users[:6]})
     else:
         for b in pool:
-            new = _new_name(b.name, p2, rx)
-            if new != b.name:
+            new = _new_name(_rn(b).name, p2, rx)
+            if new != _rn(b).name:
                 plan.append((b, new))
+    # A NAME IS TAKEN WITHIN ITS OWN NAMESPACE: one object's vertex groups, one armature's bones, one bpy.data kind.
+    if vg_objects is not None:
+        spaces = [(o, [(b, n) for b, n in plan if b[0] is o], {g.name for g in o.vertex_groups}) for o in vg_objects]
+        plan = [(b[1], n) for b, n in plan]
+        owner_of = {id(g): o.name for o in vg_objects for g in o.vertex_groups}
+    else:
+        spaces = [(None, plan, {b.name for b in (arm.data.bones if arm is not None else coll)})]
+        owner_of = {}
+    clashes = []
+    for _o, sub, held in spaces:
+        clashes.extend(_rename_clashes([(_rn(b), n) for b, n in sub], held, kind))
+    if clashes:
+        raise MifOpError("%d rename(s) would collide - Blender would silently append .001 to one name of each pair: %s. "
+                         "%s" % (len(clashes), "; ".join("%s -> %s (%s)" % (c["name"], c["newName"], c["why"])
+                                                         for c in clashes[:12]), tail))
+    return _apply_renames(params, plan, pool, kind, arm, from_obj, shared_skipped, owner_of, vg_objects)
+
+
+def _rn(b):
+    """The renamed thing in a pool entry: a datablock or bone, or the group of an (object, vertex group) pair."""
+    return b[1] if isinstance(b, tuple) else b
+
+
+def _rename_clashes(plan, held, kind):
     renaming = {b.name for b, _ in plan}
-    taken = {b.name for b in (arm.data.bones if arm is not None else coll)} - renaming
+    taken = held - renaming
     clashes, seen = [], {}
     for b, new in plan:
         if not new.strip():
@@ -423,12 +565,16 @@ def op_batch_rename(params):
         elif new in seen:
             clashes.append({"name": b.name, "newName": new, "why": "'%s' would be renamed to it too" % seen[new]})
         seen.setdefault(new, b.name)
-    if clashes:
-        raise MifOpError("%d rename(s) would collide - Blender would silently append .001 to one name of each pair: %s. "
-                         "%s" % (len(clashes), "; ".join("%s -> %s (%s)" % (c["name"], c["newName"], c["why"])
-                                                         for c in clashes[:12]), tail))
+    return clashes
+
+
+def _apply_renames(params, plan, pool, kind, arm, from_obj, shared_skipped, owner_of, vg_objects):
     dry = take_bool(params, "dryRun", default=False)
     rows = [{"name": b.name, "newName": new} for b, new in plan]
+    if owner_of:
+        for row, (b, _n) in zip(rows, plan):
+            row["object"] = owner_of.get(id(b))
+    old_names = {r["name"] for r in rows}
     if not dry and plan:
         # TWO PHASES, so a chain (A -> B while B -> C) never lands on a name still held: everything moves to a unique
         # parking name first, then to its own.
@@ -448,6 +594,16 @@ def op_batch_rename(params):
     out.update(extra)
     if from_obj:
         out["sharedSkipped"] = shared_skipped
+    if vg_objects is not None:
+        out["objects"] = [o.name for o in vg_objects]
+        out["groupsAfter"] = {o.name: [g.name for g in o.vertex_groups] for o in vg_objects}
+        naming = []
+        for o in vg_objects:
+            for m in getattr(o, "modifiers", None) or ():
+                vg = getattr(m, "vertex_group", None)
+                if vg and vg in old_names and vg not in out["groupsAfter"][o.name]:
+                    naming.append({"object": o.name, "modifier": m.name, "vertexGroup": vg})
+        out["modifiersNamingOld"] = naming or None
     if dry:
         out["note"] = "dryRun: nothing was renamed"
     return out
@@ -455,7 +611,7 @@ def op_batch_rename(params):
 
 # --------------------------------------------------------------------------------------------- manage_external_data
 
-_EXT_KEYS = ("action", "directory", "method", "kinds", "missingOnly", "limit", "names")
+_EXT_KEYS = ("action", "directory", "method", "kinds", "missingOnly", "limit", "names", "listAll")
 _EXT_ACTIONS = ("REPORT", "PACK", "PACK_ALL", "UNPACK", "MAKE_RELATIVE", "MAKE_ABSOLUTE", "FIND_MISSING")
 # What ID.pack() / ID.unpack(method) exist on (measured 3.6.23 and 5.3.0: Image, Sound, VectorFont; Volume has neither)
 _PACKABLE = ("IMAGE", "SOUND", "FONT")
@@ -464,10 +620,23 @@ _EXT_KINDS = {"IMAGE": "images", "SOUND": "sounds", "FONT": "fonts", "MOVIECLIP"
               "CACHE_FILE": "cache_files", "LIBRARY": "libraries", "VOLUME": "volumes"}
 
 
-def _external_rows(kinds):
+def _written(b):
+    """Whether a save writes this datablock: it has a user or a fake user. One with neither is purged by the save."""
+    try:
+        return b.users > 0 or bool(b.use_fake_user)
+    except AttributeError:
+        return True
+
+
+def _external_rows(kinds, written_only=False):
+    """One row per external file the session's datablocks read. written_only leaves out the datablocks a save purges
+    (no users, no fake user; a library is always kept), so the rows describe the file a save writes, not the session
+    (FOUND 2026-12-06: save_file's externalFiles named an image its own purgedOrphans had just dropped)."""
     rows = []
     for kind in kinds:
         for b in getattr(bpy.data, _EXT_KINDS[kind], []):
+            if written_only and kind != "LIBRARY" and not _written(b):
+                continue
             path = getattr(b, "filepath", "")
             if kind == "IMAGE" and b.source in ("GENERATED", "VIEWER"):
                 continue
@@ -537,6 +706,8 @@ def op_manage_external_data(params):
       kinds (list)          REPORT rows: IMAGE, SOUND, FONT, MOVIECLIP, CACHE_FILE, LIBRARY, VOLUME (default all)
       missingOnly (bool)    REPORT only the files that are neither on disk nor packed
       limit (int)           rows listed
+      listAll (bool)        an action other than REPORT answers the counts and the changed rows; true lists every file
+                            as well (REPORT always lists them)
     MAKE_RELATIVE, UNPACK and the local methods need a saved .blend (a relative path is relative to it).
     """
     reject_unknown(params, _EXT_KEYS, "manage_external_data")
@@ -642,10 +813,18 @@ def op_manage_external_data(params):
     rows = [r for r in after if r["kind"] in kinds]
     if take_bool(params, "missingOnly", default=False):
         rows = [r for r in rows if not r["exists"] and not r["packed"]]
-    listed, extra = limit_rows(rows, params, "external files", excludes=False)
-    out = {"action": action, "blendFile": blend or None, "before": _summary(before), "after": _summary(after),
-           "files": listed}
-    out.update(extra)
+    # AN ACTION ANSWERS WHAT IT CHANGED (FOUND 2026-12-06): FIND_MISSING on a 237-image file returned 79k characters,
+    # every file listed, to say 64 were found. The counts and `changed` say it; listAll lists the rest too.
+    list_all = take_bool(params, "listAll", default=False)
+    if action != "REPORT" and not list_all:
+        out = {"action": action, "blendFile": blend or None, "before": _summary(before), "after": _summary(after),
+               "filesListed": False, "filesNote": "%d external file(s); listAll true lists them, REPORT reads them"
+                                                  % len(rows)}
+    else:
+        listed, extra = limit_rows(rows, params, "external files", excludes=False)
+        out = {"action": action, "blendFile": blend or None, "before": _summary(before), "after": _summary(after),
+               "files": listed}
+        out.update(extra)
     out.update(detail)
     if action != "REPORT":
         old = {(r["kind"], r["name"]): r for r in before}
@@ -759,11 +938,13 @@ def op_object_relations(params):
             if wrong:
                 raise MifOpError("DATA links one %s datablock, and %s are not %s objects. %s"
                                  % (src.type, ", ".join(wrong), src.type, tail))
-        rows = []
+        rows, old_data = [], []
         for t in targets:
             row = {"object": t.name}
             if "DATA" in what and src.data is not None:
                 row["dataBefore"] = t.data.name if t.data is not None else None
+                if t.data is not None and t.data != src.data and all(t.data != d for d in old_data):
+                    old_data.append(t.data)
                 t.data = src.data
                 row["data"] = t.data.name
             if "MATERIALS" in what:
@@ -818,8 +999,20 @@ def op_object_relations(params):
                         c.objects.link(t)
                 row["collections"] = [c.name for c in t.users_collection]
             rows.append(row)
-        return {"action": action, "what": what, "source": src.name, "targets": rows,
-                "dataUsers": src.data.users if src.data is not None else None}
+        # THE DATA LEFT BEHIND (FOUND 2026-12-07): each target's old mesh, now with no user, still holds its materials
+        # until the next save deletes it, so a purge of those materials was refused naming a mesh nobody sees.
+        orphaned = [{"name": d.name, "only": "%s:%s" % (_KINDS.get(getattr(d, "id_type", ""), "meshes"), d.name),
+                     "materials": [m.name for m in getattr(d, "materials", ()) if m is not None]}
+                    for d in old_data if d.users == 0 and not getattr(d, "use_fake_user", False)]
+        out = {"action": action, "what": what, "source": src.name, "targets": rows,
+               "dataUsers": src.data.users if src.data is not None else None,
+               "orphanedData": orphaned or None}
+        if any(o["materials"] for o in orphaned):
+            out["orphanedDataNote"] = (
+                "the targets' old data now has no user and still holds %s until the next save deletes it; to purge "
+                "those materials now, name the data in purge_orphans `only` beside them (each row's `only`)."
+                % ", ".join(sorted({m for o in orphaned for m in o["materials"]}))[:300])
+        return out
 
     # MAKE_INSTANCES_REAL: the operator works on the selection, so the instancers are selected alone and the selection
     # put back after; what it made is what is new in bpy.data.objects.
@@ -1346,10 +1539,117 @@ def _ks_add(ks, paths, tail):
         ks.paths.add(obj, dp, **kw)
 
 
+# --------------------------------------------------------------------------------------------- set_image_path
+_IMG_PATH_KEYS = ("images", "image", "pattern", "filepath", "directory", "reload", "allowMissing")
+
+
+def _image_file_state(img):
+    """(absolute path, exists, bytes) for an image's file, the first UDIM tile standing for a tiled one."""
+    raw = img.filepath or ""
+    ab = os.path.abspath(bpy.path.abspath(raw, library=getattr(img, "library", None))) if raw else None
+    probe = ab.replace("<UDIM>", "1001") if ab and getattr(img, "source", "") == "TILED" else ab
+    exists = bool(probe) and os.path.isfile(probe)
+    return ab, exists, (os.path.getsize(probe) if exists else None)
+
+
+def op_set_image_path(params):
+    """Point image datablocks at other files - one path, or the same file names in another folder - and reload them.
+
+    WHY (FOUND 2026-12-06). Moving 64 baked maps from a staging folder into the live one had no typed way: manage_external_data
+    FIND_MISSING repoints only images whose file is GONE, so a map still on disk at the old path could not be moved on.
+
+    params:
+      images (list) / image (str)   the image datablocks by name; or
+      pattern (str)                 a glob on image names (fnmatch, case-sensitive), e.g. 'T_Car_*'
+      filepath (str)                the new file, for exactly one image
+      directory (str)               a folder: each image takes the file of its own file name there
+      reload (bool)                 reload each image from its new file. Default true
+      allowMissing (bool)           set a path whose file is not there yet. Default false: every new file is checked
+                                    before any image is touched, and one missing file refuses the whole call
+    A packed image (its pixels live in the .blend) and a generated one (no file) are refused by name.
+    The reply gives each image's path, file size and pixel size before and after.
+    """
+    import fnmatch                                              # noqa: PLC0415 - only this op uses it
+    reject_unknown(params, _IMG_PATH_KEYS, "set_image_path")
+    tail = "NOTHING was changed."
+    names = params.get("images", params.get("image"))
+    pattern = params.get("pattern")
+    if (names is None) == (pattern is None):
+        raise MifOpError("set_image_path takes images (or image) or a pattern - one of them. %s" % tail)
+    if pattern is not None:
+        if not isinstance(pattern, str) or not pattern:
+            raise MifOpError("pattern is a glob on image names, e.g. 'T_Car_*'. %s" % tail)
+        imgs = [i for i in bpy.data.images if fnmatch.fnmatchcase(i.name, pattern)]
+        if not imgs:
+            raise MifOpError("no image name matches %r (%d images in the file). %s" % (pattern, len(bpy.data.images), tail))
+    else:
+        names = [names] if isinstance(names, str) else names
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+            raise MifOpError("images is an image name or a list of them. %s" % tail)
+        missing = [n for n in names if bpy.data.images.get(n) is None]
+        if missing:
+            raise MifOpError("no image named %s. %s" % (", ".join(repr(n) for n in missing[:20]), tail))
+        imgs = [bpy.data.images[n] for n in dict.fromkeys(names)]
+    filepath, directory = params.get("filepath"), params.get("directory")
+    if (filepath is None) == (directory is None):
+        raise MifOpError("set_image_path takes filepath (one image) or directory (same file names) - one of them. %s"
+                         % tail)
+    if filepath is not None and len(imgs) != 1:
+        raise MifOpError("filepath points ONE image at a file, and %d were named (%s); use directory to move several "
+                         "by their own file names. %s" % (len(imgs), ", ".join(i.name for i in imgs[:10]), tail))
+    reload = take_bool(params, "reload", default=True)
+    allow_missing = take_bool(params, "allowMissing", default=False)
+    plan, problems = [], []
+    for img in imgs:
+        if img.library is not None:
+            problems.append("'%s' is linked from %s - repoint it in its own file" % (img.name, img.library.filepath))
+            continue
+        if img.packed_file is not None:
+            problems.append("'%s' is packed (its pixels are in the .blend) - manage_external_data UNPACK first"
+                            % img.name)
+            continue
+        if img.source not in ("FILE", "SEQUENCE", "MOVIE", "TILED"):
+            problems.append("'%s' is %s, with no file to repoint" % (img.name, img.source))
+            continue
+        if filepath is not None:
+            new = str(filepath)
+        else:
+            base = os.path.basename(bpy.path.abspath(img.filepath or "").replace("\\", "/")) if img.filepath else ""
+            if not base:
+                problems.append("'%s' has no file name to look for in the directory" % img.name)
+                continue
+            new = os.path.join(str(directory), base)
+        ab_new = os.path.abspath(bpy.path.abspath(new))
+        probe = ab_new.replace("<UDIM>", "1001") if img.source == "TILED" else ab_new
+        if not allow_missing and not os.path.isfile(probe):
+            problems.append("'%s': no file at %s" % (img.name, probe))
+            continue
+        plan.append((img, new))
+    if problems:
+        raise MifOpError("cannot repoint: %s. The whole call is refused. %s" % ("; ".join(problems[:20]), tail))
+    rows = []
+    for img, new in plan:
+        ab_before, _ex, bytes_before = _image_file_state(img)
+        size_before = list(img.size)
+        img.filepath = new
+        if reload:
+            img.reload()
+        ab_after, exists, bytes_after = _image_file_state(img)
+        rows.append({"image": img.name, "before": ab_before, "after": ab_after, "exists": exists,
+                     "bytesBefore": bytes_before, "bytesAfter": bytes_after,
+                     "sizeBefore": size_before, "sizeAfter": list(img.size), "stored": img.filepath})
+    now = [bpy.data.images[img.name].filepath for img, _new in plan]
+    return {"repointed": len(rows), "reloaded": reload, "images": rows,
+            "readBack": {"filepaths": now, "matches": now == [new for _img, new in plan]},
+            "note": None if reload else "not reloaded: the pixels in memory are still the old file's until a reload or "
+                                        "the next open."}
+
+
 OPS = {
     "remap_datablock": op_remap_datablock,
     "batch_rename": op_batch_rename,
     "manage_external_data": op_manage_external_data,
+    "set_image_path": op_set_image_path,
     "object_relations": op_object_relations,
     "list_library_assets": op_list_library_assets,
     "set_collection_exporter": op_set_collection_exporter,

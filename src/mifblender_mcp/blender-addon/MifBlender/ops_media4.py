@@ -55,7 +55,7 @@ VSE_AUDIO_DUCKING_PARAMS = ("music", "voice", "voiceChannels", "scene", "duckDb"
                             "includeMuted")
 MODIFIER_ORDER_AUDIT_PARAMS = ("objects", "collection", "listLimit")
 LOD_CHAIN_REPORT_PARAMS = ("objects", "collection", "maxRatio", "transformTolerance", "listLimit")
-COLLISION_HULL_CHECK_PARAMS = ("objects", "collection", "maxVertices", "tolerance", "listLimit")
+COLLISION_HULL_CHECK_PARAMS = ("objects", "collection", "maxVertices", "tolerance", "listLimit", "exempt")
 
 _CUE_CAP = 5000            # design choice: one call's cues - a feature film's subtitles are about 1,500
 _OBJECTS_CAP = 500         # design choice: the objects one audit call names
@@ -991,6 +991,11 @@ def op_collision_hull_check(params):
       maxVertices (int)    a convex hull's vertex limit (default 255, the limit create_collision_hull holds to)
       tolerance (float)    metres a source vertex may stand outside its hulls and count as covered (default 0.001)
       listLimit (int)      rows listed per list (default 100)
+      exempt {slots, materials}   parts that are MEANT to stand outside the hulls: a source vertex whose every face uses
+                           one of these material slots (indices) or materials (names) is not counted - a kit piece's
+                           proud trim, or the frame and sill filling an opening the builder keeps open on purpose
+                           (2026-12-11, found 2026-12-10: every bl_build_kit_piece wall came back sourceNotCovered).
+                           Each source row then says how many vertices were exempt and why
     Reply: hulls [{object, prefix, source, vertices, faces, audit, failures, withinVertexLimit, shape}], sources
     [{source, hulls, vertices, verticesOutside, worstOutsideM, covered}], findings [{kind, object, detail}],
     findingCount, byKind, clean.
@@ -1012,6 +1017,7 @@ def op_collision_hull_check(params):
     if not 0.0 <= tol <= 10.0:
         raise MifOpError("tolerance is 0-10 m, not %g. %s" % (tol, tail))
     limit = _limit(params, tail)
+    exempt = _hull_exempt(params.get("exempt"), tail)
     if scope == "objects":
         bad = [o.name for o in objs if o.type != "MESH" or not o.name.startswith(_HULL_PREFIXES)]
         if bad:
@@ -1073,8 +1079,11 @@ def op_collision_hull_check(params):
         try:
             mw = src.matrix_world
             pts = [tuple(mw @ v.co) for v in me.vertices]
+            keep, ex_row = _exempt_vertices(src, me, exempt, tail)
         finally:
             ev.to_mesh_clear()
+        if keep is not None:
+            pts = [p for p, k in zip(pts, keep) if k]
         # per vertex: how far past its nearest hull it stands - the least, over this source's hulls, of how far past
         # that hull's farthest plane it is (_past_plane_worst; numpy since 1.5.5, it was every vertex x every face in Python)
         best = None
@@ -1086,15 +1095,59 @@ def op_collision_hull_check(params):
         unsound = [h.name for h, _p, _s, ok in hs if not ok]
         covered = outside == 0
         if not covered:
-            find("sourceNotCovered", sname, "%d of %d vertices lie outside every hull of it, the farthest %.4g m"
-                 % (outside, len(pts), worst))
-        sources.append({"source": sname, "hulls": [h.name for h, _p, _s, _ok in hs], "vertices": len(pts),
-                        "verticesOutside": outside, "worstOutsideM": round(worst, 6), "covered": covered,
-                        "coverageNote": ("measured against %s, which failed the hull audit" % ", ".join(unsound))
-                        if unsound else None})
+            find("sourceNotCovered", sname, "%d of %d vertices lie outside every hull of it, the farthest %.4g m%s"
+                 % (outside, len(pts), worst, " (%d exempt vertices not counted)" % ex_row["vertices"]
+                    if ex_row else ""))
+        row = {"source": sname, "hulls": [h.name for h, _p, _s, _ok in hs], "vertices": len(pts),
+               "verticesOutside": outside, "worstOutsideM": round(worst, 6), "covered": covered,
+               "coverageNote": ("measured against %s, which failed the hull audit" % ", ".join(unsound))
+               if unsound else None}
+        if ex_row is not None:
+            row["exempt"] = ex_row
+        sources.append(row)
     return {"scope": scope, "maxVertices": max_v, "tolerance": tol, "hulls": rows[:limit], "hullCount": len(rows),
             "hullsTruncated": len(rows) > limit, "sources": sources[:limit], "findings": findings[:limit],
             "findingCount": len(findings), "byKind": dict(sorted(kinds.items())), "clean": not findings}
+
+
+def _hull_exempt(raw, tail):
+    """collision_hull_check's exempt {slots [int], materials [str]} checked, or None."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not raw or set(raw) - {"slots", "materials"}:
+        raise MifOpError("exempt is {slots: [material slot indices], materials: [material names]}, got %r. %s"
+                         % (raw, tail))
+    slots, mats = raw.get("slots") or [], raw.get("materials") or []
+    if not isinstance(slots, list) or any(isinstance(i, bool) or not isinstance(i, int) or i < 0 for i in slots):
+        raise MifOpError("exempt.slots is a list of material slot indices (0 or more), got %r. %s" % (slots, tail))
+    if not isinstance(mats, list) or any(not isinstance(m, str) or not m for m in mats):
+        raise MifOpError("exempt.materials is a list of material names, got %r. %s" % (mats, tail))
+    if not slots and not mats:
+        raise MifOpError("exempt names no slot and no material - it would exempt nothing. %s" % tail)
+    return {"slots": set(slots), "materials": set(mats)}
+
+
+def _exempt_vertices(src, me, exempt, tail):
+    """(keep, row): keep[i] False for a vertex whose every face uses an exempt slot (a loose vertex is kept); row
+    {vertices, slots, materials, unknownMaterials} for the reply. (None, None) without exempt."""
+    if exempt is None:
+        return None, None
+    names = [s.material.name if s.material else None for s in src.material_slots]
+    slots = {i for i in exempt["slots"] if i < max(len(names), 1)} |             {i for i, n in enumerate(names) if n in exempt["materials"]}
+    unknown = sorted(exempt["materials"] - set(n for n in names if n))
+    no_slot = sorted(i for i in exempt["slots"] if i >= max(len(names), 1))
+    on_kept = [False] * len(me.vertices)
+    on_any = [False] * len(me.vertices)
+    for f in me.polygons:
+        mine = f.material_index not in slots
+        for vi in f.vertices:
+            on_any[vi] = True
+            if mine:
+                on_kept[vi] = True
+    keep = [k or not a for k, a in zip(on_kept, on_any)]
+    return keep, {"vertices": keep.count(False), "slots": sorted(slots),
+                  "materials": sorted(n for i, n in enumerate(names) if i in slots and n),
+                  "unknownMaterials": unknown or None, "unknownSlots": no_slot or None}
 
 
 OPS = {

@@ -49,11 +49,13 @@ Adapted from blender-mcp (github.com/MCPBlender/blender-mcp),
 from __future__ import annotations
 
 import atexit
+import collections
 import hmac
 import json
 import math
 import os
 import queue
+import re
 import select
 import socket
 import sys
@@ -105,6 +107,12 @@ SENTRY_AFTER = 0.5      # a -b op must have run this long before the sentry answ
 PREAUTH_SECONDS = 30.0
 MAX_PENDING_AUTH = 4
 MAX_CLIENTS = 32
+# WRONG TOKENS ARE THROTTLED (1.5.6, audit A-14): any number used to be answered at full speed. Past BAD_TOKEN_FREE wrong
+# tokens within BAD_TOKEN_WINDOW seconds, a new connection is refused code busy (with retryAfterSeconds) until a wait
+# that doubles per further wrong token, capped at BAD_TOKEN_MAX_WAIT, has passed since the last one.
+BAD_TOKEN_WINDOW = 10
+BAD_TOKEN_FREE = 5
+BAD_TOKEN_MAX_WAIT = 5.0
 # A BACKGROUND Blender reads a frame only once select() says it has started arriving, so an authenticated client's
 # frame must then finish within this many seconds: one stalled half-frame must not freeze every other client.
 FRAME_SECONDS = 60.0
@@ -248,8 +256,10 @@ def _op_table():
     # batch and the version matrix call table[name] directly.
     # ONE ALIAS SET PER CONCEPT (ops_common.SPELLINGS): a file path's or a frame range's other spellings are read as the
     # op's own key here, for the same reason - batch and the version matrix reach the op through this table too.
-    from .ops_common import guard_stepping, with_spellings
-    return {name: guard_stepping(name, with_spellings(name, fn)) for name, fn in table.items()}
+    # A COLOUR'S DROPPED ALPHA, and any other note on how input was read (ops_common.input_note), reaches the reply as
+    # inputNotes - here for the same reason.
+    from .ops_common import guard_stepping, with_input_notes, with_spellings
+    return {name: guard_stepping(name, with_input_notes(with_spellings(name, fn))) for name, fn in table.items()}
 
 
 def _builtin_op_table():
@@ -282,6 +292,8 @@ def _builtin_op_table():
     table.update(ops_viewlayer.OPS)
     table.update(ops_io.OPS)
     table.update(ops_query.OPS)
+    from . import ops_lookup                  # material_users, objects_in_box (1.5.6, spec L12912)
+    table.update(ops_lookup.OPS)
     table.update(ops_describe.OPS)
     from . import ops_artifacts
     table.update(ops_artifacts.OPS)
@@ -461,6 +473,66 @@ def _atomic_note(pushed, why_not):
                    % (why_not or "undo is not recording"))
 
 
+def _scene_camera():
+    """The active scene's camera object name, or None (no scene camera, or no scene to read in this context)."""
+    try:
+        cam = bpy.context.scene.camera
+    except Exception:                                              # noqa: BLE001 - a restricted context reads as None
+        return None
+    return cam.name if cam is not None else None
+
+
+def _group_rows(rows, shown=10):
+    """Refused or unplanned rows grouped by op and reason: one row per kind, its first indices and the total, so 168
+    refusals of one op read as one line (FOUND 2026-12-05: a dry run echoed all 168 rows, results 'errors' or not)."""
+    groups = {}
+    for r in rows:
+        g = groups.setdefault((r.get("op"), r.get("reason")), {"op": r.get("op"), "reason": r.get("reason"),
+                                                               "indices": [], "count": 0})
+        g["count"] += 1
+        if len(g["indices"]) < shown:
+            g["indices"].append(r.get("index"))
+    return list(groups.values())
+
+
+def _batch_target_preview(params, planned):
+    """A batch dry run with an op that has no plan answers the CHANGE CAP'S TARGET PREVIEW instead of a refusal.
+
+    FOUND 2026-12-05 and 2026-12-10: a dry run of 168 transform_object ops, and one of 72 duplicate_object ops, refused
+    every row ("takes no preview") with no previewId, while the same batch sent plainly stopped at the change cap with a
+    previewId listing every target - and that preview committed. The dry run now answers what the cap answers: the
+    targets, a previewId that commits the stored batch once (cap.take_commit: refused when a target is gone or a name it
+    would create is taken since), and the ops with no plan, grouped. It says plainly what it is not: no values before,
+    and no rollback together - a plain batch's contract, as the cap's commit has always had."""
+    from . import cap
+    from . import ops_preview as preview
+    ops = params.get("ops") or []
+    keys, per_op = cap.batch_targets(ops)
+    unplanned = _group_rows(planned.get("refused") or [])
+    out = {"ok": True, "dryRun": True, "nothingWritten": True, "previewKind": "targets",
+           "targets": keys[:cap._SHOWN], "targetsTotal": len(keys), "perOpTargets": sum(1 for p in per_op if p["targets"]),
+           "unplanned": unplanned, "unplannedTotal": len(planned.get("refused") or []),
+           "plannedChangesTotal": planned.get("changesTotal")}
+    capinfo = cap.change_cap()
+    out["changeCap"] = {k: capinfo[k] for k in ("cap", "source", "on")}
+    kinds = ", ".join("%s (%d)" % (g["op"], g["count"]) for g in unplanned)
+    if not keys:
+        out["note"] = ("nothing was written. %s take(s) no plan with values before, and the batch changes nothing the "
+                       "change cap counts, so there is nothing to commit and no previewId: send it as a plain batch."
+                       % kinds)
+        return out
+    ttl = preview._ttl(params)
+    pid = cap.store_target_preview("batch", {"ops": ops}, keys, ttl=ttl)
+    out.update(previewId=pid, expiresInSeconds=ttl)
+    out["note"] = ("nothing was written. %s take(s) no plan with values before, so this is the change cap's TARGET "
+                   "preview - the one a plain batch over the cap answers: the %d target(s) it would change, not their "
+                   "values. Commit with {\"previewId\": \"%s\"} on batch, and nothing else, within %d s: it runs the "
+                   "stored ops once, and is refused if a target is gone or a name it would create was taken since. It "
+                   "is a plain batch's contract - not rolled back together on a failure - where a dry run of planned ops "
+                   "only is." % (kinds, len(keys), pid, ttl))
+    return out
+
+
 def _run_batch(params, table, started, committing=False):
     """Run several ops as ONE job, and report exactly what happened to each.
 
@@ -525,6 +597,15 @@ def _run_batch(params, table, started, committing=False):
         if not isinstance(sub_params, dict):
             raise MifOpError("ops[%d] ('%s') has params of type %s, expected an object. NOTHING "
                              "was run." % (i, name, type(sub_params).__name__))
+        # A FILE LOAD AFTER OTHER OPS OF THE SAME BATCH WOULD DISCARD THEM (found by an outside audit, 2026-12-11).
+        # open_file's unsaved-work guard reads the bridge's write count, which a batch bumps once, AFTER the whole batch -
+        # so in background mode (no is_dirty) [create..., open_file] saw zero writes and threw the batch's own edits away.
+        # Refused before anything runs; opening first, or with discardUnsaved:true, is still allowed.
+        if name == "open_file" and i > 0 and not sub_params.get("discardUnsaved"):
+            raise MifOpError("ops[%d] is 'open_file' after %d other op(s): loading a file replaces the scene, so the "
+                             "ops before it in this batch would be discarded unsaved. Put open_file first, save with "
+                             "save_file before it, or pass discardUnsaved:true if that loss is intended. NOTHING was "
+                             "run." % (i, i))
         fn = table.get(name)
         if fn is None:
             near = _closest_ops(name, table)
@@ -551,9 +632,18 @@ def _run_batch(params, table, started, committing=False):
         from . import cap
         cap.gate("batch", params)
 
+    multi_bake = sum(name == "roblox_pbr_bake" for name, _, _ in prepared) > 1
+    if multi_bake:
+        from .ops_gamebake import _rpb_batch_defaults, _rpb_hue_warning
+        _rpb_batch_defaults(prepared)
+
     results = []
     applied, failed, skipped = [], [], []
     stopped_for = None
+    from . import ops_undo
+    saved_at, wrote_after_save = None, False
+    camera_changes = []
+    camera = _scene_camera()
     # EACH OP IN A BATCH IS JOURNALED AS ITS OWN CALL, carrying the batch's seq and its index - a Blender that dies at
     # op 137 of 200 should name op 137, not only "batch". The batch's own start is the last one written.
     parent_seq = journal.current_seq()
@@ -594,8 +684,22 @@ def _run_batch(params, table, started, committing=False):
             traceback.print_exc()
             row["ok"] = False
             row["error"] = "%s: %s" % (type(exc).__name__, exc)
-            row["traceback"] = traceback.format_exc()
+            row.update(_reply_traceback())
             failed.append(name)
+        # A SAVE OF THE SESSION'S OWN FILE INSIDE A BATCH CLEARS THE UNSAVED COUNT, as the same save sent alone does
+        # (ops_undo.after_write); an op after it that can change the scene makes the batch a write again.
+        if name == "save_file" and row["ok"] and ops_undo.note_save(row.get("result")):
+            saved_at, wrote_after_save = i, False
+        elif saved_at is not None and ops_undo.changes_scene(name, sub_params):
+            wrote_after_save = True
+        # THE SCENE CAMERA, READ AROUND EVERY OP (FOUND 2026-12-05): each create_camera row of a batch made its camera the
+        # scene camera (makeActive defaults true) and silently replaced the hero camera, and a file saved afterwards
+        # rendered through the wrong one. A row that changed it says so, and the batch lists every change.
+        now_camera = _scene_camera()
+        if now_camera != camera:
+            row["sceneCameraChanged"] = {"from": camera, "to": now_camera}
+            camera_changes.append({"index": i, "op": name, "from": camera, "to": now_camera})
+            camera = now_camera
         row["elapsedMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
         journal.call_end(sub_seq, name, row["ok"], row.get("error"), row["elapsedMs"])
         artifacts.flush(name, row["ok"])
@@ -627,6 +731,19 @@ def _run_batch(params, table, started, committing=False):
         # written by the dispatcher once the batch's undo step is pushed or not - see _atomic_note.
         "atomic": False,
     }
+    if saved_at is not None:
+        out["savedAt"] = saved_at
+        out["savedAfterLastWrite"] = not wrote_after_save
+    if camera_changes:
+        out["sceneCameraChanged"] = camera_changes
+        out["sceneCameraNote"] = ("the scene camera changed %d time(s) in this batch and is now '%s' (it was '%s' before "
+                                  "the batch): create_camera makes its camera the scene camera unless makeActive is "
+                                  "false. Renders and a saved file use the scene camera."
+                                  % (len(camera_changes), camera_changes[-1]["to"], camera_changes[0]["from"]))
+    if multi_bake and "roblox_pbr_bake" not in skipped:
+        warning = _rpb_hue_warning(results)
+        if warning:
+            out["warnings"] = [warning]
     if stopped_for:
         kind, idx, name, elapsed = stopped_for
         if kind == "budget":
@@ -711,6 +828,7 @@ READBACK_SUPPRESSES = {
     "cloth_sewing":            ("looseEdges",),
     "conform_sheet":           ("counts",),
     "create_action":           ("info",),
+    "create_light":            ("eeveeReach",),
     "create_node_group":       ("interface",),
     "create_primitive":        ("object",),
     "curve_extend":            ("lengthAfterM",),
@@ -729,6 +847,7 @@ READBACK_SUPPRESSES = {
     "extrude_skirt":           ("objectAfter", "offSeamVerts"),
     "fill_mesh_loop":         ("after",),
     "gather_loop":             ("after",),
+    "hard_surface_detail":     ("after", "triangles"),
     "import_mesh":             ("imported",),
     "inset_faces":            ("after",),
     "island_ids_attribute":   ("after",),
@@ -741,6 +860,7 @@ READBACK_SUPPRESSES = {
     "list_libraries":         ("libraries",),
     "load_clip":              ("clip",),
     "loft_garment":            ("counts",),
+    "build_armor_plate":       ("counts",),
     "loop_cut":               ("after",),
     "make_faces_planar":      ("after",),
     "merge_vertices":         ("after",),
@@ -766,6 +886,7 @@ READBACK_SUPPRESSES = {
     "set_freestyle":           ("lineSets",),
     "set_keying_set":          ("keyingSet", "keyingSets"),
     "set_library":            ("after",),
+    "set_light":               ("eeveeReach",),
     "set_light_linking":       ("blockerMembers", "receiverMembers"),
     "set_linestyle_modifiers": ("modifiers",),
     "set_mesh_attribute":      ("attribute",),
@@ -787,6 +908,7 @@ READBACK_SUPPRESSES = {
     "world_gradient":          ("below", "colorAt", "elevation30", "horizon", "nadir", "zenith"),
     "world_hdri_adjust":       ("averageLuminanceAfter", "grade"),
     "wrap_to_target":          ("counts",),
+    "roblox_fit_cage":         ("counts",),
     "draw_grease_pencil_strokes": ("layerFrames",),
 }
 
@@ -794,7 +916,7 @@ READBACK_SUPPRESSES = {
 # it loaded - so suppressing it would take the answer, or the note qualifying it, while still
 # reporting ok:true.
 READBACK_REFUSED = (
-    "object_info", "file_info", "list_group_nodes", "open_file", "mesh_stats", "ray_cast",
+    "object_info", "file_info", "list_group_nodes", "open_file", "new_file", "mesh_stats", "ray_cast",
     "closest_point_on_mesh", "face_info", "vertex_info", "select_faces", "objects_overlap",
     "render_info", "list_vertex_groups", "compositor_info",
 )
@@ -931,8 +1053,11 @@ def _dispatch(request, started):
         try:
             bulk = preview.mode(params)
             if bulk == "preview":
-                return jsonable(dict(preview.answer_preview("batch", params, preview.batch_spec(table)),
-                                     endpoint="batch", elapsedMs=round((time.perf_counter() - started) * 1000.0, 2)))
+                answer = preview.answer_preview("batch", params, preview.batch_spec(table))
+                if answer.get("refused"):
+                    answer = _batch_target_preview(params, answer)
+                return jsonable(dict(answer, endpoint="batch",
+                                     elapsedMs=round((time.perf_counter() - started) * 1000.0, 2)))
         except MifOpError as exc:
             return jsonable(dict(getattr(exc, "payload", None) or {}, ok=False, endpoint="batch", error=str(exc),
                                  nothingWritten=True, elapsedMs=round((time.perf_counter() - started) * 1000.0, 2)))
@@ -1022,10 +1147,9 @@ def _dispatch(request, started):
         if not polling or ops_undo.end_poll()[1]:
             ops_undo.after_write(endpoint)
         traceback.print_exc()
-        return {"ok": False, "endpoint": endpoint,
-                "error": "%s: %s" % (type(exc).__name__, exc),
-                "traceback": traceback.format_exc(),
-                "elapsedMs": round((time.perf_counter() - started) * 1000.0, 2)}
+        return dict({"ok": False, "endpoint": endpoint,
+                     "error": "%s: %s" % (type(exc).__name__, exc),
+                     "elapsedMs": round((time.perf_counter() - started) * 1000.0, 2)}, **_reply_traceback())
     if not polling or ops_undo.end_poll()[1]:
         ops_undo.after_write(endpoint, result=result if isinstance(result, dict) else {})
 
@@ -1061,9 +1185,74 @@ def _dispatch(request, started):
 # Server
 # ---------------------------------------------------------------------------
 
+# A REPLY'S TRACEBACK IS ITS LAST FRAMES (1.5.6, audit A-15): the dispatcher put the whole of format_exc() in every
+# crashed op's reply - the server, dispatcher and op frames above the one that failed, each re-read by every later request
+# of a session. The reply keeps the last TRACEBACK_FRAMES frames and the exception line, where the cause is; the full
+# traceback still goes to Blender's stderr (traceback.print_exc beside each call) for a bug report.
+TRACEBACK_FRAMES = 4
+
+
+def _reply_traceback():
+    """{traceback[, tracebackFrames, tracebackNote]} for the exception being handled. Call inside an except block."""
+    exc_type, exc, tb = sys.exc_info()
+    frames = len(traceback.extract_tb(tb)) if tb is not None else 0
+    out = {"traceback": "".join(traceback.format_exception(exc_type, exc, tb, limit=-TRACEBACK_FRAMES))}
+    if frames > TRACEBACK_FRAMES:
+        out.update(tracebackFrames=frames, tracebackNote="the last %d of %d frames; Blender's system console (stderr) "
+                                                         "has the whole traceback" % (TRACEBACK_FRAMES, frames))
+    return out
+
+
+# Find structural bytes outside strings. Skip an escape together with its
+# following byte so an escaped quote never ends a string. Only decode bounded
+# key/token candidates (one Unicode code point can take two \uXXXX escapes).
+_STRUCTURE = re.compile(rb'[][{}"]')
+_STRING_END = re.compile(rb'["\\]')
+_TOKEN_VALUE = re.compile(rb'\s*:\s*"')
+
+
+def _string_end(body, start):
+    pos = start + 1
+    while True:
+        match = _STRING_END.search(body, pos)
+        if not match or match.group() == b'"':
+            return match.start() if match else len(body)
+        pos = match.start() + 2
+
+
+def _frame_token(body, max_chars):
+    depth = pos = 0
+    while True:
+        match = _STRUCTURE.search(body, pos)
+        if not match:
+            return None
+        pos = match.end()
+        char = match.group()
+        if char == b'"':
+            end = _string_end(body, pos - 1)
+            if depth == 1 and end - pos <= 12 * len("token"):
+                value = _TOKEN_VALUE.match(body, end + 1)
+                if value and json.decoder.scanstring(body[pos - 1:end + 1].decode(), 1)[0] == "token":
+                    start = value.end() - 1
+                    stop = _string_end(body, start)
+                    if stop - start - 1 > 12 * max_chars:
+                        return None
+                    return json.decoder.scanstring(body[start:stop + 1].decode(), 1)[0]
+            pos = end + 1
+        elif char in (b'{', b'['):
+            depth += 1
+        else:
+            depth -= 1
+
+
 class MifBlenderServer:
-    def __init__(self, port=DEFAULT_PORT, token="dev", job_timeout=DEFAULT_JOB_TIMEOUT, token_source="argument",
+    def __init__(self, port=DEFAULT_PORT, token=None, job_timeout=DEFAULT_JOB_TIMEOUT, token_source="argument",
                  verbose=True):
+        # NO DEFAULT TOKEN (1.5.6, audit A-15): the default was "dev", the token every client sent before 1.4, so a
+        # server made without one answered anybody who knew the old default. The add-on always passes the resolved
+        # token (start_server); "" stays the explicit, warned-about unauthenticated choice.
+        if token is None:
+            raise TypeError("MifBlenderServer needs token= (the resolved token, or \"\" for an unauthenticated server)")
         self.host = HOST
         self.port = int(port)
         self.token = token or ""
@@ -1079,6 +1268,9 @@ class MifBlenderServer:
         self._running_op = None            # background mode: (endpoint, started monotonic) while the main thread is in an op
         self._handoff = queue.Queue()      # background mode: (client, addr) the sentry accepted that the main loop must serve
         self._wake_w = None                # background mode: written by the sentry so the main loop's select returns
+        self._bad_tokens = collections.deque(maxlen=64)   # monotonic times of frames refused bad_token (A-14)
+        self._accept_errors = 0            # accept() OSErrors survived while listening (_accept_failed)
+        self.loop_end_reason = None        # why the accept loop ended (_loop_ended), once it has
 
     # -- logging -----------------------------------------------------------
     def _log(self, *parts):
@@ -1181,10 +1373,12 @@ class MifBlenderServer:
         except Exception:
             pass   # discovery must never cost the listener
 
-    def _refresh_registration(self, *_args):
+    def _refresh_registration(self, *_args, **extra):
         """Rewrite this listener's registry row with the file Blender holds NOW (1.5.4). The row carried the blendFile of the
         moment the server started, so after bl_open_file or a save-as, bl_status's listeners list named a file two files
         back and an agent picking a Blender by its file picked the wrong one. Handler for load_post and save_post."""
+        if self.loop_end_reason is not None and self.running and "listening" not in extra:
+            extra = dict(extra, listening=False, loopEnded=self.loop_end_reason)   # a file load must not hide it
         try:
             if _REGISTERED[0] is None:
                 return
@@ -1197,7 +1391,7 @@ class MifBlenderServer:
                               addonVersion=".".join(str(v) for v in version) if version else None,
                               blendFile=bpy.data.filepath or "",
                               background=bool(bpy.app.background),
-                              protocol=PROTOCOL_VERSION, since=since)
+                              protocol=PROTOCOL_VERSION, since=since, **extra)
         except Exception:
             pass   # discovery must never cost the listener
 
@@ -1266,20 +1460,52 @@ class MifBlenderServer:
             self.socket.settimeout(1.0)
         except Exception:
             return
-        if bpy.app.background:
-            self._serve_multiplexed()
-            self._log("accept loop exited")
-            return
+        loop = self._serve_multiplexed if bpy.app.background else self._window_accept_loop
+        try:
+            loop()
+        except BaseException as exc:                    # noqa: BLE001 - named, then raised on
+            self._loop_ended("%s: %s" % (type(exc).__name__, exc))
+            raise
+        self._loop_ended(None)
 
+    def _accept_failed(self, exc):
+        """An accept() that raised OSError: True to keep accepting (a transient error, logged), False when the listening
+        socket is gone (stop() closed it). FOUND 2026-12-04: every OSError from accept() ended the loop as if stop() had
+        closed the socket, so a reset or a resource error on one connection could leave the process alive and holding no
+        listener, with nothing said about why."""
+        sock = self.socket
+        if not self.running or sock is None or sock.fileno() < 0:
+            return False
+        self._accept_errors += 1
+        print("[MifBlender] accept failed (%s: %s), still listening on :%d (%d accept error(s) so far)"
+              % (type(exc).__name__, exc, self.port, self._accept_errors), file=sys.stderr)
+        time.sleep(0.05)
+        return True
+
+    def _loop_ended(self, why):
+        """Say why the accept loop ended - ALWAYS, on stderr, whatever `verbose` says (2026-12-04: a headless MifBlender
+        stopped listening with its process alive and nothing in stdout or stderr) - and, when it ended without stop(),
+        mark this listener's registry row (listening false, loopEnded) so bl_status names a live process that holds no
+        listener instead of calling it unreachable."""
+        stopped = not self.running
+        reason = why or ("stop() was called" if stopped else "the loop returned while the server was running")
+        self.loop_end_reason = reason
+        print("[MifBlender] accept loop on :%d ended: %s" % (self.port, reason), file=sys.stderr)
+        if not stopped:
+            self._refresh_registration(listening=False, loopEnded=reason,
+                                       loopEndedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+
+    def _window_accept_loop(self):
         while self.running:
             try:
                 try:
                     client, addr = self.socket.accept()
                 except socket.timeout:
                     continue
-                except OSError:
-                    # socket closed by stop()
-                    break
+                except OSError as exc:
+                    if self._accept_failed(exc):
+                        continue
+                    break                                # the socket was closed by stop()
                 if not self._admit(client, addr):
                     continue
                 threading.Thread(target=self._handle_client, args=(client,),
@@ -1289,7 +1515,6 @@ class MifBlenderServer:
                     break
                 self._log("accept loop error: %s" % exc)
                 time.sleep(0.5)
-        self._log("accept loop exited")
 
     def _admit(self, client, addr):
         """A new connection: loopback only, and under the caps (MAX_CLIENTS, MAX_PENDING_AUTH). True = counted in and
@@ -1304,8 +1529,9 @@ class MifBlenderServer:
                 pass
             return False
 
+        throttle = self._bad_token_wait()
         with self._count_lock:
-            full = self._clients >= MAX_CLIENTS or self._pending_auth >= MAX_PENDING_AUTH
+            full = throttle > 0 or self._clients >= MAX_CLIENTS or self._pending_auth >= MAX_PENDING_AUTH
             if not full:
                 self._clients += 1
                 self._pending_auth += 1
@@ -1327,13 +1553,21 @@ class MifBlenderServer:
                 except OSError:
                     pass
                 client.settimeout(2.0)
-                framing.send_json_message(client, {
-                    "ok": False, "code": "busy",
-                    "error": "MifBlender refused this connection before reading it: %d connections are open "
-                             "(cap %d) and %d have not sent a frame with a good token yet (cap %d). Nothing "
-                             "was run. Close idle clients, or wait %d s for the unauthenticated ones to be "
-                             "dropped." % (self._clients, MAX_CLIENTS, self._pending_auth, MAX_PENDING_AUTH,
-                                           PREAUTH_SECONDS)})
+                if throttle > 0:
+                    framing.send_json_message(client, {
+                        "ok": False, "code": "busy", "retryAfterSeconds": round(throttle, 1),
+                        "error": "MifBlender refused this connection before reading it: %d frames with a wrong token "
+                                 "arrived in the last %d s, so new connections wait %.1f s. Nothing was run. Check "
+                                 "the token this client sends." % (len(self._recent_bad_tokens()), BAD_TOKEN_WINDOW,
+                                                                   throttle)})
+                else:
+                    framing.send_json_message(client, {
+                        "ok": False, "code": "busy",
+                        "error": "MifBlender refused this connection before reading it: %d connections are open "
+                                 "(cap %d) and %d have not sent a frame with a good token yet (cap %d). Nothing "
+                                 "was run. Close idle clients, or wait %d s for the unauthenticated ones to be "
+                                 "dropped." % (self._clients, MAX_CLIENTS, self._pending_auth, MAX_PENDING_AUTH,
+                                               PREAUTH_SECONDS)})
             except Exception:
                 pass
             try:
@@ -1385,7 +1619,9 @@ class MifBlenderServer:
                             client, addr = self.socket.accept()
                         except (socket.timeout, BlockingIOError):
                             continue
-                        except OSError:
+                        except OSError as exc:
+                            if self._accept_failed(exc):
+                                continue
                             break                      # closed by stop()
                         if self._admit(client, addr):
                             clients[client] = self._new_state()
@@ -1414,7 +1650,7 @@ class MifBlenderServer:
         thread is the only one that may touch bpy and it does not return to select() until the op ends, so a status
         probe sent during a 287 s pass met a listen backlog nobody drained and got WinError 10061. While an op has run for
         SENTRY_AFTER seconds, this thread accepts, peeks at the next frame, and answers ping (busy:true, naming the op
-        that holds the line) and request_status from the request-id table; every other op is handed to the main loop
+        that holds the line), request_status and retries of running ids. New work is handed to the main loop
         unread, to wait its turn as before. Zero bpy calls.
         A connection it accepted when the op was NOT the one it started for (it ended in between) is handed to the main
         loop untouched, never answered: a quick op must not be refused by a thread that raced it. Idle, it does nothing."""
@@ -1454,6 +1690,19 @@ class MifBlenderServer:
                     except Exception:
                         pass
 
+    def _first_request(self, body):
+        """Before materialising params, check only the outer token (A-14).
+        The wire allows params first, including a large mesh. Skip strings and
+        track container depth without building those arrays or decoding their
+        contents. The normal JSON decoder and _auth_ok still decide admission.
+        """
+        if self.token:
+            supplied = _frame_token(body, max(3, len(self.token)))
+            credential = {"token": supplied}
+            if not self._auth_ok(credential):
+                return credential  # normal bad_token reply, dev hint and throttle
+        return json.loads(body.decode("utf-8"))
+
     def _peek_request(self, client):
         """The request in the next frame WITHOUT consuming it (MSG_PEEK), or None when the whole frame is not there within
         2 s or is larger than 64 KiB. The sentry decides on it whether to answer or to give the connection back untouched."""
@@ -1472,7 +1721,7 @@ class MifBlenderServer:
                     return None
                 if len(data) >= framing.HEADER_SIZE + n:
                     try:
-                        return json.loads(data[framing.HEADER_SIZE:framing.HEADER_SIZE + n].decode("utf-8"))
+                        return self._first_request(data[framing.HEADER_SIZE:framing.HEADER_SIZE + n])
                     except ValueError:
                         return None
             elif not data:
@@ -1481,14 +1730,18 @@ class MifBlenderServer:
         return None
 
     def _sentry_answer(self, client, addr, held):
-        """Answer ping and request_status here, and consume nothing else: any other op is given back to the main loop
-        with its frame unread, so it waits its turn exactly as it did before the sentry existed (a second client's call
-        is queued behind the running op, never refused). Returns True when it answered, False when it handed back."""
+        """Answer probes and in-flight retries. Hand new work back unread so it waits its turn."""
         if addr[0] != "127.0.0.1":
             return True
         request = self._peek_request(client)
         endpoint = (request.get("endpoint") or request.get("op") or request.get("type")) if isinstance(request, dict) else None
-        if endpoint not in ("ping", "request_status") or not self._auth_ok(request):
+        authed = isinstance(request, dict) and self._auth_ok(request)
+        retry = None
+        if authed and endpoint not in ("ping", "request_status"):
+            rid = request.get("requestId")
+            if rid is not None and not reqids.valid(rid):
+                retry = reqids.begin(rid, endpoint, request.get("params"), running_only=True)
+        if not authed or (retry is None and endpoint not in ("ping", "request_status")):
             self._handoff.put((client, addr))               # untouched: the main loop serves it after the op
             try:
                 self._wake_w.send(b"x")
@@ -1497,6 +1750,9 @@ class MifBlenderServer:
             return False
         framing.receive_framed_json(client, deadline=time.monotonic() + 5.0)    # consume the frame we peeked
         client.settimeout(5.0)
+        if retry is not None:
+            self._reply(client, retry)
+            return True
         if endpoint == "request_status":
             try:
                 answer = reqids.answer_status(dict(request.get("params") or {}))
@@ -1555,7 +1811,9 @@ class MifBlenderServer:
             if not authed:
                 # the whole first frame by its deadline (PREAUTH_SECONDS from connecting); the keep-alive wait after it
                 # is open
-                request = framing.receive_framed_json(client, deadline=st["since"] + PREAUTH_SECONDS)
+                body = framing.receive_framed_bytes(client, deadline=st["since"] + PREAUTH_SECONDS)
+                request = self._first_request(body)
+                del body
                 client.settimeout(None)
             elif background:
                 # select() said this frame has begun: it must finish soon, or every other client waits behind it
@@ -1581,6 +1839,7 @@ class MifBlenderServer:
             return self._reply(client, {"ok": False, "error": "frame must be a JSON object"})
 
         if not self._auth_ok(request):
+            self._bad_tokens.append(time.monotonic())
             self._reply(client, self._auth_refusal(request))
             return False
         if not authed:
@@ -1656,7 +1915,10 @@ class MifBlenderServer:
             return job.response, True
         # final=False: this refusal is not the call's reply. The drain timer settles the request id - forgotten if the
         # job never starts, its real reply kept if it finishes later - so a repeat runs or replays, never runs twice.
-        return {"ok": False, "code": "job_timeout",
+        # code job_timeout + outcomeUnknown (2026-12-11, found by an outside audit): the client must keep this call's
+        # request id for its retry. Without them it read an ordinary framed failure, dropped the id, and a retry ran the
+        # job a second time when the first had started.
+        return {"ok": False, "code": "job_timeout", "outcomeUnknown": True, "retryable": False,
                 "error": "timed out after %.0fs waiting for Blender's main thread. "
                          "Blender is busy (modal operator, long bake, or a dialog is "
                          "open). The job was cancelled if it had not started; if it "
@@ -1680,13 +1942,33 @@ class MifBlenderServer:
                 "set Token to Custom there. Nothing was run." % token_store.token_path())
         return out
 
+    def _recent_bad_tokens(self, now=None):
+        now = time.monotonic() if now is None else now
+        return [t for t in list(self._bad_tokens) if now - t <= BAD_TOKEN_WINDOW]
+
+    def _bad_token_wait(self, now=None):
+        """Seconds a new connection must still wait after a burst of wrong tokens (0 = admit). BAD_TOKEN_FREE wrong
+        tokens in BAD_TOKEN_WINDOW seconds are free - a client that retries with its other token (the MCP server does,
+        once) never meets this - and past them each one doubles the wait from the last, to BAD_TOKEN_MAX_WAIT. A refusal,
+        never a sleep: in a background Blender _admit runs on the main thread."""
+        now = time.monotonic() if now is None else now
+        recent = self._recent_bad_tokens(now)
+        if len(recent) < BAD_TOKEN_FREE:
+            return 0.0
+        wait = min(BAD_TOKEN_MAX_WAIT, 0.5 * 2 ** (len(recent) - BAD_TOKEN_FREE))
+        return max(0.0, recent[-1] + wait - now)
+
     def _auth_ok(self, request):
         if not self.token:
             return True  # explicitly unauthenticated; warned about at start()
         supplied = request.get("token")
         if not isinstance(supplied, str):
             return False
-        return hmac.compare_digest(supplied, self.token)
+        # AS BYTES (1.5.6, audit A-07): compare_digest on two str raises TypeError when either holds a non-ASCII
+        # character, so a Custom token with one (or a client sending one) dropped the connection with no bad_token
+        # reply - a non-ASCII Custom token locked every client out. UTF-8 bytes compare any token, in constant time.
+        return hmac.compare_digest(supplied.encode("utf-8", "surrogatepass"),
+                                   self.token.encode("utf-8", "surrogatepass"))
 
     def _reply(self, client, payload, rid=None):
         """Frame and send one reply. With rid, the framed reply is kept for that request id BEFORE the send - the send

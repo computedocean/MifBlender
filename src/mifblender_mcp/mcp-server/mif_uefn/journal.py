@@ -284,7 +284,9 @@ def _gone(R, full, args):
     try:
         R.read(full, args)
         return False
-    except ReadFailed:
+    except ReadFailed as e:
+        if not S.missing_target(e, args):
+            raise
         return True
 
 
@@ -625,7 +627,9 @@ def _actor_gone(R, path):
     try:
         R.op("actor", {"path": path})
         return False
-    except ReadFailed:
+    except ReadFailed as e:
+        if not S.missing_target(e, {"actor": S.ref(path)}):
+            raise
         return True
 
 

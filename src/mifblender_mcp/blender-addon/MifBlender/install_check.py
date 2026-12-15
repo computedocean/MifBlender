@@ -106,6 +106,51 @@ def _note(r):
     return " ".join(parts) or None
 
 
+# THE ONE ADD-ON ZIP WRITER (audit P-02, 2026-12-10). tools/blender-addon/build_zip.py (MifBridge's, from the files git
+# tracks, with a fresh MANIFEST.json) and the public package's setup_cli.build_addon_zip (the publish workflow's release
+# zip and `setup`'s install, from the folder as the wheel carries it, MANIFEST.json included) both write through this, so
+# the two cannot drift: one top folder, the walk's order with MANIFEST.json last, a fixed time and mode per entry (two
+# builds of one source are the same bytes), no .pyc, and __init__.py present. It lives here because this module ships in
+# both places and is plain Python.
+ZIP_TIME = (1980, 1, 1, 0, 0, 0)
+ZIP_SKIP_EXTS = (".pyc", ".pyo")
+
+
+def write_zip(pkg_dir, out_path, files, top=None, manifest=None):
+    """Write the add-on zip at out_path from pkg_dir's package-relative `files`, under the one folder `top` (default the
+    folder's own name). manifest, a dict, is written as MANIFEST.json in place of any file of that name. Returns the
+    entries written; raises ValueError for a zip Blender would install wrong, and writes nothing then."""
+    import zipfile
+    top = top or os.path.basename(os.path.abspath(pkg_dir))
+    body = [f for f in files if f != MANIFEST_NAME and not f.lower().endswith(ZIP_SKIP_EXTS)]
+    tail = manifest is not None or MANIFEST_NAME in files
+    if "__init__.py" not in body:
+        raise ValueError("%s has no __init__.py among the files given, so Blender could not register the add-on" % pkg_dir)
+    if any(f.startswith(("/", "../")) or "/../" in f for f in body):
+        raise ValueError("a file path leaves the add-on folder: %s" % next(f for f in body if ".." in f or f[:1] == "/"))
+
+    def entry(name):
+        info = zipfile.ZipInfo("%s/%s" % (top, name), date_time=ZIP_TIME)
+        info.external_attr = 0o100644 << 16
+        info.compress_type = zipfile.ZIP_DEFLATED
+        return info
+    written = []
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for rel in body:
+            with open(os.path.join(pkg_dir, *rel.split("/")), "rb") as fh:
+                zf.writestr(entry(rel), fh.read())
+            written.append("%s/%s" % (top, rel))
+        if tail:
+            if manifest is not None:
+                data = (json.dumps(manifest, indent=1, sort_keys=True) + "\n").encode("utf-8")
+            else:
+                with open(os.path.join(pkg_dir, MANIFEST_NAME), "rb") as fh:
+                    data = fh.read()
+            zf.writestr(entry(MANIFEST_NAME), data)
+            written.append("%s/%s" % (top, MANIFEST_NAME))
+    return written
+
+
 def manifest_for(pkg_dir, files):
     """{"package", "files": {relpath: sha256}} for the given package-relative files - what build_zip.py writes."""
     return {"package": os.path.basename(os.path.abspath(pkg_dir)),

@@ -8,8 +8,13 @@ caps text, so a render's preview either cost tens of thousands of tokens or was 
                          sees it, so it would cost bytes and show nothing more.
   DEFAULT_MAX_BYTES      512 KB of PNG is 683 KB of base64. Every earlier image is sent again on every request and a request
                          tops out at 32 MB, so this leaves room for about 45 pictures in one conversation.
-A picture over a limit is scaled down, never refused for its size. Refusal is left for what cannot be read here (JPG over
-the limits, EXR, a broken file), and the caller reports that beside the file's path.
+A picture over a limit is scaled down, never refused for its size. Refusal is left for what cannot be read here (EXR, a
+broken file, a JPG over the limits with no converter), and the caller reports that beside the file's path.
+
+A JPG OVER THE LIMITS IS SCALED (1.5.6, spec L13470; FOUND checking a 1812x902 gallery image): the standard library has no
+JPG decoder, so JPEG_TO_PNG - set by the server (_jpeg_to_png: Pillow when installed, else ffmpeg, which GIF and WebP
+already use) - turns it into a PNG at the long edge asked for, and that PNG is fitted as any other. Unset, or failing,
+the refusal names why.
 """
 import base64
 import math
@@ -26,6 +31,7 @@ MIN_PX = 32
 # A decode takes about a second per megapixel here. 64 MP is an 8K x 8K sheet, about a minute with the server held.
 MAX_SOURCE_PIXELS = 64_000_000
 _PNG = b"\x89PNG\r\n\x1a\n"
+JPEG_TO_PNG = None          # callable(jpg bytes, name, long edge) -> PNG bytes; Refusal when it cannot (see the docstring)
 
 
 def _png_size(data):
@@ -106,8 +112,17 @@ def fit(data, name="the picture", max_px=None, max_bytes=None):
         return {"data": data, "mime": mime, "width": size[0], "height": size[1], "sourceWidth": size[0],
                 "sourceHeight": size[1], "scaled": False}
     if mime == "image/jpeg":
-        raise Refusal("%s is a JPG of %dx%d and %d bytes, over the %d px or %d byte limit, and JPG cannot be decoded here "
-                      "to scale it." % (name, size[0], size[1], len(data), limit_px, limit_bytes))
+        if JPEG_TO_PNG is None:
+            raise Refusal("%s is a JPG of %dx%d and %d bytes, over the %d px or %d byte limit, and JPG cannot be decoded "
+                          "here to scale it." % (name, size[0], size[1], len(data), limit_px, limit_bytes))
+        png = JPEG_TO_PNG(data, name, min(limit_px, max(size)) if size else limit_px)
+        if not isinstance(png, (bytes, bytearray)) or png[:8] != _PNG:
+            raise Refusal("%s: the JPG converter did not return a PNG." % name)
+        out = fit(bytes(png), name, max_px, max_bytes)
+        if size:
+            out.update(sourceWidth=size[0], sourceHeight=size[1])
+        out.update(scaled=True, convertedFrom="jpeg")
+        return out
     if size and size[0] * size[1] > MAX_SOURCE_PIXELS:
         raise Refusal("%s is %dx%d, over the %d megapixels this server decodes." % (name, size[0], size[1],
                                                                                     MAX_SOURCE_PIXELS // 1000000))
@@ -129,6 +144,56 @@ def fit(data, name="the picture", max_px=None, max_bytes=None):
         # BYTES GO WITH THE AREA, so the square root aims at the limit in one step; the margin is for a noisy picture.
         next_edge = int(max(out_w, out_h) * math.sqrt(limit_bytes / len(png)) * 0.95)
         out_w, out_h = _shrunk(w, h, max(MIN_PX, min(next_edge, max(out_w, out_h) - 1)))
+
+
+def make_jpeg_to_png(find_ffmpeg, run):
+    """A JPEG_TO_PNG for this server: Pillow when it is installed (no child process), else ffmpeg - find_ffmpeg() is the
+    server's own lookup (MIF_FFMPEG, PATH, Homebrew on macOS) and run is mif_childproc.run. Each raises Refusal naming
+    what was tried."""
+    def convert(data, name, long_edge):
+        long_edge = max(MIN_PX, int(long_edge))
+        try:
+            import io
+            from PIL import Image                                          # noqa: PLC0415 - optional
+        except ImportError:
+            Image = None
+        if Image is not None:
+            try:
+                with Image.open(io.BytesIO(data)) as im:
+                    im.draft("RGB", (long_edge, long_edge))                # JPEG's own fast downscale on decode
+                    im = im.convert("RGB")
+                    im.thumbnail((long_edge, long_edge))
+                    buf = io.BytesIO()
+                    im.save(buf, "PNG")
+                    return buf.getvalue()
+            except Exception as exc:                                       # noqa: BLE001 - ffmpeg is tried next
+                pillow_error = "Pillow could not read it (%s: %s)" % (type(exc).__name__, str(exc)[:120])
+        else:
+            pillow_error = "Pillow is not installed"
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            raise Refusal("%s is a JPG over the limits; %s and ffmpeg was not found on PATH (or MIF_FFMPEG), so it cannot "
+                          "be scaled here - install either" % (name, pillow_error))
+        import tempfile
+        folder = tempfile.mkdtemp(prefix="mif_jpg_")
+        try:
+            src, out = os.path.join(folder, "in.jpg"), os.path.join(folder, "out.png")
+            with open(src, "wb") as fh:
+                fh.write(data)
+            scale = "scale='min(iw,%d)':'min(ih,%d)':force_original_aspect_ratio=decrease" % (long_edge, long_edge)
+            done, job, refusal = run([ffmpeg, "-v", "error", "-y", "-i", src, "-frames:v", "1", "-vf", scale, out],
+                                     "ffmpeg", os.path.basename(str(name)), timeout=60)
+            if refusal:
+                raise Refusal("%s: %s" % (name, refusal))
+            if done is None or done.returncode != 0 or not os.path.isfile(out):
+                raise Refusal("%s: ffmpeg could not scale the JPG (%s)" % (
+                    name, ((getattr(done, "stderr", "") or "").strip()[-200:]) or "no output"))
+            with open(out, "rb") as fh:
+                return fh.read()
+        finally:
+            import shutil
+            shutil.rmtree(folder, ignore_errors=True)
+    return convert
 
 
 def fit_file(path, max_px=None, max_bytes=None):

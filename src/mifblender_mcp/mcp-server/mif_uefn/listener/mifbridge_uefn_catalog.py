@@ -25,6 +25,24 @@ import os
 import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def validation_gaps(args, value):
+    """ValidateAssets as a pre-upload check (FOUND 2026-11-22): its answer (AssetValidationResult: numChecked, numValid,
+    numInvalid, numWarnings, by the catalog's schema) was passed on as is, so a validation that checked nothing read as
+    clean. Fewer checked than sent, or no count at all, is a mismatch."""
+    sent = [p for p in (args.get("assetPaths") or []) if isinstance(p, str)]
+    n = value.get("numChecked") if isinstance(value, dict) else None
+    if isinstance(n, bool) or not isinstance(n, int):
+        return ["ValidateAssets answered no numChecked, so nothing shows that any of the %d path(s) was checked"
+                % len(sent)]
+    if not sent or n == 0:
+        return ["ValidateAssets checked %d asset(s) of %d sent: an empty validation is not a clean one" % (n, len(sent))]
+    if n < len(sent):
+        return ["ValidateAssets checked %d of the %d path(s) sent; the rest were not validated" % (n, len(sent))]
+    return []
+
+
 CATALOG_FILE = os.path.join(os.path.dirname(HERE), "uefn_catalog.json")
 # The longest request line the listener reads, and the host refuses to send one longer. asyncio's default stream limit
 # is 64 KiB, and a line over it raised inside readline and dropped the connection with no reply - the host saw "not

@@ -31,9 +31,9 @@ Before you use a pack's tools for the first time, read that pack's traps in `TRA
 
 ## Tools
 
-Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. `mif_call('mif_enable_pack', {'pack': '<pack>'})` puts a whole pack in every later request; only do that for a pack you will use many times.
+Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. No pack needs enabling first: `mif_enable_pack` only adds a pack's tools to your own list, which rewrites the cached prompt on the next request.
 
-### Blender: Materials & Textures (`blender_materials`, 37 tools)
+### Blender: Materials & Textures (`blender_materials`, 39 tools)
 
 - `bl_add_procedural_texture`: Build a PROCEDURAL pattern into a Blender material and wire it where it is read
 - `bl_assign_material_to_faces`: Point a range of polygons at one of a Blender object's material SLOTS. ...
@@ -52,9 +52,11 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_import_pbr_texture_set`: Wire a folder of PBR maps into one Blender material in one call, each found by ...
 - `bl_list_images`: Every Blender image datablock in the file, by name, with its source, pixel ...
 - `bl_list_materials`: List every material in the Blender file with its user count
+- `bl_material_users`: Which Blender objects use a material
 - `bl_paint_texture`: Paint a Blender image in layers, bottom first
 - `bl_project_image_decal`: Project a Blender image from a plane
 - `bl_recipe_detail_bake`: Bake a Blender game mesh's NORMAL, AO and CURVATURE from a detail mesh in one ...
+- `bl_regions_from_texture`: Turn a baked colour texture into clean Blender material regions
 - `bl_reload_image`: Re-read Blender image datablocks from their files after a bake or another tool ...
 - `bl_resize_image`: Resize a Blender image read from a file to an exact width and height and ...
 - `bl_save_image`: Write a Blender image datablock to disk
@@ -73,7 +75,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_uv_set_texel_density`: Scale a Blender mesh's UV islands to a texel density you choose on a texture ...
 - `bl_uv_unwrap`: Generate a UV layer on a Blender mesh by one of eleven methods
 
-### Blender: UV Layout (`blender_uv`, 11 tools)
+### Blender: UV Layout (`blender_uv`, 12 tools)
 
 - `bl_set_uv_layer`: Choose the ACTIVE UV layer on a Blender mesh, rename one, or remove one
 - `bl_transfer_by_uv`: Move a Blender mesh's vertices to the point of a source surface at the same UV
@@ -85,6 +87,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_uv_snap_to_pixels`: Snap a Blender mesh's UVs onto a texture's texel grid
 - `bl_uv_straighten_islands`: Straighten quad UV islands of a Blender mesh into a grid
 - `bl_uv_stretch_attribute`: Write each face's UV stretch
+- `bl_uv_transform_islands`: Move, rotate
 - `bl_uv_udim_tiles`: Report which UDIM tiles a Blender mesh's UV layout uses, and move islands onto ...
 
 ### Blender: Bake Tools (`blender_bake`, 13 tools)

@@ -20,8 +20,9 @@ import time
 import bpy
 
 from . import childproc
-from .ops_common import (MifOpError, caller_deadline, caller_gave_up, check_output_path, check_writable_dir, get_object,
-                         reject_unknown, require_editable, set_data_colorspace, take, take_bool, take_float, take_int)
+from .ops_common import (MifOpError, caller_deadline, caller_gave_up, check_output_path, check_writable_dir, finite_float, get_object,
+                         reject_unknown, remove_objects, require_editable, set_data_colorspace, take, take_bool, take_float,
+                         take_int)
 
 
 def _folder(params, tail):
@@ -134,8 +135,15 @@ def op_bake_vertex_animation(params):
         sc.frame_set(saved_frame)
     P = np.stack(pos)                       # (frames, verts, 3)
     off = P - P[0]
+    # IN THE REST ASSET'S FRAME (cross-tool audit X-15, 2026-12-11): the rest object takes the source's world matrix and
+    # a send writes it round its origin with location and rotation out and SCALE KEPT (export_mesh localSpace, Blender's
+    # decompose), so a vertex moving 1 BU in the mesh of an object scaled 2 moves 2 BU in the asset - the texture held 1.
+    # The material carries the offset from local to world, which brings the rotation back. Each axis is scaled by the
+    # object's decomposed scale (non-uniform too), and the scene's unit scale goes in with the metres (X-10).
+    obj_scale = list(obj.matrix_world.decompose()[2])
     if ue:
-        off = off * np.array([100.0, -100.0, 100.0], dtype=np.float32)
+        cm = 100.0 * float(sc.unit_settings.scale_length)
+        off = off * np.array([cm * obj_scale[0], -cm * obj_scale[1], cm * obj_scale[2]], dtype=np.float32)
     lo, hi = off.reshape(-1, 3).min(axis=0), off.reshape(-1, 3).max(axis=0)
     rgba = np.ones((nf, P.shape[1], 4), dtype=np.float32)
     if fmt == "PNG":
@@ -150,7 +158,10 @@ def op_bake_vertex_animation(params):
         if want_n:
             N = np.stack(nrm)
             if ue:
-                N = N * np.array([1.0, -1.0, 1.0], dtype=np.float32)
+                # a normal goes through a scale by its inverse (the inverse transpose of a diagonal), then unit length
+                inv = [1.0 / v if abs(v) > 1e-12 else 0.0 for v in obj_scale]
+                N = N * np.array([inv[0], -inv[1], inv[2]], dtype=np.float32)
+                N = N / np.maximum(np.linalg.norm(N, axis=-1, keepdims=True), 1e-12)
             rn = np.ones((nf, P.shape[1], 4), dtype=np.float32)
             rn[..., :3] = N * 0.5 + 0.5
             s = _write_image(np, name + "_Normal", rn, os.path.join(folder, name + "_Normal" + ext), fmt)
@@ -176,6 +187,7 @@ def op_bake_vertex_animation(params):
     out = {"object": obj.name, "vertices": nv, "frames": nf, "frameRange": fr, "format": fmt, "files": files,
            "fps": round(sc.render.fps / sc.render.fps_base, 6),
            "restObject": rest.name, "uvLayer": "VAT_UV", "uvLayerIndex": len(rest_mesh.uv_layers) - 1,
+           "objectScale": [round(v, 6) for v in obj_scale],
            "bounds": {"min": [round(float(c), 6) for c in lo], "max": [round(float(c), 6) for c in hi]},
            "units": "cm, Unreal axes (Y negated)" if ue else "Blender units, Blender axes",
            "encoding": ("offset = position - first frame, raw floats" if fmt == "OPEN_EXR" else
@@ -342,8 +354,11 @@ def op_bake_pivot_painter(params):
         uv_indices.add(me.uv_layers.find(uv_name))
     rows = [{"element": el["name"], "parent": el["parent"], "extentCm": round(el["extent"] * 100.0, 4)}
             for el in elements[:200]]
-    return {"model": model, "elements": n, "hierarchyDepth": depth, "textureSize": [w, h], "files": files,
-            "uvLayer": uv_name, "parentIndexEncoding": enc, "elementsList": rows,
+    # THE MESH OBJECTS THE UVs WERE WRITTEN ON, in element order - what a send exports. model is a label: for a
+    # collection it is the COLLECTION's name, and mif_send_to_unreal sent the object of that name, or failed after
+    # the bake had written the UVs (cross-tool audit X-16, 2026-12-11).
+    return {"model": model, "meshObjects": [o.name for o, _vmap in targets], "elements": n, "hierarchyDepth": depth,
+            "textureSize": [w, h], "files": files, "uvLayer": uv_name, "parentIndexEncoding": enc, "elementsList": rows,
             # the layer's index, the UV channel it becomes in Unreal; null when the collection's meshes hold it at different ones
             "uvLayerIndex": uv_indices.pop() if len(uv_indices) == 1 else None,
             "units": "cm, Unreal axes (Y negated)", "extentEncoding": "A = X extent / 2048 cm"}
@@ -493,21 +508,32 @@ def op_hair_to_cards(params):
 
 # --------------------------------------------------------------------------------------------- bake_texture_set
 
-_BTS_KEYS = ("object", "types", "folder", "pattern", "width", "height", "samples", "margin", "uvLayer", "source",
+# A BAKE SMALL ENOUGH TO RUN IN PROCESS rather than wait for the heavy-job slot: at most SMALL_BAKE_SIDE squared pixels,
+# SMALL_BAKE_MAPS maps and no high poly. Measured 2026-12-06: 512 px single-map bakes of one quad took ~2 s each in process.
+SMALL_BAKE_SIDE = 1024
+SMALL_BAKE_PIXELS = SMALL_BAKE_SIDE * SMALL_BAKE_SIDE
+SMALL_BAKE_MAPS = 2
+
+_BTS_KEYS = ("assignLink", "object", "types", "folder", "pattern", "width", "height", "samples", "margin", "uvLayer", "source",
              "extrusion", "maxRayDistance", "cage", "packOrm", "outOfProcess", "jobId", "greenChannel", "memoryLimitGB",
              "bakedMaterial", "assignBaked", "singleSlot", "computeBackend", "wait", "aoAgainst", "include",
-             "pieces", "explode", "match", "fixNormals", "checkIslands", "litAgainst", "coverage", "smoothTarget")
+             "pieces", "explode", "match", "fixNormals", "checkIslands", "litAgainst", "coverage", "smoothTarget",
+             "allowOverlap", "series", "objects", "quality", "fromScreen")
 _BTS_SUFFIX = {"AO": "AO", "NORMAL": "N", "DIFFUSE": "BC", "BASE_COLOR": "BC", "ROUGHNESS": "R", "METALLIC": "M",
                "EMIT": "E",
                "CURVATURE": "Curv", "ALPHA": "A", "MATERIAL_ID": "ID", "HEIGHT": "H", "POSITION": "Pos",
                "THICKNESS": "Thick", "COMBINED": "C", "GLOSSY": "G", "SHADOW": "S"}
 _JOBS = {}
+# objects [...]: while set, op_bake_texture_set plans one object's set and returns it instead of baking (_bake_set_objects)
+_PLANNING = []
 _JOB_SCRIPT = r'''
-import json, sys, traceback
+import json, os, sys, traceback
 sys.path.insert(0, @@ADDON@@)
 import bpy
-from MifBlender import ops_material, ops_image, ops_render
+from MifBlender import ops_material, ops_image, ops_render, ops_common
 spec = json.load(open(@@SPEC@@, encoding="utf-8"))
+# the parent's project folder, not this session copy's temp folder, is the project a target may be written in
+ops_common.PROJECT_ROOT_OVERRIDE = spec.get("projectRoot")
 rows = []
 used = {"backend": None, "device": "CPU", "devices": [], "note": "no computeBackend asked: the default, the CPU"}
 if spec.get("computeBackend"):
@@ -515,28 +541,51 @@ if spec.get("computeBackend"):
     _sc.render.engine = "CYCLES"
     used = ops_render._still_backend_apply(_sc, ops_render._still_backend(_sc, {"computeBackend": spec["computeBackend"]}))
     used.pop("note", None)
-for req in spec["bakes"]:
-    _t0 = __import__("time").time()
-    try:
-        if req.get("emitScale"):
-            from MifBlender import ops_gamebake
-            ops_gamebake._scale_emission(**req["emitScale"])
-        r = ops_material.op_bake_texture(req["params"])
-        rows.append({"type": req["type"], "ok": True, "file": r.get("savedTo"), "signature": r.get("savedSignature"),
-                     "seconds": round(__import__("time").time() - _t0, 2), "idlePieces": r.get("idlePieces"),
-                     "warnings": r.get("warnings"), "islandCoverage": r.get("islandCoverage"),
-                     "normalCheck": r.get("normalCheck"), "blobFix": r.get("blobFix"), "coverage": r.get("coverage")})
-    except Exception as exc:
-        rows.append({"type": req["type"], "ok": False, "error": str(exc)[:600]})
-    json.dump({"rows": rows, "done": False, "computeUsed": used}, open(@@OUT@@, "w", encoding="utf-8"))
-orm = None
-if spec.get("orm"):
-    try:
-        r = ops_image.op_channel_pack_image(spec["orm"])
-        orm = {"ok": True, "file": r.get("file"), "readBack": r.get("readBack")}
-    except Exception as exc:
-        orm = {"ok": False, "error": str(exc)[:600]}
-json.dump({"rows": rows, "orm": orm, "done": True, "computeUsed": used}, open(@@OUT@@, "w", encoding="utf-8"))
+# ONE SET, OR ONE PER OBJECT (objects [...], 1.5.6): each set's maps, then its ORM; a batch's result adds `sets`
+batch = bool(spec.get("sets"))
+sets = spec["sets"] if batch else [{"object": None, "bakes": spec["bakes"], "orm": spec.get("orm")}]
+out_sets = []
+
+
+def _dump(done):
+    res = {"rows": rows, "done": done, "computeUsed": used}
+    if done:
+        res["orm"] = None if batch else out_sets[0]["orm"]
+    if batch:
+        res["sets"] = out_sets
+    json.dump(res, open(@@OUT@@, "w", encoding="utf-8"))
+
+
+for st in sets:
+    st_rows = []
+    out_sets.append({"object": st["object"], "rows": st_rows, "orm": None})
+    for req in st["bakes"]:
+        _t0 = __import__("time").time()
+        try:
+            if req.get("emitScale"):
+                from MifBlender import ops_gamebake
+                ops_gamebake._scale_emission(**req["emitScale"])
+            r = ops_material.op_bake_texture(req["params"])
+            if req.get("renameImage"):
+                # the packer finds each baked map by its file's name
+                bpy.data.images[r["image"]].name = os.path.basename(req["params"]["filepath"])
+            rows.append({"type": req["type"], "ok": True, "file": r.get("savedTo"), "signature": r.get("savedSignature"),
+                         "seconds": round(__import__("time").time() - _t0, 2), "idlePieces": r.get("idlePieces"),
+                         "warnings": r.get("warnings"), "islandCoverage": r.get("islandCoverage"),
+                         "normalCheck": r.get("normalCheck"), "blobFix": r.get("blobFix"), "coverage": r.get("coverage")})
+        except Exception as exc:
+            rows.append({"type": req["type"], "ok": False, "error": str(exc)[:600]})
+        if batch:
+            rows[-1]["object"] = st["object"]
+        st_rows.append(rows[-1])
+        _dump(False)
+    if st.get("orm"):
+        try:
+            r = ops_image.op_channel_pack_image(st["orm"])
+            out_sets[-1]["orm"] = {"ok": True, "file": r.get("file"), "readBack": r.get("readBack")}
+        except Exception as exc:
+            out_sets[-1]["orm"] = {"ok": False, "error": str(exc)[:600]}
+_dump(True)
 '''
 
 
@@ -673,7 +722,6 @@ def _build_match(plan):
 
 
 def _drop_match(temps, hidden):
-    from .ops_common import remove_objects                     # noqa: PLC0415
     meshes = [o.data for o in temps]
     present = set(bpy.data.objects.keys())
     remove_objects([o for o in temps if o.name in present])
@@ -713,11 +761,11 @@ def _sweep_bake_set_folders():
     return gone
 
 
-def _take_slot(label, wait_s):
+def _take_slot(label, wait_s, series=None):
     """(slot id or None, seconds waited, the jobs holding every slot). With wait_s, queue for a slot that long - never
     past the caller's deadline less a margin, so the reply still reaches the caller."""
     started = time.time()
-    sid, held = childproc.acquire("blender bake", label)
+    sid, held = childproc.acquire("blender bake", label, series=series)
     if sid is not None or not wait_s:
         return sid, 0.0, held
     end = started + wait_s
@@ -726,7 +774,7 @@ def _take_slot(label, wait_s):
         end = min(end, dl - 20.0)
     while sid is None and time.time() < end:
         time.sleep(min(1.0, max(0.05, end - time.time())))
-        sid, held = childproc.acquire("blender bake", label)
+        sid, held = childproc.acquire("blender bake", label, series=series)
     return sid, time.time() - started, held
 
 
@@ -743,16 +791,33 @@ def _parse_wait(params, tail):
     return float(raw)
 
 
+def _parse_series(params, tail):
+    """series {index, total}: this start is job `index` of `total` in a queue the caller runs. Kept on the heavy-job slot,
+    so a caller refused the slot reads how many more jobs follow (childproc.holder_rows queuedAfter)."""
+    raw = params.get("series")
+    if raw is None:
+        return None
+    ok = (isinstance(raw, dict) and set(raw) == {"index", "total"}
+          and all(isinstance(raw[k], int) and not isinstance(raw[k], bool) for k in raw)
+          and 1 <= raw["index"] <= raw["total"] <= 100000)
+    if not ok:
+        raise MifOpError("series is {index, total}: this start is job index (from 1) of total in your queue, got %r. %s"
+                         % (raw, tail))
+    return {"index": raw["index"], "total": raw["total"]}
+
+
 def _bake_set_status(job_id):
     job = _JOBS.get(job_id)
     if job is None:
-        return {"unknownJob": True, "jobId": job_id, "knownJobs": sorted(_JOBS),
+        return {"ok": False, "unknownJob": True, "jobId": job_id, "knownJobs": sorted(_JOBS),
                 "error": "no bake-set job '%s' in this Blender (never started here, or Blender restarted)" % job_id}
     code = job["popen"].poll()
     try:
         res = json.load(open(job["out"], encoding="utf-8"))
     except (OSError, ValueError):
         res = {"rows": [], "done": False}
+    if job.get("sets") is not None:
+        return _bake_sets_status(job_id, job, code, res)
     rows = res.get("rows") or []
     # mapsDone COUNTS THE MAPS THAT BAKED (FOUND 2026-11-18): it counted rows, so five failed maps read 5/5
     failed = [r for r in rows if not r.get("ok")]
@@ -767,7 +832,11 @@ def _bake_set_status(job_id):
         fh = job.pop("logHandle", None)
         if fh is not None:
             fh.close()
-        out["complete"] = bool(res.get("done")) and code == 0 and all(r.get("ok") for r in res.get("rows") or [])
+        # A FAILED ORM PACK IS NOT COMPLETE (audit blender#24): the child catches its error into orm {ok: false}, and
+        # complete read the maps alone
+        orm_failed = bool(job.get("ormAsked")) and not (res.get("orm") or {}).get("ok")
+        out["complete"] = (bool(res.get("done")) and code == 0 and all(r.get("ok") for r in res.get("rows") or [])
+                           and not orm_failed)
         if out["complete"] and job.get("baked") is not None:
             # THE BAKED MATERIAL IS MADE HERE, in this Blender, on the first status call that sees the child finish -
             # the child baked a copy of the session and its materials die with it
@@ -777,7 +846,8 @@ def _bake_set_status(job_id):
                 try:
                     job["bakedResult"] = _wire_baked_material(job["baked"], job["files"],
                                                               (res.get("orm") or {}).get("file")
-                                                              if (res.get("orm") or {}).get("ok") else None)
+                                                              if (res.get("orm") or {}).get("ok") else None,
+                                                              reload=True)
                 except MifOpError as exc:
                     job["bakedResult"] = {"error": str(exc)}
             out["bakedMaterial"] = job["bakedResult"]
@@ -785,12 +855,103 @@ def _bake_set_status(job_id):
             msg = "the bake process ended (exit %s) with %d of %d maps done%s%s" % (
                 code, out["mapsDone"], len(job["types"]), "" if res.get("done") else " - read the log",
                 "".join("; %s failed: %s" % (r.get("type"), str(r.get("error") or "")[:300]) for r in failed))
-            out["error"] = msg
-            # A FAILED JOB IS ok:false, the status riding in the refusal's payload: it read ok:true with every map failed
-            exc = MifOpError(msg)
-            exc.payload = out
-            raise exc
+            if orm_failed:
+                msg += "; the ORM pack failed: %s" % str((res.get("orm") or {}).get("error") or "no ORM written")[:300]
+            # OUT OF MEMORY IS NAMED (1.5.6): the child's own log is read for it, since its error ("Error reading tiles
+            # from file") does not say so - with the free memory now and the other heavy Blenders by PID and size.
+            oom = childproc.memory_report(job.get("log"), skip=(os.getpid(), getattr(job["popen"], "pid", None)))
+            if oom is not None:
+                out["outOfMemory"] = oom
+                gb = 1024.0 ** 3
+                msg = ("OUT OF MEMORY - %s. %s free of %s now; other Blenders holding memory: %s. Stop one (or bake "
+                       "smaller, or fewer maps at once) and start the bake again. " % (
+                           oom["line"], "%.1f GB" % (oom["availableBytes"] / gb) if oom["availableBytes"] else "?",
+                           "%.1f GB" % (oom["totalBytes"] / gb) if oom["totalBytes"] else "?",
+                           ", ".join("pid %d %.1f GB" % (r["pid"], r["memoryBytes"] / gb)
+                                     for r in oom["otherHeavyBlenders"]) or "none over 1 GB")) + msg
+            # A FAILED JOB IS ok:false (it read ok:true with every map failed), RETURNED, NOT RAISED (1.5.6, found
+            # 2026-12-06): the raise made a queue driver that reads st.get('error') between jobs crash and leave its
+            # job marked running. Every status answers the same shape; only the start may refuse by raising.
+            out.update(ok=False, error=msg, failedMap=failed[0].get("type") if failed else None)
+            if job.get("baked") is not None and job.get("bakedResult") is None:
+                # A FAILED JOB HAS NO BAKED MATERIAL TO BUILD (audit blender#22, 2026-12-11): bakedResult stayed None, so
+                # open_file (ops_file._session_jobs) counted the job as still owing this session its material and
+                # refused every file switch until Blender restarted - after the caller had polled, as it told them to
+                job["bakedResult"] = {"built": False, "reason": "the bake did not complete - no material was made"}
+            if job.get("bakedResult") is not None:
+                out["bakedMaterial"] = job["bakedResult"]
     return out
+
+
+_BAKE_QUALITY = {
+    "background": (256, 1024, 16),
+    "gameplay": (512, 2048, 32),
+    "hero": (1024, 4096, 64),
+    "closeInspection": (None, None, 64),
+}
+
+
+def _quality_bake(params):
+    """Fit the actual target before the session copy. Undo the layout on a refused or failed start."""
+    from . import ops_uv as uv
+    profile = take(params, "quality", kind=str)
+    if profile not in _BAKE_QUALITY:
+        raise MifOpError("quality must be one of %s. NOTHING was baked." % ", ".join(_BAKE_QUALITY))
+    density, size, samples = _BAKE_QUALITY[profile]
+    if any(params.get(k) is not None for k in ("objects", "pieces", "match")):
+        raise MifOpError("quality repacks one object's UVs. Pass a single object. NOTHING was baked.")
+    screen = params.get("fromScreen")
+    if (screen is not None) != (density is None):
+        raise MifOpError("fromScreen {sizeCm, pixels} is required only for quality closeInspection. NOTHING was baked.")
+    width = take_int(params, "width", default=None)
+    height = take_int(params, "height", default=None)
+    samples = take_int(params, "samples", default=samples)
+    margin = take_int(params, "margin", default=None)
+    if width is not None and height is not None and width != height:
+        raise MifOpError("quality uses a square texture. NOTHING was baked.")
+    side = width if width is not None else height if height is not None else size
+    if (side is not None and not 1 <= side <= 8192) or not 1 <= samples <= 4096:
+        raise MifOpError("quality needs a side of 1-8192 and samples of 1-4096. NOTHING was baked.")
+    if margin is not None and (margin < 0 or margin * 4 >= (side or 8192)):
+        raise MifOpError("margin must be nonnegative and below a quarter of the side. NOTHING was baked.")
+    obj = get_object(take(params, "object", required=True, kind=str), want_mesh=True)
+    require_editable(obj, "repack")
+    if obj.data.users > 1:
+        raise MifOpError("quality would repack shared mesh data. Make the mesh single-user first. NOTHING was baked.")
+    layer = uv._uv_layer_name(obj, params, "baked")
+    call = {k: v for k, v in params.items() if k not in ("quality", "fromScreen")}
+    types = params.get("types")
+    normal = isinstance(types, list) and any(str(t).upper() == "NORMAL" for t in types)
+    if normal:
+        green = take(params, "greenChannel", default="OPENGL", kind=str).upper()
+        if green not in ("OPENGL", "DIRECTX"):
+            raise MifOpError("greenChannel must be OPENGL or DIRECTX. NOTHING was baked.")
+        call["greenChannel"] = green
+    target = {"fromScreen": screen} if screen is not None else {"target": density}
+    saved = uv._read_uvs(obj.data, layer)
+    try:
+        for px in ([side] if side is not None else [256, 512, 1024, 2048, 4096, 8192]):
+            pad = max(1, round(px / 128)) if margin is None else margin
+            if 4 * pad >= px:
+                continue
+            td = uv.op_uv_set_texel_density(dict(target, object=obj.name, uvLayer=layer, unit="PX_PER_M",
+                                                textureSize=px, ladder=[px], pack=True, margin=2 * pad / px))
+            if td["islandsWithoutArea"]:
+                raise MifOpError("quality needs UV and world area on every island. NOTHING was baked.")
+            if not td["packed"]["islandsOutside"]:
+                break
+            uv._write_uvs(obj.data, layer, saved)
+        else:
+            raise MifOpError("quality does not fit this tile with padding. Increase width or reduce density. "
+                             "NOTHING was baked.")
+        call.update(uvLayer=layer, width=px, height=px, samples=samples, margin=pad)
+        result = op_bake_texture_set(call)
+    except Exception:
+        uv._write_uvs(obj.data, layer, saved)
+        raise
+    result["quality"] = {"profile": profile, "density": td, "size": px, "samples": samples, "margin": pad,
+                         "greenChannel": call.get("greenChannel") if normal else None}
+    return result
 
 
 def op_bake_texture_set(params):
@@ -803,7 +964,8 @@ def op_bake_texture_set(params):
       folder (str), pattern (str)  where and how the files are named: {object} and {suffix} (default T_{object}_{suffix};
                                    suffixes BC, N, AO, R, M, E, ... ) - PNG, EXR for HEIGHT and POSITION
       width, height, samples, margin, uvLayer, source, extrusion, maxRayDistance, cage, greenChannel   once for every map,
-                                   as bake_texture takes them; include too, and aoAgainst for the AO map
+                                   as bake_texture takes them (one of width / height alone sets both - square maps,
+                                   said in sizeNote; neither is bake_texture's 512); include too, and aoAgainst for the AO map
                                    (SOURCES, the default with a source: every other geometry object hidden for it),
                                    litAgainst for the lit maps (COMBINED, DIFFUSE, GLOSSY, SHADOW: SOURCES, the default
                                    with a source, takes every other geometry object out of the light rays; SCENE keeps them)
@@ -818,13 +980,18 @@ def op_bake_texture_set(params):
                                    EMIT's Emission Strength from the sources, bakedMaterial.emission says how) -
                                    what export_material_textures and the send to Unreal carry; a procedural material is
                                    carried as nothing. Out of process it is made by the status call that sees the job
-                                   finish. assignBaked (bool) also puts it on the object. It reads the UV layer the bake
+                                   finish, or by the next save of this file once the job has ended (a save_pre
+                                   handler); a job never polled or saved leaves none. assignBaked (bool) also puts it on the object;
+                                   without it the material gets a fake user (fakeUser in the reply) so a save keeps it. It reads the UV layer the bake
                                    wrote: uvMap in the reply names it when that is not the render-active one.
       singleSlot (bool)            with assignBaked, default true: the object is left with ONE slot holding the baked
                                    material - every face moved to it, the other slots removed - because the bake already
                                    carries each old slot's look and a game export wants one slot. false keeps every slot
                                    (each holding the baked material) and the faces' slot indices. A mesh another object
                                    also uses keeps its slots (removing them would change that object too): singleSlotNote
+      assignLink (str)             with assignBaked: OBJECT puts the baked material on THIS object's slots only (each slot
+                                   linked to the object), so another object sharing the mesh keeps its own material;
+                                   DATA links every slot to the mesh. Default: each slot keeps the link it has
       computeBackend (str)         the job's device, the names render_still takes (CPU, OPTIX, CUDA, HIP, ONEAPI, METAL;
                                    NONE is Blender's own word for the CPU).
                                    Default: the CPU, as before. Checked before the session copy; a backend with no device
@@ -833,6 +1000,20 @@ def op_bake_texture_set(params):
                                    another job holds it: true waits up to 600 s, a number that long, never past the
                                    caller's deadline less 20 s; slotWait in the reply says how long. A pool worker takes
                                    the same slot - its bake is one more Blender's memory on the same machine.
+      objects [names]              (1.5.6) 2-64 objects in ONE job: each planned and checked as a one-object call, one
+                                   slot, one session copy, one child baking the sets in turn; each keeps its own files
+                                   (pattern needs {object}) and baked material ({object} in bakedMaterial). A refused
+                                   object is listed in refused and the rest bake; the status answers a row per object.
+                                   Not with object, match, pieces or explode, nor outOfProcess false.
+      series {index, total}        this start is job index of total in a queue you run: kept on the slot, so a caller
+                                   refused it reads slotHolders[].queuedAfter (how many more jobs follow) and
+                                   runningSeconds. A refused bake within SMALL_BAKE_SIDE (1024) px square, at most 2 maps
+                                   and no high poly is told to bake in process (outOfProcess false) instead of waiting.
+    quality (background, gameplay, hero, closeInspection) repacks one mesh's UV layer at target density.
+    closeInspection requires fromScreen {sizeCm, pixels}. Explicit square size, samples and margin override defaults.
+    allowOverlap (bool, default false): a bake onto a UV layer whose islands share UV area is refused naming the pairs
+                                   (each island by its lowest face); true bakes anyway - mirrored halves stacked on
+                                   purpose - and the reply's uvOverlap warns.
     BASE_COLOR is the albedo: a DIFFUSE bake is the diffuse color pass, base color x (1 - metallic), so a worn metal's
     bare edges come out black in it - bake BASE_COLOR for a metal.
     coverage (2026-12-02): BLENDER (default) or TEXEL_CENTRE, passed to every map's bake_texture - 5.3.0 bakes one ring
@@ -851,6 +1032,12 @@ def op_bake_texture_set(params):
         if extra:
             raise MifOpError("jobId asks a job's status and takes nothing else (got %s). %s" % (extra, tail))
         return _bake_set_status(take(params, "jobId", kind=str))
+    if params.get("quality") is not None:
+        return _quality_bake(params)
+    if params.get("fromScreen") is not None:
+        raise MifOpError("fromScreen requires quality closeInspection. NOTHING was baked.")
+    if params.get("objects") is not None:
+        return _bake_set_objects(params, tail)
     from .ops_material import _BAKE_TYPES                      # noqa: PLC0415
     obj = get_object(take(params, "object", required=True, kind=str), want_mesh=True)
     types = params.get("types")
@@ -967,11 +1154,13 @@ def op_bake_texture_set(params):
     shared = {k: params[k] for k in ("width", "height", "samples", "margin", "uvLayer", "source", "extrusion",
                                      "maxRayDistance", "cage", "include", "pieces", "explode", "coverage")
               if params.get(k) is not None}
+    size_note = _square_size(shared)
+    overlap = _overlap_guard(params, obj, tail)
     if match_plan is not None:
         shared.pop("source", None)
-    if params.get("aoAgainst") is not None and ("AO" not in types or not (shared.get("source") or pieces_in or match)):
-        raise MifOpError("aoAgainst chooses what the AO map's rays may hit in a high-to-low bake - pass AO in types and "
-                         "a source. %s" % tail)
+    # a one-object AO map takes aoAgainst SCENE too (1.5.6, spec L11244), as bake_texture does
+    if params.get("aoAgainst") is not None and "AO" not in types:
+        raise MifOpError("aoAgainst chooses what the AO map's rays may hit - pass AO in types. %s" % tail)
     lit_types = [t for t in types if t in ("COMBINED", "DIFFUSE", "GLOSSY", "TRANSMISSION", "SHADOW")]
     if params.get("litAgainst") is not None and (not lit_types or not (shared.get("source") or pieces_in or match)):
         raise MifOpError("litAgainst chooses what a lit map's light rays may hit in a high-to-low bake - pass COMBINED, "
@@ -1015,17 +1204,25 @@ def op_bake_texture_set(params):
                "filepath": os.path.join(folder, pattern.replace("{object}", obj.name).replace("{suffix}", "ORM") + ".png"),
                "_load": {c: files[t] for c, t in (("R", "AO"), ("G", "ROUGHNESS"), ("B", "METALLIC")) if t in files}}
         check_output_path(orm["filepath"], orm["filepath"], "baked")
+    _distinct_files(dict({b["type"]: b["params"]["filepath"] for b in bakes},
+                         **({"ORM": orm["filepath"]} if orm else {})), pattern, tail)
     # READ BEFORE THE CHILD STARTS: memoryLimitGB was read after Popen, so a malformed one refused with a second
     # Blender already baking and holding the child slot, and nothing told the caller its jobId
     mem = take_float(params, "memoryLimitGB", default=None)
     mem_bytes = None if mem is None else childproc.memory_limit_bytes(mem)
     wait_s = _parse_wait(params, tail)
+    series = _parse_series(params, tail)
     oop = take_bool(params, "outOfProcess", default=True)
     if wait_s and not oop:
         raise MifOpError("wait queues for the out-of-process job's slot; outOfProcess false bakes here, now. %s" % tail)
     if backend is not None:
         for b in bakes:
             b["params"]["device"] = "GPU" if backend != "NONE" else "CPU"
+    if _PLANNING:
+        # objects [...]: this object's set, planned and checked exactly as one bake is, and nothing started
+        return {"obj": obj, "types": types, "bakes": bakes, "orm": orm, "baked": baked, "backend": backend,
+                "memBytes": mem_bytes, "wait": wait_s, "series": series, "sizeNote": size_note, "overlap": overlap,
+                "targetShading": target_shading}
     if not take_bool(params, "outOfProcess", default=True):
         from .ops_image import op_channel_pack_image           # noqa: PLC0415
         from .ops_material import op_bake_texture              # noqa: PLC0415
@@ -1084,6 +1281,10 @@ def op_bake_texture_set(params):
             orm_r = {"ok": True, "file": orm_r.get("file"), "readBack": orm_r.get("readBack")}
         out = {"object": obj.name, "outOfProcess": False, "maps": rows, "orm": orm_r, "complete": True,
                "seconds": round(time.time() - t_all, 2), "progressFile": prog_path, "match": match_rep}
+        if size_note:
+            out["sizeNote"] = size_note
+        if overlap:
+            out["uvOverlap"] = overlap
         if baked is not None:
             out["bakedMaterial"] = _wire_baked_material(baked, {r["type"]: r["file"] for r in rows},
                                                         (orm_r or {}).get("file"))
@@ -1096,12 +1297,22 @@ def op_bake_texture_set(params):
     # sessions. Now the slot comes first (queued for with wait), every refusal after the folder is made removes it, and
     # each start sweeps the folders whose owner Blender has gone.
     _sweep_bake_set_folders()
-    sid, waited, held = _take_slot(obj.name, wait_s)
+    sid, waited, held = _take_slot(obj.name, wait_s, series)
     if sid is None:
-        raise MifOpError(childproc.busy_message("bake_texture_set", held) + (
+        px = int(shared.get("width") or 512) * int(shared.get("height") or 512)
+        small = px <= SMALL_BAKE_PIXELS and len(types) <= SMALL_BAKE_MAPS and not shared.get("source")
+        exc = MifOpError(childproc.busy_message("bake_texture_set", held) + (
             " Waited %.0f s for it." % waited if waited else " Pass wait true (or a number of seconds) to queue for the "
-            "slot inside this call.") + " outOfProcess false bakes here, now, outside the limit - it holds this Blender "
-            "for the whole bake, beside the job holding the slot, which is what the limit is there to stop. " + tail)
+            "slot inside this call.") + (
+            # A SMALL BAKE IS NAMED AS ONE (1.5.6): a 512 px single-map bake of one quad took ~2 s in process (2026-12-06)
+            " This bake is small (%d x %d px, %d map(s), no high poly - within %d px and %d maps): outOfProcess false "
+            "bakes it here in seconds, which costs less than waiting for the slot. " % (
+                int(shared.get("width") or 512), int(shared.get("height") or 512), len(types), SMALL_BAKE_SIDE,
+                SMALL_BAKE_MAPS) if small else
+            " outOfProcess false bakes here, now, outside the limit - it holds this Blender for the whole bake, beside "
+            "the job holding the slot, which is what the limit is there to stop. ") + tail)
+        exc.payload = {"slotHolders": childproc.holder_rows(held), "smallBake": small}
+        raise exc
     stamp = "%s_%d" % (time.strftime("%Y%m%d_%H%M%S"), os.getpid())
     root = os.path.join(tempfile.gettempdir(), "MifBridge", "bake_set")
     n_ = 1
@@ -1114,6 +1325,10 @@ def op_bake_texture_set(params):
                                   match_plan)
         if target_shading is not None:
             started["targetShading"] = target_shading
+        if size_note:
+            started["sizeNote"] = size_note
+        if overlap:
+            started["uvOverlap"] = overlap
         return started
     except BaseException:
         childproc.release(sid)
@@ -1121,9 +1336,11 @@ def op_bake_texture_set(params):
         raise
 
 
-def _start_bake_job(work, stamp, sid, obj, types, bakes, orm, backend, baked, mem_bytes, waited, tail, match_plan=None):
+def _start_bake_job(work, stamp, sid, obj, types, bakes, orm, backend, baked, mem_bytes, waited, tail, match_plan=None,
+                    sets=None):
     """Write the session copy and the job into `work` and start the child on slot `sid` - the caller frees the slot and
-    removes the folder when this raises."""
+    removes the folder when this raises. `sets` (objects [...]): the planned sets, one per object, baked by one child
+    from one session copy; obj, types, bakes, orm and baked are then unused."""
     os.makedirs(work, exist_ok=True)
     blend = os.path.join(work, "session.blend")
     # a LOOSE_PARTS match's temporary parts exist for the copy only: made, saved with it, and removed here
@@ -1146,23 +1363,26 @@ def _start_bake_job(work, stamp, sid, obj, types, bakes, orm, backend, baked, me
     if late is not None:
         raise MifOpError("the caller stopped waiting %.1f s ago, while the session copy was being written - no bake was "
                          "started, and the copy was deleted. %s" % (late, tail))
-    if orm is not None:
-        # the child loads the baked maps by path before packing
-        load = orm.pop("_load")
-        orm["channels"] = {c: ({"image": os.path.basename(load[c]), "channel": "R"} if c in load else v)
-                           for c, v in orm["channels"].items()}
-    spec = {"bakes": bakes, "orm": orm, "computeBackend": backend}
+    for set_orm, set_bakes in ([(p["orm"], p["bakes"]) for p in sets] if sets is not None else [(orm, bakes)]):
+        if set_orm is not None:
+            # the child loads the baked maps by path before packing, each map renamed to its file's name
+            load = set_orm.pop("_load")
+            set_orm["channels"] = {c: ({"image": os.path.basename(load[c]), "channel": "R"} if c in load else v)
+                                   for c, v in set_orm["channels"].items()}
+            for b in set_bakes:
+                b["renameImage"] = True
+    if sets is not None:
+        spec = {"sets": [{"object": p["obj"].name, "bakes": p["bakes"], "orm": p["orm"]} for p in sets],
+                "computeBackend": backend}
+    else:
+        spec = {"bakes": bakes, "orm": orm, "computeBackend": backend}
+    spec["projectRoot"] = os.path.dirname(bpy.data.filepath) if bpy.data.filepath else None
     spec_path, out_path = os.path.join(work, "spec.json"), os.path.join(work, "result.json")
     json.dump(spec, open(spec_path, "w", encoding="utf-8"))
     addon = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     script = os.path.join(work, "job.py")
     body = (_JOB_SCRIPT.replace("@@ADDON@@", repr(addon)).replace("@@SPEC@@", repr(spec_path))
             .replace("@@OUT@@", repr(out_path)))
-    if orm is not None:
-        # each baked map is renamed to its file's name in the child, so the packer finds it by that name
-        body = body.replace('rows.append({"type": req["type"], "ok": True,',
-                            'bpy.data.images[r["image"]].name = __import__("os").path.basename(req["params"]["filepath"])'
-                            '\n        rows.append({"type": req["type"], "ok": True,')
     open(script, "w", encoding="utf-8").write(body)
     exe = bpy.app.binary_path
     log_path = os.path.join(work, "bake.log")
@@ -1175,8 +1395,10 @@ def _start_bake_job(work, stamp, sid, obj, types, bakes, orm, backend, baked, me
         raise MifOpError("could not start %s (%s). %s" % (exe, exc, tail))
     watch = childproc.watch(popen, sid, mem_bytes, "blender bake")
     job_id = "bakeset_%s" % stamp
+    if sets is not None:
+        return _start_bake_sets_reply(job_id, popen, watch, log_fh, log_path, out_path, blend, snapped, waited, sets)
     _JOBS[job_id] = {"popen": popen, "watch": watch, "logHandle": log_fh, "log": log_path, "out": out_path,
-                     "types": types, "started": time.time(), "baked": baked,
+                     "types": types, "started": time.time(), "baked": baked, "ormAsked": bool(orm),
                      "files": {b["type"]: b["params"]["filepath"] for b in bakes}}
     dl = caller_deadline()
     return {"jobId": job_id, "object": obj.name, "outOfProcess": True, "pid": popen.pid, "maps": types,
@@ -1190,10 +1412,214 @@ def _start_bake_job(work, stamp, sid, obj, types, bakes, orm, backend, baked, me
                          "secondsToSpare": round(dl - snapped, 1) if dl is not None else None,
                          "note": "the job bakes this session as it was at 'at'; a later change is not in it. A start "
                                  "that reaches Blender after its caller's deadline is refused and starts nothing."},
-            "bakedMaterial": ({"name": baked["name"], "pending": "made by the status call that sees the job finish"}
-                              if baked is not None else None),
+            "bakedMaterial": ({"name": baked["name"], "pending": _BAKED_PENDING} if baked is not None else None),
             "slotWait": {"waitedSeconds": round(waited, 1)} if waited else None, "match": match_rep,
-            "note": "baking in a second Blender from a copy of this session; poll bake_texture_set {jobId}"}
+            "note": "baking in a second Blender from a copy of this session; poll bake_texture_set {jobId}" + (
+                ". The baked material '%s' is built by the poll that sees the job finish (or by the next save of this "
+                "file once it has): a job never polled or saved leaves none" % baked["name"] if baked is not None
+                else "")}
+
+
+# ONE JOB FOR MANY OBJECTS (1.5.6, spec L12982, found 2026-12-06): 111 one-object jobs on a 77 MB scene each wrote a full
+# session copy and started a Blender, while the bake itself took 4-8 s of each job's 10-60 s. objects [...] plans each
+# object's set exactly as a one-object call does (every check, each its own files and baked material), then takes the
+# slot once, writes one session copy and starts one child that bakes the sets in turn; the status answers a row per object.
+_BTS_OBJECTS_MAX = 64
+_BTS_OBJECTS_REFUSED = ("object", "match", "pieces", "explode")
+
+
+def _bake_set_objects(params, tail):
+    names = params.get("objects")
+    if not isinstance(names, list) or not 2 <= len(names) <= _BTS_OBJECTS_MAX \
+            or not all(isinstance(n, str) and n for n in names):
+        raise MifOpError("objects is a list of 2-%d object names (one object: pass object), got %r. %s"
+                         % (_BTS_OBJECTS_MAX, names, tail))
+    if len(set(names)) != len(names):
+        raise MifOpError("objects names %s more than once. %s"
+                         % (sorted({n for n in names if names.count(n) > 1}), tail))
+    clash = [k for k in _BTS_OBJECTS_REFUSED if params.get(k) is not None]
+    if clash:
+        raise MifOpError("objects bakes each object's own set; %s %s one object's pairing - call once per object for "
+                         "it. %s" % (" and ".join(clash), "set" if len(clash) > 1 else "sets", tail))
+    if params.get("outOfProcess") is False:
+        raise MifOpError("objects runs one out-of-process job for all of them - the point is one session copy; to bake "
+                         "here, call once per object with outOfProcess false. %s" % tail)
+    plans, failed = [], []
+    _PLANNING.append(True)
+    try:
+        for n in names:
+            try:
+                plans.append(op_bake_texture_set(dict(params, object=n, objects=None)))
+            except MifOpError as exc:
+                failed.append({"object": n, "error": str(exc)})
+    finally:
+        _PLANNING.pop()
+    if not plans:
+        raise MifOpError("every object was refused: %s. %s"
+                         % ("; ".join("%s: %s" % (f["object"], f["error"].replace(tail, "").strip()) for f in failed),
+                            tail))
+    paths = [b["params"]["filepath"] for p in plans for b in p["bakes"]] + \
+        [p["orm"]["filepath"] for p in plans if p["orm"] is not None]
+    twice = sorted({x for x in paths if paths.count(x) > 1})
+    if twice:
+        raise MifOpError("two objects would write the same file (%s) - pattern needs {object} so each object keeps its "
+                         "own maps. %s" % (", ".join(twice[:4]), tail))
+    mats = [p["baked"]["name"] for p in plans if p["baked"] is not None]
+    twice = sorted({m for m in mats if mats.count(m) > 1})
+    if twice:
+        raise MifOpError("two objects would build one baked material %s - each object keeps its own: put {object} in "
+                         "bakedMaterial (e.g. 'M_{object}_Baked'). %s" % (twice, tail))
+    first = plans[0]
+    _sweep_bake_set_folders()
+    label = "%d objects: %s" % (len(plans), ", ".join(p["obj"].name for p in plans[:3]) + (", ..." if len(plans) > 3
+                                                                                          else ""))
+    sid, waited, held = _take_slot(label, first["wait"], first["series"])
+    if sid is None:
+        raise MifOpError(childproc.busy_message("bake_texture_set", held) + (
+            " Waited %.0f s for it." % waited if waited else " Pass wait true (or a number of seconds) to queue for the "
+            "slot inside this call.") + " " + tail)
+    stamp = "%s_%d" % (time.strftime("%Y%m%d_%H%M%S"), os.getpid())
+    root = os.path.join(tempfile.gettempdir(), "MifBridge", "bake_set")
+    n_ = 1
+    while os.path.exists(os.path.join(root, stamp)):
+        n_ += 1
+        stamp = "%s_%d_%d" % (time.strftime("%Y%m%d_%H%M%S"), os.getpid(), n_)
+    work = os.path.join(root, stamp)
+    try:
+        started = _start_bake_job(work, stamp, sid, first["obj"], None, None, None, first["backend"], None,
+                                  first["memBytes"], waited, tail, sets=plans)
+    except BaseException:
+        childproc.release(sid)
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    if failed:
+        started["refused"] = failed
+        started["refusedNote"] = ("%d object(s) were refused before the job started and are not in it; the rest bake"
+                                  % len(failed))
+    return started
+
+
+def _start_bake_sets_reply(job_id, popen, watch, log_fh, log_path, out_path, blend, snapped, waited, sets):
+    """The objects [...] job's _JOBS entry and its start reply: a row per object."""
+    rows, kept = [], []
+    for p in sets:
+        files = {b["type"]: b["params"]["filepath"] for b in p["bakes"]}
+        kept.append({"object": p["obj"].name, "types": p["types"], "baked": p["baked"], "files": files,
+                     "ormPath": p["orm"]["filepath"] if p["orm"] else None})
+        row = {"object": p["obj"].name, "maps": p["types"], "files": files,
+               "orm": p["orm"]["filepath"] if p["orm"] else None,
+               "bakedMaterial": ({"name": p["baked"]["name"], "pending": _BAKED_PENDING}
+                                 if p["baked"] is not None else None)}
+        for key, val in (("sizeNote", p["sizeNote"]), ("uvOverlap", p["overlap"]), ("targetShading", p["targetShading"])):
+            if val:
+                row[key] = val
+        rows.append(row)
+    _JOBS[job_id] = {"popen": popen, "watch": watch, "logHandle": log_fh, "log": log_path, "out": out_path,
+                     "types": [t for p in sets for t in p["types"]], "started": time.time(), "sets": kept,
+                     # the save finisher builds a pending baked material: one marker for the whole batch
+                     "baked": {"batch": True} if any(k["baked"] is not None for k in kept) else None, "files": {}}
+    return {"jobId": job_id, "outOfProcess": True, "pid": popen.pid, "objects": rows, "objectCount": len(rows),
+            "mapsExpected": sum(len(p["types"]) for p in sets), "sessionCopy": blend, "sessionCopies": 1, "log": log_path,
+            "snapshot": {"takenBeforeReply": True,
+                         "at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(snapped)),
+                         "note": "the job bakes this session as it was at 'at'; a later change is not in it"},
+            "slotWait": {"waitedSeconds": round(waited, 1)} if waited else None,
+            "note": "one job, one session copy, %d objects baked in turn in a second Blender; poll bake_texture_set "
+                    "{jobId} for a row per object" % len(rows)}
+
+
+def _bake_sets_status(job_id, job, code, res):
+    """An objects [...] job's status: a row per object, each object's baked material built once its own set is done and
+    the job has ended. Answers ok:false, never raises, when any object's set did not finish."""
+    by_obj = {r.get("object"): r for r in (res.get("sets") or [])}
+    rows, built_now = [], False
+    for st in job["sets"]:
+        got = by_obj.get(st["object"]) or {"rows": [], "orm": None}
+        maps = got.get("rows") or []
+        failed = [m for m in maps if not m.get("ok")]
+        orm_ok = st["ormPath"] is None or bool((got.get("orm") or {}).get("ok"))
+        row = {"object": st["object"], "mapsExpected": len(st["types"]), "mapsDone": len(maps) - len(failed),
+               "mapsFailed": [m.get("type") for m in failed], "maps": maps, "orm": got.get("orm"),
+               "complete": len(maps) == len(st["types"]) and not failed and orm_ok}
+        if code is not None and row["complete"] and st["baked"] is not None:
+            if st.get("bakedResult") is None:
+                if not built_now:
+                    from . import ops_undo                     # noqa: PLC0415
+                    ops_undo.poll_writes("bake_texture_set")  # this poll writes: it keeps its undo step
+                    built_now = True
+                try:
+                    st["bakedResult"] = _wire_baked_material(st["baked"], st["files"], (got.get("orm") or {}).get("file")
+                                                             if (got.get("orm") or {}).get("ok") else None, reload=True)
+                except MifOpError as exc:
+                    st["bakedResult"] = {"error": str(exc)}
+            row["bakedMaterial"] = st["bakedResult"]
+        rows.append(row)
+    out = {"ok": True, "jobId": job_id, "running": code is None, "exitCode": code, "objects": rows,
+           "objectCount": len(rows), "objectsComplete": sum(1 for r in rows if r["complete"]),
+           "mapsExpected": sum(r["mapsExpected"] for r in rows), "mapsDone": sum(r["mapsDone"] for r in rows),
+           "elapsedSeconds": round(time.time() - job["started"], 1), "log": job["log"],
+           "computeUsed": res.get("computeUsed")}
+    if job.get("watch") is not None:
+        out["job"] = job["watch"].report()
+    if code is not None:
+        fh = job.pop("logHandle", None)
+        if fh is not None:
+            fh.close()
+        if job.get("baked") is not None:
+            job["bakedResult"] = {"objects": [r["object"] for r in rows if r.get("bakedMaterial") is not None]}
+        out["complete"] = bool(res.get("done")) and code == 0 and all(r["complete"] for r in rows)
+        if not out["complete"]:
+            short = [r["object"] for r in rows if not r["complete"]]
+            msg = "the bake process ended (exit %s) with %d of %d objects complete%s; not complete: %s" % (
+                code, out["objectsComplete"], len(rows), "" if res.get("done") else " - read the log", ", ".join(short))
+            oom = childproc.memory_report(job.get("log"), skip=(os.getpid(), getattr(job["popen"], "pid", None)))
+            if oom is not None:
+                out["outOfMemory"] = oom
+                msg = "OUT OF MEMORY - %s. Bake fewer objects in one job, or smaller maps. " % oom["line"] + msg
+            out.update(ok=False, error=msg, incompleteObjects=short)
+    return out
+
+
+# THE BAKED MATERIAL IS BUILT BY A POLL, OR BY A SAVE (1.5.6, spec L12944, found 2026-12-05): a job started and never
+# polled left no material, and the start reply said only "pending". The start reply now says who builds it, and a save
+# of this file finishes every job whose Blender has ended first, so a save after the bake keeps the material.
+_BAKED_PENDING = ("made by the status call that sees the job finish, or by the next save of this file once the job has "
+                  "ended")
+
+
+def _finish_bake_sets_before_save(*_args):
+    """save_pre: every bake_texture_set job with a baked material still to build whose Blender has ended gets the
+    status call that builds it. Never raises: a save must not fail because a job could not be read. Returns the job
+    ids finished (for the tests)."""
+    done = []
+    for jid, job in list(_JOBS.items()):
+        if job.get("baked") is None or job.get("bakedResult") is not None:
+            continue
+        try:
+            if job["popen"].poll() is None:
+                continue
+            _bake_set_status(jid)
+        except Exception:                                       # noqa: BLE001 - the status rides in a refusal too
+            pass
+        if job.get("bakedResult") is not None:
+            done.append(jid)
+    return done
+
+
+# ops_scene._install_run_python_reset's shape and reasons: at import, persistent, replaced by name, guarded for the stub.
+def _install_save_finisher():
+    handlers = getattr(getattr(bpy, "app", None), "handlers", None)
+    if handlers is None or not hasattr(handlers, "save_pre"):
+        return False
+    for h in [h for h in handlers.save_pre if getattr(h, "__name__", "") == "_finish_bake_sets_before_save"]:
+        handlers.save_pre.remove(h)
+    persistent = getattr(handlers, "persistent", None)
+    handlers.save_pre.append(persistent(_finish_bake_sets_before_save) if persistent
+                             else _finish_bake_sets_before_save)
+    return True
+
+
+_install_save_finisher()
 
 
 # THE BAKED MATERIAL (1.4, 2026-10-30). A procedural look - set_material_properties' weathering, a noise in the
@@ -1288,9 +1714,67 @@ def _restore_emission(held):
             sock.default_value = value
 
 
+# ONE MESH, TWO OBJECTS, TWO BAKES (2026-12-11, spec L12799: two vehicles sharing one mesh each needed their own baked
+# material, and assignBaked put the material in every slot of the mesh, so both got it).
+_ASSIGN_LINKS = ("OBJECT", "DATA")
+
+
+def _square_size(shared):
+    """A size given on one side only is the other side's too (1.5.6, spec L13140, found 2026-12-06): width 1024 alone
+    baked 1024 x 512 maps with no note, because each map's bake_texture defaults height to 512 on its own. Writes the
+    missing side into shared and returns the note the reply carries, or None when both or neither were given."""
+    w, h = shared.get("width"), shared.get("height")
+    if (w is None) == (h is None):
+        return None
+    given, other = ("width", "height") if w is not None else ("height", "width")
+    shared[other] = shared[given]
+    return "%s follows %s: %s x %s maps (pass %s to bake another shape)" % (other, given, shared["width"],
+                                                                            shared["height"], other)
+
+
+def _overlap_guard(params, obj, tail):
+    """Refuse a bake onto a UV layer whose islands share UV area, naming the pairs; with allowOverlap true, a warning.
+
+    FOUND 2026-12-06 on mirrored door leaves: a rim's island lay over the outer face's edge column in the bake layer, so
+    the bake wrote the rim's colour over 24 mm of the visible face on 16 of 32 leaves. Every map came back complete with
+    islandsEmpty 0 - nothing said two faces shared texels, though uv_info measures it. Mirrored halves stacked on purpose
+    are the case allowOverlap is for: both bake into the same texels, the last one written wins."""
+    allow = take_bool(params, "allowOverlap", default=False)
+    me = getattr(obj, "data", None)
+    layers = getattr(me, "uv_layers", None)
+    if not layers:
+        return None
+    lay = params.get("uvLayer") or (layers.active.name if layers.active else None)
+    if not isinstance(lay, str) or layers.get(lay) is None:
+        return None
+    from .ops_mesh import _layer_overlaps                      # noqa: PLC0415
+    ov = _layer_overlaps(me, lay, want_pairs=True)
+    if not ov["shared"]:
+        return None
+    named = ", ".join("faces %d / %d" % (a, b) for a, b in ov["pairs"][:10])
+    more = " and %d more" % (ov["shared"] - 10) if ov["shared"] > 10 else ""
+    if not allow:
+        raise MifOpError("the bake's UV layer '%s' of '%s' has %d island pair%s sharing UV area (each island named by "
+                         "its lowest face): %s%s - a bake writes both into the same texels, so one face shows the "
+                         "other's colour. Separate them (bl_uv_pack, or bl_uv_unwrap on a bake layer), or pass "
+                         "allowOverlap true for islands stacked on purpose (mirrored halves). %s"
+                         % (lay, obj.name, ov["shared"], "" if ov["shared"] == 1 else "s", named, more, tail))
+    return {"uvLayer": lay, "pairs": ov["shared"], "named": ov["pairs"][:10],
+            "warning": "allowOverlap: %d island pair%s share texels in '%s' (%s%s); the last face baked wins there"
+                       % (ov["shared"], "" if ov["shared"] == 1 else "s", lay, named, more)}
+
+
 def _baked_plan(params, obj, types, tail):
     name = take(params, "bakedMaterial", default=None, kind=str)
     assign = take_bool(params, "assignBaked", default=False)
+    link = params.get("assignLink")
+    if link is not None:
+        link = str(link).upper()
+        if link not in _ASSIGN_LINKS:
+            raise MifOpError("assignLink is OBJECT (this object's slots only) or DATA (the mesh's, shared by every object "
+                             "using it), got %r. %s" % (params.get("assignLink"), tail))
+        if not assign:
+            raise MifOpError("assignLink says where assignBaked puts the material - pass assignBaked true too. %s" % tail)
     single = take_bool(params, "singleSlot") if params.get("singleSlot") is not None else None
     if single is not None and not assign:
         raise MifOpError("singleSlot says how assignBaked leaves the object's slots - pass assignBaked true too. %s"
@@ -1299,7 +1783,7 @@ def _baked_plan(params, obj, types, tail):
         if assign:
             raise MifOpError("assignBaked puts the baked material on the object - pass bakedMaterial too. %s" % tail)
         return None
-    name = name.strip()
+    name = name.strip().replace("{object}", obj.name)        # {object}: one name per object in objects [...]
     if not name:
         raise MifOpError("bakedMaterial is the new material's name, got an empty one. %s" % tail)
     if bpy.data.materials.get(name) is not None:
@@ -1315,10 +1799,28 @@ def _baked_plan(params, obj, types, tail):
     baked_on = params.get("uvLayer") or (obj.data.uv_layers.active.name if obj.data.uv_layers.active else None)
     render_on = next((u.name for u in obj.data.uv_layers if u.active_render), None)
     return {"name": name, "object": obj.name, "assign": assign, "single": single is not False, "green": green,
-            "uvMap": baked_on if baked_on != render_on else None}
+            "uvMap": baked_on if baked_on != render_on else None, "link": link,
+            # WHICH object, not only its name (audit blender#5): an out-of-process bake assigns on a later poll, and an
+            # object made under the same name meanwhile had its slots and face indices overwritten
+            "objectUid": getattr(obj, "session_uid", None)}
 
 
-def _wire_orm(mat, orm_file, plan):
+def _distinct_files(files, pattern, tail):
+    """Refuse when two maps of one bake would be written to the same file (audit blender#25, 2026-12-11).
+
+    `files` is {map type: path}. A caller's pattern without {suffix} named every map alike, so each bake overwrote the
+    last and the material wired one file as all its maps - and the reply listed them as separate, verified files."""
+    seen = {}
+    for t, fp in files.items():
+        seen.setdefault(os.path.normcase(os.path.abspath(fp)), []).append(t)
+    clash = [ts for ts in seen.values() if len(ts) > 1]
+    if clash:
+        raise MifOpError("pattern '%s' gives %s the same file, so each would overwrite the last - put {suffix} in the "
+                         "pattern (the default is T_{object}_{suffix}). NOTHING was baked. %s"
+                         % (pattern, " and ".join(", ".join(ts) for ts in clash), tail))
+
+
+def _wire_orm(mat, orm_file, plan, reload=False):
     """The ORM's G and B into Roughness and Metallic through a Separate Color node, and R, the occlusion, into the glTF
     occlusion slot (a Principled BSDF has no AO input). The image is loaded once, as data."""
     from .ops_material import _principled_of               # noqa: PLC0415
@@ -1329,6 +1831,8 @@ def _wire_orm(mat, orm_file, plan):
                os.path.normcase(os.path.abspath(bpy.path.abspath(i.filepath))) == want), None)
     if im is None:
         im = bpy.data.images.load(orm_file, check_existing=True)
+    elif reload:
+        im.reload()                                             # a rebake's new file, not the held pixels (audit #26)
     offered = {i.identifier for i in bpy.types.ColorManagedInputColorspaceSettings.bl_rna.properties["name"].enum_items}
     data = next((w for w in ("Non-Color", "Non-Colour", "Raw", "Generic Data") if w in offered), None)
     if data is not None:
@@ -1361,9 +1865,25 @@ def _wire_orm(mat, orm_file, plan):
             "channels": {"R": "occlusion (glTF Occlusion, %s)" % occ, "G": "roughness", "B": "metallic"}}
 
 
-def _wire_baked_material(plan, files, orm_file=None):
+def _keep_unused(mat, out):
+    """A baked material nothing uses gets a fake user, and the reply says so.
+
+    FOUND 2026-12-05: with assignBaked false the baked material had 0 users, and bl_save_file purges 0-user datablocks,
+    so the bake's material was gone after the next save. A failed assign (the object gone) is the same case."""
+    if mat is not None and mat.users - int(bool(getattr(mat, "use_fake_user", False))) <= 0:
+        mat.use_fake_user = True
+        out["fakeUser"] = True
+        out["fakeUserNote"] = ("nothing uses '%s', so it was given a fake user - a save would purge it otherwise. "
+                               "assignBaked true puts it on the object; clear the fake user (or delete it) when it is "
+                               "not wanted" % mat.name)
+    return out
+
+
+def _wire_baked_material(plan, files, orm_file=None, reload=False):
     """Create plan['name'] and wire each baked file into its Principled input; assign it when asked. With orm_file, the
-    material reads occlusion, roughness and metallic off the packed ORM and the separate AO, R and M maps are not referenced."""
+    material reads occlusion, roughness and metallic off the packed ORM and the separate AO, R and M maps are not referenced.
+    reload (out of process): an image this Blender already holds for a file is reloaded from it first - the child wrote
+    the file anew, and the held image still had the previous bake's pixels (audit blender#26)."""
     from .ops_material import op_create_material, op_set_material_texture   # noqa: PLC0415
     made = op_create_material({"name": plan["name"]})
     mat = bpy.data.materials.get(made["name"])
@@ -1404,6 +1924,8 @@ def _wire_baked_material(plan, files, orm_file=None):
             held = next((im for im in reversed(list(bpy.data.images)) if im.filepath and
                          os.path.normcase(os.path.abspath(bpy.path.abspath(im.filepath))) == want), None)
             if held is not None:
+                if reload:
+                    held.reload()
                 call.pop("file")
                 call["image"] = held.name
             if t == "NORMAL":
@@ -1415,7 +1937,7 @@ def _wire_baked_material(plan, files, orm_file=None):
                 call["fromSocket"] = "Color"
             r = op_set_material_texture(call)
             wired[which] = {"map": t, "file": fp, "image": r.get("image"), "colorSpace": r.get("colorSpace")}
-        orm_row = _wire_orm(mat, orm_file, plan) if orm_file else None
+        orm_row = _wire_orm(mat, orm_file, plan, reload) if orm_file else None
         emission_row = None
         if "emissive" in wired and plan.get("emission"):
             from .ops_material import _principled_of               # noqa: PLC0415
@@ -1431,14 +1953,19 @@ def _wire_baked_material(plan, files, orm_file=None):
            "orm": orm_row, "emission": emission_row}
     if plan["assign"]:
         obj = bpy.data.objects.get(plan["object"])
+        uid = plan.get("objectUid")
         if obj is None:
             out["assigned"] = {"error": "the object '%s' is gone" % plan["object"]}
+        elif uid is not None and getattr(obj, "session_uid", uid) != uid:
+            out["assigned"] = {"error": "the object now named '%s' is not the one that was baked (it was replaced "
+                                        "during the bake) - nothing was assigned; assign the material by hand if it "
+                                        "is meant for it" % plan["object"]}
         else:
-            out["assigned"] = _assign_baked(obj, mat, plan.get("single", True))
-    return out
+            out["assigned"] = _assign_baked(obj, mat, plan.get("single", True), plan.get("link"))
+    return _keep_unused(mat, out)
 
 
-def _assign_baked(obj, mat, single):
+def _assign_baked(obj, mat, single, link=None):
     """Put the baked material on obj: in every slot, then (single) down to ONE slot with every face on it.
 
     ONE SLOT BY DEFAULT (1.4, found 2026-11-19): a piece joined from parts with 6 materials came back with 6 slots all
@@ -1447,7 +1974,12 @@ def _assign_baked(obj, mat, single):
     the faces' old slot indices, which point at materials no longer on the object. The slot count is read back."""
     before = len(obj.material_slots)
     if not obj.material_slots:
-        obj.data.materials.append(mat)
+        obj.data.materials.append(None if link == "OBJECT" else mat)
+    # THE LINK BEFORE THE MATERIAL (spec L12799): a slot linked to OBJECT holds its material on the object, so the
+    # write below lands there and the mesh - and every other object using it - keeps what it had.
+    if link is not None:
+        for slot in obj.material_slots:
+            slot.link = link
     for slot in obj.material_slots:
         slot.material = mat
     note = None
@@ -1470,7 +2002,8 @@ def _assign_baked(obj, mat, single):
                 slot.material = mat
     slots = len(obj.material_slots)
     return {"object": obj.name, "slots": slots, "slotsBefore": before,
-            "singleSlot": slots == 1, "singleSlotNote": note}
+            "singleSlot": slots == 1, "singleSlotNote": note, "links": [s.link for s in obj.material_slots],
+            **({"sharedMeshUsers": getattr(me, "users", 1)} if getattr(me, "users", 1) > 1 else {})}
 
 
 # --------------------------------------------------------------------------------------------- roblox_pbr_bake
@@ -1484,14 +2017,15 @@ def _assign_baked(obj, mat, single):
 # profile roblox (measured in Studio, ops_mesh). A 2048 set over a 285-stud wall gave about 3 texels per stud on the
 # game, props 15 to 60: fine features under about 2 texels do not survive.
 _RPB_KEYS = ("object", "size", "folder", "pattern", "uvLayer", "unwrap", "angleLimitDeg", "packMargin",
-             "samples", "margin", "studsPerUnit", "material", "emissive")
+             "samples", "margin", "studsPerUnit", "material", "emissive", "hiddenFaces", "ao")
+_RPB_AO_KEYS = ("against", "ground", "distance", "amount")
 _RPB_PASSES = (("BASE_COLOR", "BC", "ColorMap"), ("NORMAL", "N", "NormalMap"), ("ROUGHNESS", "R", "RoughnessMap"),
                ("METALLIC", "M", "MetalnessMap"))
 
 
-def _texel_density(obj, layer, size, studs_per_unit):
+def _texel_density(obj, layer, size, studs_per_unit, skip=None):
     """texels per stud over the mesh (size x sqrt(UV area / world area in studs)), and per face: 5th, 50th, 95th
-    percentile; faces with no UV area counted."""
+    percentile; faces with no UV area counted. skip: face indices left out (the hidden ones, for the visible block)."""
     import bmesh                                                # noqa: PLC0415
     bm = bmesh.new()
     try:
@@ -1502,6 +2036,8 @@ def _texel_density(obj, layer, size, studs_per_unit):
             raise MifOpError("the mesh has no UV layer '%s' to measure. NOTHING was baked." % layer)
         uv_tot, area_tot, per, flat = 0.0, 0.0, [], 0
         for f in bm.faces:
+            if skip and f.index in skip:
+                continue
             a = f.calc_area() * studs_per_unit ** 2
             uv = [l_[uvl].uv for l_ in f.loops]
             ua = 0.0
@@ -1526,6 +2062,169 @@ def _texel_density(obj, layer, size, studs_per_unit):
             "p95": pct(0.95)}, "uvAreaUsed": round(uv_tot, 4), "surfaceStuds2": round(area_tot, 3),
             "facesWithNoUvArea": flat, "studsPerUnit": studs_per_unit,
             "smallestFeatureStuds": round(2.0 / (size * math.sqrt(uv_tot / area_tot)), 4) if uv_tot > 0 else None}
+
+
+# Under two texels an island bakes as a line or a dot: FOUND 2026-11-28, on a joined building piece of 3,804 faces the
+# default unwrap made one island per face and spent the 2048 image on margins, so 5 cm window bars baked as solid black
+# lines while the reply said success. Above this share of faces on such islands the bake warns.
+NARROW_TEXELS = 2.0
+NARROW_WARN_SHARE = 0.05
+
+
+def _uv_island_report(obj, layer, size):
+    """Islands of a UV layer (faces joined across an edge whose two UV corners agree on both sides) and the faces whose
+    island is narrower than NARROW_TEXELS texels at `size` (the smaller side of its UV box)."""
+    import bmesh                                                # noqa: PLC0415
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        uvl = bm.loops.layers.uv.get(layer)
+        if uvl is None:
+            return None
+        bm.faces.ensure_lookup_table()
+        parent = list(range(len(bm.faces)))
+
+        def root(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        def corner(f, v):
+            for lp in f.loops:
+                if lp.vert is v:
+                    return lp[uvl].uv
+            return None
+        for e in bm.edges:
+            lf = e.link_faces
+            if len(lf) != 2:
+                continue
+            a, b = lf[0], lf[1]
+            if all((corner(a, v) - corner(b, v)).length < 1e-6 for v in e.verts):
+                ra, rb = root(a.index), root(b.index)
+                if ra != rb:
+                    parent[ra] = rb
+        boxes = {}
+        for f in bm.faces:
+            r = root(f.index)
+            bx = boxes.setdefault(r, [1e9, 1e9, -1e9, -1e9, []])
+            for lp in f.loops:
+                u, v = lp[uvl].uv
+                bx[0], bx[1], bx[2], bx[3] = min(bx[0], u), min(bx[1], v), max(bx[2], u), max(bx[3], v)
+            bx[4].append(f.index)
+        nf = len(bm.faces)
+    finally:
+        bm.free()
+    narrow = sorted(i for bx in boxes.values() if min(bx[2] - bx[0], bx[3] - bx[1]) * size < NARROW_TEXELS
+                    for i in bx[4])
+    share = len(narrow) / nf if nf else 0.0
+    out = {"islands": len(boxes), "faces": nf, "islandsPerFace": round(len(boxes) / nf, 4) if nf else None,
+           "narrowFaces": len(narrow), "narrowShare": round(share, 4), "narrowTexels": NARROW_TEXELS,
+           "narrowFaceIndices": narrow[:200]}
+    if share > NARROW_WARN_SHARE:
+        out["warning"] = ("%d of %d faces (%.0f%%) sit on islands under %g texels across at %d: they bake as lines or "
+                          "dots. Merge islands (a higher angleLimitDeg, or seams of your own with unwrap false) and use "
+                          "a smaller packMargin (0.001 fixed a 3,804-island piece at 2048)"
+                          % (len(narrow), nf, 100 * share, NARROW_TEXELS, size))
+    return out
+
+
+# FOUND 2026-11-29: seven building pieces baked with one dark hue averaged sRGB 67-95 (linear luminance 0.04-0.08) over
+# their used texels; in Studio Play the shaded front read luma 9 on the wall boards and 6 under the deck, too dark and
+# flat. Retargeted to linear 0.08-0.22 per material, the same capture read 42-96. Under this mean the bake warns.
+ALBEDO_FLOOR = 0.08
+
+
+def _uv_coverage(obj, layer, size):
+    """A size x size boolean mask (row 0 at v = 0, as image pixels run) of the texels some face's UV triangle covers."""
+    import numpy as np                                          # noqa: PLC0415
+    me = obj.data
+    uvl = me.uv_layers.get(layer)
+    mask = np.zeros((size, size), dtype=bool)
+    if uvl is None:
+        return mask
+    flat = np.empty(2 * len(uvl.data), dtype=np.float64)
+    uvl.data.foreach_get("uv", flat)
+    uv = flat.reshape(-1, 2) * size
+    for p in me.polygons:
+        ls = list(range(p.loop_start, p.loop_start + p.loop_total))
+        for k in range(1, len(ls) - 1):
+            a, b, c = uv[ls[0]], uv[ls[k]], uv[ls[k + 1]]
+            x0, x1 = int(max(0, np.floor(min(a[0], b[0], c[0])))), int(min(size - 1, np.ceil(max(a[0], b[0], c[0]))))
+            y0, y1 = int(max(0, np.floor(min(a[1], b[1], c[1])))), int(min(size - 1, np.ceil(max(a[1], b[1], c[1]))))
+            if x1 < x0 or y1 < y0:
+                continue
+            xs, ys = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1) + 0.5)
+            d = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+            if abs(d) < 1e-12:
+                continue
+            w0 = ((b[1] - c[1]) * (xs - c[0]) + (c[0] - b[0]) * (ys - c[1])) / d
+            w1 = ((c[1] - a[1]) * (xs - c[0]) + (a[0] - c[0]) * (ys - c[1])) / d
+            inside = (w0 >= -1e-9) & (w1 >= -1e-9) & (w0 + w1 <= 1 + 1e-9)
+            mask[y0:y1 + 1, x0:x1 + 1] |= inside
+    return mask
+
+
+def _albedo_report(path, mask):
+    """The colour map over the covered texels: mean linear luminance, p10/p90, mean hue and its spread (degrees, over
+    texels with saturation 0.1 or more); a warning under ALBEDO_FLOOR. None when no texel is covered."""
+    import numpy as np                                          # noqa: PLC0415
+    im = bpy.data.images.load(path, check_existing=False)
+    try:
+        w, h = im.size
+        px = np.empty(w * h * 4, dtype=np.float32)
+        im.pixels.foreach_get(px)
+    finally:
+        bpy.data.images.remove(im)
+    px = px.reshape(h, w, 4)[:, :, :3]
+    if mask.shape != (h, w) or not mask.any():
+        return None
+    srgb = px[mask].astype(np.float64)
+    lin = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
+    lum = lin @ np.array([0.2126, 0.7152, 0.0722])
+    mx, mn = srgb.max(axis=1), srgb.min(axis=1)
+    sat = np.where(mx > 1e-6, (mx - mn) / np.maximum(mx, 1e-6), 0.0)
+    r, g, b = srgb[:, 0], srgb[:, 1], srgb[:, 2]
+    hue = np.degrees(np.arctan2(np.sqrt(3.0) * (g - b), 2.0 * r - g - b)) % 360.0
+    keep = sat >= 0.1
+    out = {"texels": int(mask.sum()), "meanLinearLuminance": round(float(lum.mean()), 4),
+           "p10": round(float(np.percentile(lum, 10)), 4), "p90": round(float(np.percentile(lum, 90)), 4),
+           "meanSrgb": [round(float(x) * 255, 1) for x in srgb.mean(axis=0)], "floor": ALBEDO_FLOOR,
+           "huedTexels": int(keep.sum())}
+    if keep.any():
+        ang = np.radians(hue[keep])
+        cs, sn = float(np.cos(ang).mean()), float(np.sin(ang).mean())
+        rbar = min(1.0, (cs * cs + sn * sn) ** 0.5)
+        out["hueDeg"] = round(float(np.degrees(np.arctan2(sn, cs)) % 360.0), 1)
+        out["hueSpreadDeg"] = round(float(np.degrees(np.sqrt(-2.0 * np.log(max(rbar, 1e-12))))), 1)
+    if out["meanLinearLuminance"] < ALBEDO_FLOOR:
+        out["warning"] = ("the colour map averages linear luminance %.3f over its used texels, under %.2f: it will read "
+                          "near black in Roblox (a set at 0.04-0.08 read luma 6-9 in Play, retargeted to 0.08-0.22 it "
+                          "read 42-96). Lighten the base colours before baking" % (out["meanLinearLuminance"],
+                                                                                    ALBEDO_FLOOR))
+    return out
+
+
+def _rpb_hue_warning(results):
+    """Compare the complete set of colour maps. The largest empty gap is outside the shortest hue arc."""
+    limit = 5.0
+    names, hues = {}, []
+    for row in results:
+        if row["op"] != "roblox_pbr_bake":
+            continue
+        result = row.get("result") or {}
+        alb = result.get("maps", {}).get("BC", {}).get("albedo") or {}
+        if not row["ok"] or "hueDeg" not in alb or alb.get("hueSpreadDeg", math.inf) > limit:
+            return None
+        names[result["object"]] = None
+        hues.append(alb["hueDeg"] % 360)
+    if len(names) < 2:
+        return None
+    hues.sort()
+    gap = max(b - a for a, b in zip(hues, hues[1:] + [hues[0] + 360]))
+    if round(360 - gap, 1) <= limit:
+        return "These Roblox colour maps share one hue within %g degrees: %s" % (limit, ", ".join(names))
+    return None
 
 
 def _emissive_mask(src_path, mask_path, tail):
@@ -1567,6 +2266,168 @@ def _emissive_mask(src_path, mask_path, tail):
             "peak": round(peak, 4), "coverage": round(float(lit.mean()), 4)}
 
 
+# AO IN THE COLOUR MAP (FOUND 2026-11-29): getting baked AO into a Roblox colour map took four steps outside the bake -
+# an AO bake per piece with include naming every other piece, a temporary ground plane so a raised floor's underside
+# darkens, a multiply at amount 0.6 over 1.2 m, and a re-save from PNG to JPG to keep the upload small. roblox_pbr_bake's
+# ao option does all four.
+def _rpb_batch_defaults(prepared):
+    """Resolve a batch's default AO set on copies so retrying the caller's params keeps its meaning."""
+    names = list(dict.fromkeys(p["object"] for name, p, _ in prepared
+                               if name == "roblox_pbr_bake" and isinstance(p.get("object"), str)))
+    if len(names) < 2:
+        return
+    for i, (name, p, fn) in enumerate(prepared):
+        if name != "roblox_pbr_bake":
+            continue
+        ao = {} if p.get("ao") is True else p.get("ao")
+        if isinstance(ao, dict) and "against" not in ao:
+            others = [n for n in names if n != p.get("object")]
+            prepared[i] = (name, dict(p, ao=dict(ao, against=others)), fn)
+
+
+def _rpb_ao_spec(raw, obj, tail):
+    """ao: true or {against, ground, distance, amount} -> the resolved plan, checked before anything is written."""
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise MifOpError("ao is true or {against, ground, distance, amount}, got %r. %s" % (raw, tail))
+    bad = sorted(set(raw) - set(_RPB_AO_KEYS))
+    if bad:
+        raise MifOpError("ao takes %s, not %s. %s" % (", ".join(_RPB_AO_KEYS), ", ".join(bad), tail))
+    from .ops_material import _COLLISION_PREFIXES                # noqa: PLC0415
+    against = raw.get("against", "OTHERS")
+    if isinstance(against, str) and against.upper() in ("OTHERS", "SELF"):
+        if against.upper() == "SELF":
+            occ = []
+        else:
+            occ = [o for o in bpy.context.view_layer.objects
+                   if o is not obj and o.type == "MESH" and not o.hide_render and o.visible_get()
+                   and not o.name.upper().startswith(_COLLISION_PREFIXES)]
+    elif isinstance(against, (list, tuple)) and all(isinstance(n, str) for n in against):
+        occ = []
+        for n in dict.fromkeys(against):
+            o = bpy.data.objects.get(n)
+            if o is None or o.type != "MESH":
+                raise MifOpError("ao.against names '%s', which is not a mesh. %s" % (n, tail))
+            if o is not obj:
+                occ.append(o)
+    else:
+        raise MifOpError("ao.against is OTHERS (default: every other visible mesh), SELF, or a list of mesh names, "
+                         "got %r. %s" % (against, tail))
+    ground = raw.get("ground", True)
+    if isinstance(ground, bool):
+        ground_z = None
+    elif isinstance(ground, (int, float)):
+        ground_z, ground = float(ground), True
+        if not math.isfinite(ground_z):
+            raise MifOpError("ao.ground needs a finite height. %s" % tail)
+    else:
+        raise MifOpError("ao.ground is true (a temporary plane at the lowest point of the object and its occluders), "
+                         "false, or a height, got %r. %s" % (ground, tail))
+    try:
+        dist = finite_float(raw.get("distance", 1.2), "ao.distance")
+        amount = finite_float(raw.get("amount", 0.6), "ao.amount")
+    except MifOpError as exc:
+        raise MifOpError("%s %s" % (exc, tail))
+    if not dist > 0:
+        raise MifOpError("ao.distance is how far the AO looks for occluders, above 0, got %g. %s" % (dist, tail))
+    if not 0.0 <= amount <= 1.0:
+        raise MifOpError("ao.amount is 0-1 (0 leaves the colour, 1 multiplies the full AO), got %g. %s"
+                         % (amount, tail))
+    return {"occluders": occ, "ground": ground, "groundZ": ground_z, "distance": dist, "amount": amount}
+
+
+def _rpb_ground(objs, z):
+    """A temporary plane under objs (4x their XY extent, at z or their lowest world point) -> the object."""
+    from mathutils import Vector                                 # noqa: PLC0415
+    pts = [o.matrix_world @ Vector(c) for o in objs for c in o.bound_box]
+    x0, x1 = min(q.x for q in pts), max(q.x for q in pts)
+    y0, y1 = min(q.y for q in pts), max(q.y for q in pts)
+    # 1 mm under the lowest point: a plane coplanar with a resting bottom face can be missed by rays leaving it
+    zz = min(q.z for q in pts) - 1e-3 if z is None else z
+    cx, cy, half = (x0 + x1) / 2, (y0 + y1) / 2, 2.0 * max(x1 - x0, y1 - y0, 1e-3)
+    me = bpy.data.meshes.new("MifRbxAOGround")
+    me.from_pydata([(cx - half, cy - half, zz), (cx + half, cy - half, zz), (cx + half, cy + half, zz),
+                    (cx - half, cy + half, zz)], [], [(0, 1, 2, 3)])
+    ob = bpy.data.objects.new("MifRbxAOGround", me)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def _rpb_apply_ao(bc_path, ao_path, amount, mask):
+    """colour x (1 - amount x (1 - AO)) in linear light, written back over the colour map in its own format. -> the
+    AO mask's mean, p10 and the darkening's mean over the covered texels."""
+    import numpy as np                                          # noqa: PLC0415
+    ims = []
+    try:
+        from .ops_common import abs_output_path                 # noqa: PLC0415
+        bc_path = abs_output_path(bc_path)  # Load and replace the same file, even with a relative path.
+        bc = bpy.data.images.load(bc_path, check_existing=False)
+        ims.append(bc)
+        ao = bpy.data.images.load(ao_path, check_existing=False)
+        ims.append(ao)
+        w, h = bc.size
+        if tuple(ao.size) != (w, h):
+            raise MifOpError("the AO map is %sx%s and the colour map %sx%s; NOTHING was multiplied"
+                             % (ao.size[0], ao.size[1], w, h))
+        cp = np.empty(w * h * 4, dtype=np.float32)
+        bc.pixels.foreach_get(cp)
+        ap = np.empty(w * h * 4, dtype=np.float32)
+        ao.pixels.foreach_get(ap)
+        cp, a = cp.reshape(-1, 4), ap.reshape(-1, 4)[:, 0]
+        f = 1.0 - amount * (1.0 - np.clip(a, 0.0, 1.0))
+        rgb = cp[:, :3].astype(np.float64)
+        lin = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4) * f[:, None]
+        enc = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(np.maximum(lin, 0.0), 1 / 2.4) - 0.055)
+        cp[:, :3] = np.clip(enc, 0.0, 1.0)
+        cp[:, 3] = 1.0
+        outim = bpy.data.images.new("MifRbxAOColour", w, h, alpha=False)
+        ims.append(outim)
+        outim.pixels.foreach_set(cp.ravel())
+        outim.filepath_raw = bc_path
+        outim.file_format = "JPEG" if bc_path.lower().endswith((".jpg", ".jpeg")) else "PNG"
+        outim.save()
+    finally:
+        for im in ims:
+            bpy.data.images.remove(im)
+    m = mask.ravel() if mask.shape == (h, w) and mask.any() else np.ones(w * h, dtype=bool)
+    return {"maskMean": round(float(a[m].mean()), 4), "maskP10": round(float(np.percentile(a[m], 10)), 4),
+            "darkenMean": round(float(1.0 - f[m].mean()), 4), "texels": int(m.sum())}
+
+
+def _rpb_bake_ao(obj, layer, size, samples, margin, plan, bc_path, op_bake_texture):
+    """The AO pass of roblox_pbr_bake: bake_texture type AO against the occluders (and the ground), then multiplied
+    into bc_path. Every temporary thing - the ground plane, the AO image and file - is removed, on failure too."""
+    tmp = tempfile.mkdtemp(prefix="mif_rbx_ao_")
+    ground = None
+    try:
+        if plan["ground"]:
+            ground = _rpb_ground([obj] + plan["occluders"], plan["groundZ"])
+        inc = [o.name for o in plan["occluders"]] + ([ground.name] if ground is not None else [])
+        p = {"object": obj.name, "type": "AO", "width": size, "height": size, "uvLayer": layer, "samples": samples,
+             "margin": margin, "filepath": os.path.join(tmp, "ao.png"), "imageName": "MifRbx_%s_AO" % obj.name,
+             "aoDistance": plan["distance"]}
+        if inc:
+            p["include"] = inc
+        r = op_bake_texture(p)
+        im = bpy.data.images.get(r.get("image") or "")
+        if im is not None:
+            bpy.data.images.remove(im)
+        got = _rpb_apply_ao(bc_path, r["savedTo"], plan["amount"], _uv_coverage(obj, layer, size))
+        gz = None
+        if ground is not None:
+            gz = round(float((ground.matrix_world @ ground.data.vertices[0].co).z), 4)
+        return dict(got, against=[o.name for o in plan["occluders"]], ground=gz, distance=plan["distance"],
+                    amount=plan["amount"], space="linear: colour x (1 - amount x (1 - AO))")
+    finally:
+        if ground is not None:
+            me = ground.data
+            remove_objects([ground])
+            if me.users == 0:
+                bpy.data.meshes.remove(me)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def op_roblox_pbr_bake(params):
     """Bake a mesh its own Roblox PBR set in one call: a fresh unwrap packed in 0-1, texels per stud measured, then
     color (sRGB), normal (tangent, OpenGL), roughness, metalness and an emissive mask baked from its current
@@ -1585,9 +2446,27 @@ def op_roblox_pbr_bake(params):
       studsPerUnit (float)    default 1 (export_mesh profile roblox: 1 Blender metre = 1 stud)
       material (str)          the new material's name (default {object}_RobloxPBR); refused when it exists
       emissive (bool)         default true: bake EMIT and write the mask when anything emits
+      hiddenFaces (dict)      uv_unwrap's hiddenFaces ({visibility, downFacing, occluders, ...}, its shape and
+                              refusals): faces nobody sees get a token of the map, and texel.visible measures the
+                              faces left (2026-11-29: 1.4-2.3x the visible density on seven building pieces)
+      ao (true | dict)        bake ambient occlusion and multiply it into the colour map, in linear light:
+                              against OTHERS (every other visible mesh), SELF, or [names]. A batch baking several
+                              meshes defaults to the other named bake targets, which must exist at bake time.
+                              A single target defaults to OTHERS.
+                              ground true (default: a temporary plane 1 mm under the lowest point, removed after), false, or
+                              a height; distance (default 1.2) how far the AO looks; amount 0-1 (default 0.6). The map
+                              keeps its format (JPG); reply ao: the occluders, the ground, the AO mask's mean and p10
+                              and the mean darkening over the used texels. A building set baked piece by piece passes
+                              the other pieces as against (they are the occluders, even when hidden from view)
     Reply: texel (texelsPerStud overall, per face p5/p50/p95, smallestFeatureStuds at 2 texels, facesWithNoUvArea),
-    maps (file, bytes, Roblox property each), emissive (the mask, tint and peak, or null when nothing emits), material
-    (its name and what it reads), previousMaterials (kept in the file, no longer on the mesh), uvLayers.
+    islands (count, islandsPerFace, the faces on islands under 2 texels across and their share; above 5% a warning
+    naming them, which suggests merged islands and a smaller packMargin),
+    maps (file, bytes, Roblox property each; BC's albedo over the UV-covered texels only: mean linear luminance,
+    p10/p90, hue and hue spread, and a warning under 0.08). Batch warnings name the pieces if all bakes succeed
+    on at least two distinct objects with mean hues within 5 degrees and individual spreads at most 5 degrees.
+    Also returns emissive (the mask, tint and peak, or null when nothing emits), material
+    (its name and what it reads), previousMaterials (kept in the file, no longer on the mesh), uvLayers, and ao
+    when asked (BC's albedo is measured after the AO is multiplied in).
     """
     reject_unknown(params, _RPB_KEYS, "roblox_pbr_bake")
     tail = "NOTHING was baked."
@@ -1611,8 +2490,16 @@ def op_roblox_pbr_bake(params):
         raise MifOpError("studsPerUnit must be above 0, got %s. %s" % (spu, tail))
     mat_name = take(params, "material", default="%s_RobloxPBR" % obj.name, kind=str)
     emissive = take_bool(params, "emissive", default=True)
-    if not unwrap and (angle is not None or params.get("packMargin") is not None):
-        raise MifOpError("angleLimitDeg and packMargin shape the unwrap; with unwrap false there is none. %s" % tail)
+    ao_plan = _rpb_ao_spec(params["ao"], obj, tail) if params.get("ao") not in (None, False) else None
+    hidden_raw = params.get("hiddenFaces")
+    if not unwrap and (angle is not None or params.get("packMargin") is not None or hidden_raw is not None):
+        raise MifOpError("angleLimitDeg, packMargin and hiddenFaces shape the unwrap; with unwrap false there is none. %s"
+                         % tail)
+    if hidden_raw is not None:
+        # uv_unwrap's own shape and refusals, checked before anything is written (FOUND 2026-11-29: seven joined
+        # building pieces baked at 11 texels per stud on 2048 with the map spent on faces nobody sees)
+        from .ops_mesh import _hidden_faces_spec                         # noqa: PLC0415
+        _hidden_faces_spec(hidden_raw, "SMART", None, False)
     if bpy.data.materials.get(mat_name) is not None:
         raise MifOpError("a material named '%s' already exists - pass material with a new name. %s" % (mat_name, tail))
     prev = [s.material.name for s in obj.material_slots if s.material is not None]
@@ -1625,6 +2512,7 @@ def op_roblox_pbr_bake(params):
         fp = os.path.join(folder, pattern.replace("{object}", obj.name).replace("{suffix}", suffix) + ".jpg")
         check_output_path(fp, fp, "baked")
         files[t] = fp
+    _distinct_files(files, pattern, tail)
     t0 = time.time()
     mesh = obj.data
     render_before = next((u.name for u in mesh.uv_layers if u.active_render), None)
@@ -1634,12 +2522,26 @@ def op_roblox_pbr_bake(params):
               "packMargin": pack_margin}
         if angle is not None:
             uw["angleLimitDeg"] = angle
+        if hidden_raw is not None:
+            uw["hiddenFaces"] = hidden_raw
         r = op_uv_unwrap(uw)
-        out["unwrap"] = {k: r.get(k) for k in ("method", "createdLayer", "packed", "packMargin", "packedBounds", "layout")}
+        out["unwrap"] = {k: r.get(k) for k in ("method", "createdLayer", "packed", "packMargin", "packedBounds", "layout",
+                                               "hiddenFaces")}
         # the source materials keep reading the layer they read: images with no UV Map node follow the render-active one
         for u in mesh.uv_layers:
             u.active_render = u.name == (render_before or layer)
     out["texel"] = _texel_density(obj, layer, size, spu)
+    if hidden_raw is not None:
+        hb = (out.get("unwrap") or {}).get("hiddenFaces") or {}
+        if hb.get("faceIndicesTruncated"):
+            from .ops_mesh import _hidden_faces_found                    # noqa: PLC0415
+            hidden = _hidden_faces_found(obj, mesh, _hidden_faces_spec(hidden_raw, "SMART", None, False))[0]
+        else:
+            hidden = set(hb.get("faceIndices") or [])
+        out["texel"]["visible"] = dict(_texel_density(obj, layer, size, spu, skip=hidden), hiddenFaces=len(hidden))
+    out["islands"] = _uv_island_report(obj, layer, size)
+    if (out["islands"] or {}).get("warning"):
+        out["warnings"] = [out["islands"]["warning"]]
     maps, times = {}, {}
     try:
         for t, suffix, prop in _RPB_PASSES + ((("EMIT", "E", None),) if emissive else ()):
@@ -1663,8 +2565,19 @@ def op_roblox_pbr_bake(params):
                                                              note="EmissiveTint is tint; EmissiveStrength sets the glow "
                                                                   "(peak is the baked emission's brightest value)")
                 continue
+            if t == "BASE_COLOR" and ao_plan is not None:
+                out["ao"] = _rpb_bake_ao(obj, layer, size, samples, margin, ao_plan, r["savedTo"],
+                                         op_bake_texture)
+                # _wire_baked_material reuses the resident image. The multiply replaced its file.
+                if im is not None:
+                    im.reload()
             maps[suffix] = {"file": r.get("savedTo"), "bytes": os.path.getsize(r["savedTo"]), "property": prop,
                             "colorSpace": "sRGB" if t == "BASE_COLOR" else "Non-Color"}
+            if t == "BASE_COLOR":
+                alb = _albedo_report(r["savedTo"], _uv_coverage(obj, layer, size))
+                maps[suffix]["albedo"] = alb
+                if (alb or {}).get("warning"):
+                    out.setdefault("warnings", []).append(alb["warning"])
             if im is not None:
                 im.name = os.path.basename(files[t])
     except MifOpError as exc:
@@ -1952,6 +2865,234 @@ def op_bake_modifier_texture(params):
     return out
 
 
+# --------------------------------------------------------------------------------------------- bake_worn_metal
+
+_BWM_KEYS = ("object", "folder", "pattern", "size", "samples", "margin", "uvLayer", "source", "extrusion", "cage",
+             "maxRayDistance", "bodyColor", "bodyRoughness", "bodyMetallic", "weathering", "material", "assign",
+             "overwrite")
+# PAINT CHIPPED OFF STEEL BY DEFAULT (1.5.6, found 2026-12-14 comparing two builds of one worn prop): the default was a
+# metallic body with a soft light band on every edge, and a builder that gave its red paint as bodyColor got a red
+# METAL, cloudy under its own colour variation, with the same stripe on every edge, then repainted the maps by hand in
+# seven calls. Now the body is paint (bodyMetallic 0) and the wear is edgeWear style chips (ops_material._wear_chips):
+# bare steel where the paint chipped off the convex edges and corners, a step in the normal at each chip's rim, and
+# none in the grooves. set_material_properties' weathering sizes the edge width and the grime distance to the part
+# itself (weathering.resolved). bodyMetallic 1 with a grey body is the old bare worn steel.
+_BWM_WEAR = {"edgeWear": {"amount": 0.6, "style": "chips", "color": [0.56, 0.55, 0.53, 1.0], "roughness": 0.35,
+                          "metallic": 1.0, "bump": 0.35},
+             "grime": {"amount": 0.2}, "colorVariation": 0.04, "roughnessVariation": 0.08}
+_BWM_BODY = (0.11, 0.14, 0.12)       # an industrial green-grey paint, linear
+
+
+def _rgb_max(stats):
+    """The largest R, G or B value in an image_stats answer (0 when it read none)."""
+    rows = [r for c, r in (stats.get("stats") or {}).items() if c in ("R", "G", "B") and isinstance(r, dict)]
+    return max([float(r.get("max") or 0.0) for r in rows] or [0.0])
+
+
+def op_bake_worn_metal(params):
+    """A worn-metal material for a metal part in one call: a metal with edge wear baked to base colour, roughness,
+    metallic and normal maps, an ORM packed from them, and a new Principled material wired with them.
+
+    WHY (1.5.6, spec L13586; FOUND 2026-12-08): the only typed route found to texture a metal part was
+    add_procedural_texture, whose noise at 40 x 40 cells a unit read as speckle on metal, and find_tools("edge wear")
+    found nothing else. The wear itself already existed - set_material_properties' weathering, whose edge mask is a
+    Bevel node (crisp on an 8-vertex box; Pointiness needs a dense mesh) and which sizes itself to the part - but it is a
+    Cycles node graph, and a game engine needs maps. This builds that graph on a scratch material, puts it in every one
+    of the part's slots for the bake only, bakes, puts the slots back and removes the scratch material.
+
+    params:
+      object, folder [, pattern T_{object}_{suffix}]   a mesh with UVs; T_<object>_BC, _R, _M, _N and _ORM .png
+      size (1024, 64-4096), samples (16), margin (8 px), uvLayer
+      source [+ extrusion, cage, maxRayDistance]   a high poly for the NORMAL map; without one the normal map is the
+                                   part's own surface with the wear's bump in it
+      bodyColor [r, g, b] (linear, default 0.11, 0.14, 0.12: a green-grey paint; RGBA is read, alpha dropped and
+                                   said in inputNotes), bodyRoughness (0.55), bodyMetallic (0: paint; 1 with a grey body
+                                   is bare worn steel)
+      weathering (default paint chipped to bare steel - edgeWear style chips, amount 0.6, color 0.56, roughness 0.35,
+                                   metallic 1, bump 0.35 - grime 0.2 within 0.05 x the part's size, colorVariation 0.04, roughnessVariation 0.08):
+                                   set_material_properties' weathering block as it is, rust and scratches included; an
+                                   edgeWear given without a style is chips here (style band is the old stripe)
+      material (default M_{object}_WornMetal; {object} is the part's name), assign (false: true makes it the part's
+      only material), overwrite (false: refuses a file that exists)
+    Bakes on the GPU when this Blender's Cycles preferences enable one, else on the CPU; device says which.
+    A black base colour or normal map is REFUSED naming the file, before the material is made. bareShare is the share
+    of covered texels where the wear showed: on paint, those whose metallic reads over 0.5; on a metal body, those whose
+    base colour reads brighter than the body by more than 0.08 (bareShareFrom says which).
+    """
+    import numpy as np                                         # noqa: PLC0415
+    from .ops_handoff import op_material_from_maps             # noqa: PLC0415
+    from .ops_image import op_channel_pack_image, op_image_stats   # noqa: PLC0415
+    from .ops_material import op_bake_texture, op_set_material_properties   # noqa: PLC0415
+    reject_unknown(params, _BWM_KEYS, "bake_worn_metal")
+    tail = "NOTHING was baked."
+    obj = get_object(take(params, "object", required=True, kind=str), want_mesh=True)
+    if not obj.data.uv_layers:
+        raise MifOpError("'%s' has no UV layer to bake onto - unwrap it first (uv_unwrap). %s" % (obj.name, tail))
+    require_editable(obj, "bake a worn-metal material for")     # its slots hold the scratch material during the bake
+    size = take_int(params, "size", default=1024)
+    samples = take_int(params, "samples", default=16)
+    margin = take_int(params, "margin", default=8)
+    for key, val, lo, hi in (("size", size, 64, 4096), ("samples", samples, 1, 4096), ("margin", margin, 0, 64)):
+        if not lo <= val <= hi:
+            raise MifOpError("%s runs %d to %d, got %d. %s" % (key, lo, hi, val, tail))
+    from .ops_common import rgb3   # noqa: PLC0415
+    # RGBA READ, ALPHA DROPPED (found 2026-12-14): a colour read off a material is RGBA, and the refusal lost the call
+    body = rgb3(params.get("bodyColor"), "bodyColor", tail, default=_BWM_BODY)
+    rough_body = take_float(params, "bodyRoughness", default=0.55)
+    if not 0.0 <= rough_body <= 1.0:
+        raise MifOpError("bodyRoughness runs 0 to 1, got %g. %s" % (rough_body, tail))
+    metal_body = take_float(params, "bodyMetallic", default=0.0)
+    if not 0.0 <= metal_body <= 1.0:
+        raise MifOpError("bodyMetallic runs 0 (paint) to 1 (bare metal), got %g. %s" % (metal_body, tail))
+    wear = params.get("weathering")
+    if wear is None:
+        # GRIME STAYS IN THE CREASES: weathering's own distance (0.2 x the size) put a dark halo a fifth of the part wide
+        # round every latch and hinge, so the default here looks a quarter as far
+        near = round(min(max(0.05 * max(obj.dimensions), 0.002), 0.3), 6)
+        wear = dict(_BWM_WEAR, grime=dict(_BWM_WEAR["grime"], distance=near))
+    if not isinstance(wear, dict) or not wear:
+        raise MifOpError("weathering is set_material_properties' weathering block {edgeWear, grime, rust, scratches, "
+                         "...}, got %r - leave it out for paint chipped to bare steel. %s" % (wear, tail))
+    # AN edgeWear GIVEN WITHOUT A STYLE CHIPS HERE: the builder that found the stripe had passed its own block
+    edge_given = wear.get("edgeWear", True)
+    if edge_given is True or (isinstance(edge_given, dict) and "style" not in edge_given):
+        wear = dict(wear, edgeWear=dict(edge_given if isinstance(edge_given, dict) else {}, style="chips"))
+        if edge_given is True:
+            wear["edgeWear"].update({k: v for k, v in _BWM_WEAR["edgeWear"].items() if k != "style"})
+    mat_name = take(params, "material", default="M_{object}_WornMetal", kind=str).strip().replace("{object}", obj.name)
+    if not mat_name or bpy.data.materials.get(mat_name) is not None:
+        raise MifOpError("material %r %s - name a new one. %s" % (mat_name, "already exists" if mat_name else "is empty",
+                                                                   tail))
+    assign = take_bool(params, "assign", default=False)
+    overwrite = take_bool(params, "overwrite", default=False)
+    folder = _folder(params, tail)
+    pattern = take(params, "pattern", default="T_{object}_{suffix}", kind=str)
+    files = {t: os.path.join(folder, pattern.replace("{object}", obj.name).replace("{suffix}", suf) + ".png")
+             for t, suf in (("BASE_COLOR", "BC"), ("ROUGHNESS", "R"), ("METALLIC", "M"), ("NORMAL", "N"),
+                            ("ORM", "ORM"))}
+    _distinct_files(files, pattern, tail)
+    for f in files.values():
+        check_output_path(f, f, "baked")
+        if os.path.exists(f) and not overwrite:
+            raise MifOpError("%s exists - pass overwrite true, or another folder or pattern. %s" % (f, tail))
+    # THE GPU WHERE ONE IS ENABLED (2026-12-14): bake_texture bakes on the CPU unless told, and a 2048 set of this chain took
+    # over five minutes there. Only a device the Cycles preference already enables is used, so nothing falls back unsaid.
+    from .ops_render import cycles_device_state               # noqa: PLC0415
+    dev = cycles_device_state(bpy.context.scene)
+    on_gpu = bool(dev["enabledDevices"])
+    bake = {"object": obj.name, "width": size, "height": size, "samples": samples, "margin": margin,
+            "device": "GPU" if on_gpu else "CPU"}
+    if params.get("uvLayer") is not None:
+        bake["uvLayer"] = take(params, "uvLayer", kind=str)
+    high = {k: params[k] for k in ("source", "extrusion", "cage", "maxRayDistance") if params.get(k) is not None}
+    if high and "source" not in high:
+        raise MifOpError("%s shape the high-to-low NORMAL bake - pass source too. %s" % (sorted(high), tail))
+    # THE SCRATCH MATERIAL: metal, the part's body colour, the wear - checked by set_material_properties before the bake
+    src = bpy.data.materials.new("MifWornSrc_%s" % obj.name)
+    src.use_nodes = True
+    out = {"object": obj.name, "files": files, "maps": {},
+           "device": {"bakedOn": bake["device"], "backend": dev["computeDeviceType"] if on_gpu else "CPU",
+                      "devices": dev["enabledDevices"]}}
+    if not on_gpu:
+        out["device"]["note"] = ("no GPU is enabled in this Blender's Cycles preferences: set_render_settings "
+                                 "{computeBackend} enables one for the session")
+    slots = [(s, s.material) for s in obj.material_slots]
+    added_slot = not slots
+    try:
+        # IN THE SLOTS BEFORE THE WEATHERING IS MADE (found 2026-12-14): weathering sizes itself from the meshes that use
+        # the material, and this one had none yet, so every part got the fixed defaults of a 1 m object
+        # (weathering.resolved said so) - on a 0.5 m prop the bare metal covered whole faces.
+        if added_slot:
+            obj.data.materials.append(src)
+        for s, _m in slots:
+            s.material = src
+        made = op_set_material_properties({"material": src.name, "baseColor": body + [1.0], "metallic": metal_body,
+                                           "roughness": rough_body, "weathering": wear})
+        out["weathering"] = made.get("weathering")
+        for t in ("BASE_COLOR", "ROUGHNESS", "METALLIC", "NORMAL"):
+            req = dict(bake, type=t, filepath=files[t], imageName="MifWorn_%s" % t)
+            if t == "NORMAL":
+                req.update(high)
+            r = op_bake_texture(req)
+            out["maps"][t] = {"file": r.get("savedTo") or files[t], "warnings": r.get("warnings")}
+    finally:
+        if added_slot:
+            obj.data.materials.pop(index=len(obj.data.materials) - 1)
+        for s, m in slots:
+            s.material = m
+        bpy.data.materials.remove(src)
+    if not high:
+        out["normalNote"] = "no source: the normal map is the part's own surface, with the wear's bump in it"
+    for t in ("BASE_COLOR", "NORMAL"):
+        if _rgb_max(op_image_stats({"file": files[t]})) <= 1.0 / 255.0:
+            raise MifOpError("the %s bake of '%s' came back black (%s) - no material was made. Read it with "
+                             "image_stats, and bake it alone with bake_texture to see why. NOTHING was wired."
+                             % (t, obj.name, files[t]))
+    # THE WEAR THAT SHOWED: texels brighter than the body colour (as an 8-bit sRGB texture stores it)
+    img = bpy.data.images.load(files["BASE_COLOR"], check_existing=False)
+    try:
+        px = np.empty(img.size[0] * img.size[1] * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+    finally:
+        bpy.data.images.remove(img)
+    lum = px.reshape(-1, 4)[:, :3].mean(axis=1)
+    covered = lum > 1.0 / 255.0
+    if metal_body < 0.5:
+        # PAINT: the bare metal is where the METALLIC map reads metal - a light paint's chips are darker than it
+        img = bpy.data.images.load(files["METALLIC"], check_existing=False)
+        try:
+            mp = np.empty(img.size[0] * img.size[1] * 4, dtype=np.float32)
+            img.pixels.foreach_get(mp)
+        finally:
+            bpy.data.images.remove(img)
+        bare = mp.reshape(-1, 4)[:, 0] > 0.5
+        out["bareShareFrom"] = "covered texels whose metallic reads over 0.5 (the paint is 0)"
+    else:
+        enc = [12.92 * c if c <= 0.0031308 else 1.055 * c ** (1.0 / 2.4) - 0.055 for c in body]
+        bare = lum > sum(enc) / 3.0 + 0.08
+        out["bareShareFrom"] = "covered texels brighter than the body by over 0.08"
+    out["bareShare"] = round(float(bare[covered].mean()) if covered.any() else 0.0, 6)
+    if out["bareShare"] == 0.0:
+        out["warning"] = ("no bare metal showed - the edge wear did not show; raise weathering.edgeWear amount or "
+                          "width")
+    # THE ORM: occlusion 1, roughness, metallic - each map loaded under its file's name for the packer
+    loaded = []
+    try:
+        for t in ("ROUGHNESS", "METALLIC"):
+            im = bpy.data.images.load(files[t], check_existing=False)
+            im.name = os.path.basename(files[t])
+            loaded.append(im)
+        packed = op_channel_pack_image({"channels": {"R": 1.0, "G": {"image": loaded[0].name, "channel": "R"},
+                                                     "B": {"image": loaded[1].name, "channel": "R"}},
+                                        "name": "MifWorn_ORM", "filepath": files["ORM"], "fakeUser": False})
+    finally:
+        for im in loaded:
+            bpy.data.images.remove(im)
+    out["orm"] = packed.get("file") or files["ORM"]
+    mat = bpy.data.materials.new(mat_name)
+    mat.use_nodes = True
+    try:
+        wired = op_material_from_maps({"material": mat.name, "folder": folder, "maps": [
+            {"file": files["BASE_COLOR"], "role": "baseColor"}, {"file": files["ORM"], "role": "roughness", "channel": "G"},
+            {"file": files["ORM"], "role": "metallic", "channel": "B"}, {"file": files["NORMAL"], "role": "normal"}]})
+    except MifOpError:
+        bpy.data.materials.remove(mat)
+        raise
+    out["material"] = {"name": mat.name, "wired": wired}
+    if assign:
+        obj.data.materials.clear()
+        obj.data.materials.append(mat)
+        out["material"]["assigned"] = True
+    now = [s.material.name if s.material else None for s in obj.material_slots]
+    want = [mat.name] if assign else [m.name if m else None for _s, m in slots]
+    written = {k: os.path.isfile(f) for k, f in files.items()}
+    out["readBack"] = {"slots": now, "filesWritten": written, "matches": now == want and all(written.values())}
+    out["note"] = ("set_material_properties weathering on a scratch material in the part's slots for the bake, "
+                   "bake_texture BASE_COLOR, ROUGHNESS, METALLIC and NORMAL, an ORM (R 1, G roughness, B metallic) and "
+                   "material_from_maps; the part's slots are as they were%s" % (" until assign" if assign else ""))
+    return out
+
+
 OPS = {
     "bake_modifier_texture": op_bake_modifier_texture,
     "roblox_pbr_bake": op_roblox_pbr_bake,
@@ -1959,4 +3100,5 @@ OPS = {
     "bake_pivot_painter": op_bake_pivot_painter,
     "hair_to_cards": op_hair_to_cards,
     "bake_texture_set": op_bake_texture_set,
+    "bake_worn_metal": op_bake_worn_metal,
 }

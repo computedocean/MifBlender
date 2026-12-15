@@ -244,6 +244,79 @@ def _parents():
     return out
 
 
+def _process_names():
+    """{pid: executable name} for every process, or {} when the table cannot be read (macOS: {})."""
+    out = {}
+    if IS_WINDOWS:
+        snap = _k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return out
+        try:
+            e = _PROCESSENTRY32W()
+            e.dwSize = ctypes.sizeof(e)
+            ok = _k32.Process32FirstW(snap, ctypes.byref(e))
+            while ok:
+                out[int(e.th32ProcessID)] = str(e.szExeFile)
+                ok = _k32.Process32NextW(snap, ctypes.byref(e))
+        finally:
+            _k32.CloseHandle(snap)
+        return out
+    if os.path.isdir("/proc"):
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    with open("/proc/%s/comm" % d, encoding="utf-8", errors="replace") as fh:
+                        out[int(d)] = fh.read().strip()
+                except OSError:
+                    continue
+    return out
+
+
+def heavy_processes(name="blender", min_bytes=1 << 30, skip=(), limit=10):
+    """The processes whose executable name holds `name`, using at least min_bytes each (memory_bytes), largest first:
+    [{pid, exe, memoryBytes}]. What else held the machine's memory when a job ran out of it."""
+    rows = []
+    for pid, exe in _process_names().items():
+        if pid in skip or name not in str(exe).lower():
+            continue
+        size = memory_bytes(pid)
+        if size and size >= min_bytes:
+            rows.append({"pid": pid, "exe": exe, "memoryBytes": int(size)})
+    return sorted(rows, key=lambda r: -r["memoryBytes"])[:limit]
+
+
+# OUT OF MEMORY, AS A CHILD'S LOG SAYS IT (1.5.6, found 2026-12-06): a 2240 x 7488 four-map bake failed on its last map with
+# "Error reading tiles from file"; only its bake.log said why - OpenEXR "Unable to allocate 1900544 bytes"
+# (EXR_ERR_OUT_OF_MEMORY) on Cycles' tile buffer, while three other Blenders held ~16 GB each of 64 GB.
+OOM_MARKERS = ("EXR_ERR_OUT_OF_MEMORY", "Unable to allocate", "out of memory", "Out of memory", "MemoryError",
+               "std::bad_alloc", "CUDA_ERROR_OUT_OF_MEMORY", "Failed to allocate")
+
+
+def out_of_memory_in(log_path, tail_bytes=262144):
+    """The first line of a log's tail that says the process ran out of memory, or None (unreadable log: None)."""
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - tail_bytes))
+            text = fh.read().decode("utf-8", "replace")
+    except (OSError, TypeError, ValueError):
+        return None
+    for line in text.splitlines():
+        if any(m in line for m in OOM_MARKERS):
+            return line.strip()[:300]
+    return None
+
+
+def memory_report(log_path, skip=()):
+    """When a job's log names out-of-memory: {line, availableBytes, totalBytes, otherHeavyBlenders} - free memory is
+    read now (at the status call, the nearest this can get to the failure). None when the log says nothing of memory."""
+    line = out_of_memory_in(log_path)
+    if line is None:
+        return None
+    return {"line": line, "availableBytes": available_memory_bytes(), "totalBytes": physical_memory_bytes(),
+            "otherHeavyBlenders": heavy_processes(skip=skip)}
+
+
 def started(pid):
     """When process `pid` was created, as a number that orders processes (Windows: 100 ns ticks since 1601; macOS:
     microseconds since 1970; Linux: clock ticks since boot), or None when it cannot be read."""
@@ -582,8 +655,9 @@ def running():
     return rows
 
 
-def acquire(kind, label=""):
-    """Take a heavy-job slot: (slot id, None) or (None, the jobs holding every slot)."""
+def acquire(kind, label="", series=None):
+    """Take a heavy-job slot: (slot id, None) or (None, the jobs holding every slot). series {index, total}, when the
+    caller runs a queue of jobs, is kept on the slot so a refusal can say how many more follow this one."""
     with _LOCK:
         lock = _registry_lock()
         if lock is None:
@@ -594,7 +668,9 @@ def acquire(kind, label=""):
                 return None, held
             sid = "%d_%d_%d" % (os.getpid(), int(time.time() * 1000), threading.get_ident() % 100000)
             row = {"id": sid, "kind": kind, "label": label, "owner": os.getpid(), "ownerTag": _holder_tag(os.getpid()),
-                   "pid": None, "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                   "pid": None, "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "startedEpoch": time.time()}
+            if isinstance(series, dict):
+                row["series"] = {"index": int(series["index"]), "total": int(series["total"])}
             _write_json_atomic(os.path.join(JOBS_DIR, sid + ".json"), row)
             return sid, None
         finally:
@@ -635,11 +711,32 @@ def release(sid):
             pass
 
 
+def holder_rows(held, now=None):
+    """Each slot holder as a caller can plan around it (1.5.6, found 2026-12-06: a 34-job series held the one slot for 20+
+    minutes, and a waiting caller could not tell a 4 s job from a long queue): kind, label, pid, runningSeconds and, when
+    the holder declared a series, seriesIndex, seriesTotal and queuedAfter (the jobs it still has to start)."""
+    now = time.time() if now is None else now
+    rows = []
+    for r in held:
+        row = {"kind": r.get("kind"), "label": r.get("label") or None, "pid": r.get("pid") or r.get("owner"),
+               "started": r.get("started")}
+        if isinstance(r.get("startedEpoch"), (int, float)):
+            row["runningSeconds"] = round(max(0.0, now - r["startedEpoch"]), 1)
+        ser = r.get("series")
+        if isinstance(ser, dict) and isinstance(ser.get("index"), int) and isinstance(ser.get("total"), int):
+            row.update(seriesIndex=ser["index"], seriesTotal=ser["total"], queuedAfter=max(0, ser["total"] - ser["index"]))
+        rows.append(row)
+    return rows
+
+
 def busy_message(kind, held):
-    """The refusal when every slot is taken: what holds them and how to allow more."""
-    names = ", ".join("%s%s (pid %s, since %s)" % (r.get("kind"), (" " + r["label"]) if r.get("label") else "",
-                                                   r.get("pid") or r.get("owner"), r.get("started"))
-                      for r in held) or "?"
+    """The refusal when every slot is taken: what holds them, for how long, how many more a series holder has queued,
+    and how to allow more."""
+    names = ", ".join("%s%s (pid %s, since %s%s%s)" % (
+        r.get("kind"), (" " + r["label"]) if r.get("label") else "", r.get("pid"), r.get("started"),
+        ", running %.0f s" % r["runningSeconds"] if r.get("runningSeconds") is not None else "",
+        ", job %d of %d in a series: %d more queued after it" % (r["seriesIndex"], r["seriesTotal"], r["queuedAfter"])
+        if r.get("seriesTotal") else "") for r in holder_rows(held)) or "?"
     return ("%s not started: %d heavy job(s) already run and the limit is %d at a time (MIF_MAX_CHILD_JOBS) - %s. Wait "
             "for it to end, or stop it, then try again." % (kind, len(held), max_jobs(), names))
 

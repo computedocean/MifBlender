@@ -322,10 +322,19 @@ def op_list_collections(params):
 
     live = _in_scene_names()
     rows = []
+    # ONE NAME, TWO COLLECTIONS (FOUND 2026-12-06): a linked collection and its override share the name, and a row could
+    # not say which it was. Each row says its library and whether it is an override; a name held twice is flagged.
+    seen_names = {}
+    for c in bpy.data.collections:
+        seen_names[c.name] = seen_names.get(c.name, 0) + 1
     for coll in sorted(bpy.data.collections, key=lambda c: c.name):
         lc = _layer_collection(coll.name, vl)
+        lib = getattr(coll, "library", None)
         row = {
             "name": coll.name,
+            "library": lib.name if lib is not None else None,
+            "override": getattr(coll, "override_library", None) is not None and lib is None,
+            "sharedName": seen_names[coll.name] > 1,
             "inScene": coll.name in live,
             "objectCount": len(coll.objects),
             "childCollections": sorted(c.name for c in coll.children),
@@ -365,6 +374,11 @@ def op_list_collections(params):
         "collections": rows,
         "orphanCollections": orphans,
         "objectsInNoCollection": homeless,
+        "sharedNames": sorted(n for n, k in seen_names.items() if k > 1) or None,
+        "sharedNamesNote": ("a linked collection and a local one (its override) share each of these names: the rows "
+                            "tell them apart by library and override, and link_collection takes collectionFrom / "
+                            "parentFrom ('LOCAL' or the library) to say which"
+                            if any(k > 1 for k in seen_names.values()) else None),
         "note": ("exclude and hideInViewLayer are PER VIEW LAYER and are reported for '%s' only. "
                  "hideViewport and hideRender are global. A null in a per-layer field means the "
                  "collection is not in that view layer at all." % vl.name),
@@ -419,7 +433,9 @@ def op_link_objects(params):
             # THE SCENE ROOT IS A COLLECTION TOO and is not in bpy.data.collections, so a
             # move that ignored it would leave the object linked at the top level and the
             # "moved" claim would be false.
-            if obj.name in root_names:
+            # ...UNLESS THE ROOT IS WHERE IT GOES (FOUND 2026-12-11, audit): move:true into the scene it already sat at the
+            # root of unlinked it from there and then counted it alreadyPresent, leaving it in no collection at all.
+            if obj.name in root_names and coll != root:
                 root.objects.unlink(obj)
                 root_names.discard(obj.name)
                 others.append(root)
@@ -684,6 +700,13 @@ def op_delete_collection(params):
     target = _find_collection(to_name, "delete_collection") if to_name else _scene_root()
     if target is coll:
         raise MifOpError("reparentTo names the collection being deleted. NOTHING was changed.")
+    # A TARGET INSIDE THE COLLECTION (FOUND 2026-12-11, audit): its child collections are relinked under the target, so
+    # a descendant would be linked under itself - Blender refuses that, AFTER deleteObjects had already deleted the
+    # objects. Refused here, before anything is written.
+    if target is not _scene_root() and target.name in _walk(coll) - {coll.name}:
+        raise MifOpError("reparentTo '%s' is inside '%s', which is being deleted: its child collections would be linked "
+                         "under one of their own descendants. Pick a collection outside it. NOTHING was changed."
+                         % (target.name, coll.name))
 
     members = list(coll.objects)
     children = list(coll.children)

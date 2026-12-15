@@ -59,6 +59,46 @@ def _limits(rules, asset_type):
     return out
 
 
+SHOULDER_BINS = 50          # height bands of 2% of the cage's height
+SHOULDER_NECK_TIMES = 2.0   # a shoulder point stands out from the centre at least this many neck half-widths
+
+
+def shoulder_top(verts):
+    """The inner cage's shoulder top, Roblox Y (Blender Z), from its world vertices [[x, y, z]], or (None, why).
+
+    Measured off the cage itself, no body proportions assumed: the vertices are put in 50 bands of height; the neck is
+    the band of least half-width (|x - centre x|) in the upper 40% below the top band; the shoulder top is the highest
+    vertex under the neck band standing out at least 2 neck half-widths from the centre (an A-pose arm hangs below the
+    shoulder, so the highest such point is the shoulder's)."""
+    if len(verts) < 8:
+        return None, "the inner cage has %d vertices" % len(verts)
+    zs = [v[2] for v in verts]
+    lo, hi = min(zs), max(zs)
+    h = hi - lo
+    if not h > 0:
+        return None, "the inner cage is flat in height"
+    cx = (min(v[0] for v in verts) + max(v[0] for v in verts)) / 2.0
+    half = [0.0] * SHOULDER_BINS
+    filled = [False] * SHOULDER_BINS
+    for x, _y, z in verts:
+        b = min(SHOULDER_BINS - 1, int((z - lo) / h * SHOULDER_BINS))
+        half[b] = max(half[b], abs(x - cx))
+        filled[b] = True
+    upper = [b for b in range(int(SHOULDER_BINS * 0.6), SHOULDER_BINS - 1) if filled[b]]
+    if not upper:
+        return None, "no vertices in the cage's upper 40%"
+    neck = min(upper, key=lambda b: (half[b], -b))
+    reach = SHOULDER_NECK_TIMES * half[neck]
+    if not reach > 0:
+        return None, "the neck band has no width"
+    neck_lo = lo + neck * h / SHOULDER_BINS
+    cand = [z for x, _y, z in verts if z < neck_lo and abs(x - cx) >= reach]
+    if not cand:
+        return None, "no vertex under the neck stands %.3g out from the centre" % reach
+    return {"shoulderTop": round(max(cand), 4), "neckHalfWidth": round(half[neck], 4),
+            "neckBand": [round(neck_lo, 4), round(neck_lo + h / SHOULDER_BINS, 4)]}, None
+
+
 def check(call, obj, asset_type, rules=None, layered=None):
     """The item's checks against its type's limits. {ok, pass, type, build, limits, checks, failed}."""
     try:
@@ -82,7 +122,7 @@ def check(call, obj, asset_type, rules=None, layered=None):
         tris = (st.get("base") or {}).get("triangles")
         size = ((st.get("bboxWorld") or {}).get("size"))
         mats = st.get("materialSlots")
-        checks = {}
+        checks, extra = {}, {}
 
         def put(name, ok, measured, limit):
             checks[name] = {"pass": bool(ok), "measured": measured, "limit": limit}
@@ -112,10 +152,56 @@ def check(call, obj, asset_type, rules=None, layered=None):
                 size, [lim["boundsMin"], lim["boundsMax"]])
         if lim["kind"] == "accessory" and (layered or not lim.get("rigidAllowed")):
             names = [o.get("name") for o in (call("list_objects").get("objects") or [])]
-            put("cages", obj + "_InnerCage" in names and obj + "_OuterCage" in names,
-                [n for n in names if n and n.startswith(obj + "_")], [obj + "_InnerCage", obj + "_OuterCage"])
+            # the measured list names only the two cage objects found (FOUND 2026-12-10: a stray <obj>_v3o copy of the
+            # garment was listed as if it were a cage, because the row listed every name starting <obj>_)
+            want = [obj + "_InnerCage", obj + "_OuterCage"]
+            put("cages", all(w in names for w in want), [w for w in want if w in names], want)
+            if layered:
+                fit = _garment_top(call, obj, want[0], names, st)
+                if fit:
+                    extra["layeredFit"] = fit
         failed = sorted(k for k, v in checks.items() if not v["pass"])
-        return {"ok": True, "pass": not failed, "type": asset_type, "kind": lim["kind"], "build": build, "limits": lim,
-                "checks": checks, "failed": failed, "object": obj}
+        out = {"ok": True, "pass": not failed, "type": asset_type, "kind": lim["kind"], "build": build, "limits": lim,
+               "checks": checks, "failed": failed, "object": obj}
+        out.update(extra)
+        return out
     except Exception as exc:  # noqa: BLE001 - never raise
         return {"ok": False, "error": "the check failed: %r" % (exc,)}
+
+
+def _garment_top(call, obj, cage, names, st):
+    """layeredFit: the garment's top, the inner cage's shoulder top and their gap, Roblox Y (Blender Z, studs). FOUND
+    2026-12-10: a layered cloak fitted on a stand-in body sat about 0.25 studs low on Roblox's template body, and four
+    rounds of neck changes chased a height error the two tops would have shown. Information, not a pass/fail check."""
+    import tempfile
+    out = {"frame": "Roblox Y up = Blender Z, studs (metres)"}
+    top = ((st.get("bboxWorld") or {}).get("max") or [None, None, None])[2]
+    out["garmentTop"] = round(top, 4) if isinstance(top, (int, float)) else None
+    if cage not in names:
+        out["error"] = "no %s to measure" % cage
+        return out
+    fd, path = tempfile.mkstemp(prefix="mif_ugc_cage_", suffix=".json")
+    os.close(fd)
+    try:
+        r = call("read_mesh_data", object=cage, file=path, space="WORLD")
+        if not r.get("ok"):
+            out["error"] = "read_mesh_data on %s: %s" % (cage, r.get("error"))
+            return out
+        with open(path, encoding="utf-8") as fh:
+            verts = json.load(fh).get("vertices") or []
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    sh, why = shoulder_top(verts)
+    if sh is None:
+        out["error"] = "no shoulder top on %s: %s" % (cage, why)
+        return out
+    out["innerCageShoulderTop"] = sh["shoulderTop"]
+    out["shoulderRule"] = {"neckHalfWidth": sh["neckHalfWidth"], "neckBand": sh["neckBand"],
+                           "rule": "highest cage vertex under the narrowest upper band, %g neck half-widths out"
+                                   % SHOULDER_NECK_TIMES}
+    if out["garmentTop"] is not None:
+        out["gap"] = round(out["garmentTop"] - sh["shoulderTop"], 4)
+    return out

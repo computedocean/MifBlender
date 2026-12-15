@@ -679,8 +679,8 @@ def op_book(params):
 
     query (str, required)   a topic or a few words: 'booleans and bevels', 'bake a normal map', 'bl_add_modifier'.
     chapter (int or str)    only this chapter: its number (5) or words of its title ('geometry nodes').
-    maxChars (int)          the excerpt budget over all results, 500-40000 (default 6000, about 1,500 tokens).
-    limit (int)             how many sections, 1-8 (default 3); `more` names the next best.
+    maxChars (int)          the excerpt budget over all results, 500-40000 (default 3500, about 900 tokens).
+    limit (int)             how many sections, 1-8 (default 1); `more` names the next best.
     Each result gives chapter, section, path (inside book/), line, score and excerpt. A missing book, a query that
     matches nothing (with the nearest headings) and a chapter the book does not have are errors.
     """

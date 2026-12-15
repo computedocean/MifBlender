@@ -33,7 +33,7 @@ Before you use a pack's tools for the first time, read that pack's traps in `TRA
 
 ## Tools
 
-Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. `mif_call('mif_enable_pack', {'pack': '<pack>'})` puts a whole pack in every later request; only do that for a pack you will use many times.
+Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. No pack needs enabling first: `mif_enable_pack` only adds a pack's tools to your own list, which rewrites the cached prompt on the next request.
 
 ### Blender: Modelling & Mesh (`blender_modeling`, 38 tools)
 
@@ -82,7 +82,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_bevel_edges`: Round or chamfer the selected edges with bmesh.ops.bevel
 - `bl_bisect_plane`: Cut a Blender mesh with a plane
 - `bl_circularize`: Make a Blender mesh loop
-- `bl_clean_mesh`: The cleanup pass an imported or edited mesh needs before it goes back to Unreal
+- `bl_clean_mesh`: The cleanup pass an imported or edited Blender mesh needs before export
 - `bl_closest_point_on_mesh`: The nearest point ON a Blender mesh to a point in space
 - `bl_cut_eyelets`: Cut eyelets through a Blender sheet at world points
 - `bl_delete_mesh_elements`: Delete part of a Blender mesh
@@ -94,6 +94,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_fold_boundary_under`: Fold a single-sheet Blender mesh's open rim under itself
 - `bl_inset_faces`: Inset Blender mesh faces
 - `bl_join_boundary_loops`: Join two open boundary loops of one Blender mesh
+- `bl_join_step`: Measure the height step where one Blender surface meets another along a line
 - `bl_knife_cut`: Cut across Blender mesh faces between points
 - `bl_knife_project`: Cut a cutter object's outline
 - `bl_loop_cut`: Cut edge loops across the ring of quads through a seed edge
@@ -116,15 +117,15 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_transform_selection`: Translate, scale, rotate
 - `bl_uv_info`: Read a Blender mesh's UVs per layer
 - `bl_uv_stitch`: Stitch two Blender UV islands along their shared edges
-- `bl_uv_transform_islands`: Move, rotate
 - `bl_vertex_info`: A Blender mesh's vertex positions, with one group's weights or a color attribute
 
-### Blender: Nodes (Geometry, Shader, Compositor) (`blender_nodes`, 32 tools)
+### Blender: Nodes (Geometry, Shader, Compositor) (`blender_nodes`, 33 tools)
 
 - `bl_add_group_interface`: Expose a value as a group input or output
 - `bl_add_group_node`: Add a node to a Blender node group
 - `bl_assign_node_group`: Attach a Blender geometry node group to an object as a Nodes modifier and set ...
 - `bl_bake_modifier_texture`: Sample a Blender modifier's legacy texture
+- `bl_bake_worn_metal`: Bake a worn-metal material for a Blender metal part in one call
 - `bl_build_decal`: Build a floating high-poly decal to bake into a low poly
 - `bl_build_pass_composite`: Rebuild a Blender render from its light passes in the scene compositor
 - `bl_build_railing`: Build a railing in Blender as a kit piece
@@ -154,9 +155,10 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_spin_mesh`: Spin chosen edges, faces or vertices of an existing Blender mesh about an axis
 - `bl_spray_text_art`: Text in a font -> a spray-paint colour texture and a reveal map
 
-### Blender: Sculpting (`blender_sculpt`, 32 tools)
+### Blender: Sculpting (`blender_sculpt`, 34 tools)
 
 - `bl_cell_pattern`: Write crisp cells or scales onto a dense Blender mesh
+- `bl_clay_gate_sheet`: A dated stage-gate sheet in Blender
 - `bl_cloth_filter`: Run a cloth filter over a Blender mesh
 - `bl_conform_sheet`: Bend a flat Blender panel round an axis
 - `bl_create_metaball`: Create a Blender META object
@@ -169,6 +171,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_mesh_filter`: A whole-mesh sculpt filter on a Blender mesh in mesh space
 - `bl_multires_manage`: Manage a Blender mesh's Multires modifier
 - `bl_push_out_of`: Push a Blender mesh out of another to a clearance
+- `bl_reference_sheet`: Read a turnaround sheet's views in Blender
 - `bl_remesh_mesh`: Remesh a closed Blender mesh in place
 - `bl_retopo_density_map`: Measure how dense a Blender mesh is where
 - `bl_retopo_edge_flow`: Set an edge loop of a Blender quad mesh onto the smooth curve through the rings ...
@@ -179,7 +182,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_sculpt_line_project`: Flatten every vertex of a Blender mesh on one side of a world plane onto it
 - `bl_sculpt_mask`: Make, change or read a Blender mesh's sculpt mask by rule
 - `bl_sculpt_stroke`: Sculpt a Blender mesh along a stroke of world points or a curve
-- `bl_sdf_union`: Fuse capsule chains
+- `bl_sdf_union`: A creature's, animal's or organic body in Blender
 - `bl_set_face_sets`: Make, extend or clear a Blender mesh's sculpt face sets
 - `bl_set_metaball`: Edit an existing Blender metaball
 - `bl_set_object_mode`: Put a Blender object into a mode
@@ -201,17 +204,21 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_print_split`: Cut a Blender mesh larger than a printer's build volume into parts that fit ...
 - `bl_print_wall_thickness`: Find a Blender mesh's walls thinner than a nozzle or resin threshold
 
-### Blender: Mesh Operations (`blender_mesh_ops`, 11 tools)
+### Blender: Mesh Operations (`blender_mesh_ops`, 15 tools)
 
 - `bl_beautify_faces`: Beautify a Blender mesh's triangles
 - `bl_bevel_vertices`: Bevel Blender mesh vertices
+- `bl_collision_cap`: Build one closed collision solid under a walkable Blender surface
+- `bl_hard_surface_detail`: Hard-surface detail on a Blender mesh in one call
 - `bl_island_ids_attribute`: Write each connected piece of a Blender mesh's number into an integer face or ...
+- `bl_loft_strip_on_surface`: Loft a quad strip along a region of a reference mesh in Blender
 - `bl_make_faces_planar`: Make Blender mesh faces planar
 - `bl_mesh_diff`: Compare two Blender meshes
 - `bl_mesh_intersect`: Intersect
 - `bl_modifier_cost`: Measure a Blender mesh object's modifier stack one modifier at a time, on a copy
 - `bl_poke_faces`: Poke Blender mesh faces
 - `bl_randomize_vertices`: Randomize Blender mesh vertices
+- `bl_retopo_regions`: One quad retopology of a closed Blender mesh whose material borders land on the ...
 - `bl_rotate_edges`: Rotate Blender mesh edges
 - `bl_slide_vertices`: Slide Blender mesh vertices along their own edges by a share of each edge's ...
 
@@ -240,7 +247,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_set_texture_space`: Set or freeze the texture space of a Blender mesh, curve, text or metaball
 - `bl_snap_vertices_to_grid`: Round a Blender mesh's vertices to a grid step per axis, in local or world space
 
-### Blender: Scene Tools & Audits (`blender_scene_tools`, 21 tools)
+### Blender: Scene Tools & Audits (`blender_scene_tools`, 22 tools)
 
 - `bl_apply_visual_transform`: Write where Blender's constraints and parent put objects or pose bones into ...
 - `bl_link_collection`: Link an existing Blender collection under another collection or a scene's root ...
@@ -251,6 +258,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_object_drop_to_floor`: Move Blender objects straight down or up until their lowest point rests on a ...
 - `bl_object_scatter`: Scatter copies of Blender objects over a mesh surface
 - `bl_object_select_by_rule`: Select the Blender objects that match every rule given
+- `bl_objects_in_box`: Which objects of the current Blender scene lie inside
 - `bl_orient_to_surface`: Stand Blender objects on a mesh
 - `bl_rescale_scene`: Rescale a whole Blender scene about a pivot
 - `bl_scene_dependency_report`: What each Blender object depends on

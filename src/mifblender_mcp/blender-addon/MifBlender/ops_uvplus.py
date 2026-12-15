@@ -871,6 +871,104 @@ def _clip_area(subject, clip):
     return _poly_area(out) if len(out) >= 3 else 0.0
 
 
+_COVERAGE_SIZE = 512
+
+
+def _mark_tile(mask, tri):
+    """Union at texel centres, as in export_uv_layout. A collapsed UV triangle has no interior."""
+    from .ops_uv import _raster_triangles
+    a, b = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
+    area2 = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
+    _raster_triangles(mask, tri[abs(area2) > 2e-15] * mask.shape[0])
+
+
+def _special_layout(label):
+    from .ops_mesh import _CONV_LIGHTMAP_NAME
+    lower = label.casefold()
+    return _CONV_LIGHTMAP_NAME.search(label) or any(
+        word in lower for word in ("trim", "tiling", "tiled", "tileable", "udim"))
+
+
+def _material_coverage(obj, params):
+    """Only materials on faces of the queried mesh. Resolve object overrides before grouping users."""
+    from .ops_mesh import _LOW_FILL
+    import numpy as np
+
+    slots = obj.material_slots
+    used = {p.material_index for p in obj.data.polygons}
+    groups = {slots[i].material: [] for i in used if i < len(slots) and slots[i].material}
+    if not groups:
+        return []
+    for other in bpy.data.objects:
+        if other.type != "MESH" or other.data is None:
+            continue
+        relevant = {i: s.material for i, s in enumerate(other.material_slots) if s.material in groups}
+        if not relevant:
+            continue
+        assigned = {p.material_index for p in other.data.polygons}
+        for mat in set(relevant.values()):
+            indices = [i for i, m in relevant.items() if m == mat and i in assigned]
+            if indices:
+                groups[mat].append((other, indices))
+
+    rows = []
+    want = params.get("uvLayer") or params.get("layer")
+    for mat, users in sorted(groups.items(), key=lambda pair: pair[0].name):
+        mask = np.zeros((_COVERAGE_SIZE, _COVERAGE_SIZE), dtype=bool)
+        quiet = _special_layout(mat.name)
+        if mat.use_nodes and mat.node_tree:
+            for node in mat.node_tree.nodes:
+                image = getattr(node, "image", None)
+                if image and (image.source == "TILED" or _special_layout(image.name)):
+                    quiet = True
+                if node.type == "MAPPING" and any(abs(x) > 1 + _EPS for x in node.inputs["Scale"].default_value):
+                    quiet = True
+        missing, seen = [], set()
+        for other, indices in users:
+            me = other.data
+            if other.mode != "OBJECT" or not me.uv_layers or (want and me.uv_layers.get(want) is None):
+                missing.append(other.name)
+                continue
+            name = _uv_layer_name(other, params, "measured")
+            quiet = quiet or _special_layout(name) or _special_layout(other.name)
+            # Linked objects with the same assignment already share their UVs.
+            key = (me, tuple(indices))
+            if key in seen:
+                quiet = True
+                continue
+            seen.add(key)
+            me.calc_loop_triangles()
+            uv = np.asarray(_read_uvs(me, name), dtype=np.float64).reshape(-1, 2)
+            nt = len(me.loop_triangles)
+            slot_ids = np.empty(nt, dtype=np.int32)
+            me.loop_triangles.foreach_get("material_index", slot_ids)
+            loops = np.empty(nt * 3, dtype=np.int32)
+            me.loop_triangles.foreach_get("loops", loops)
+            tri = uv[loops.reshape(-1, 3)[np.isin(slot_ids, indices)]]
+            if not len(tri):
+                continue
+            if not np.isfinite(tri).all():
+                missing.append(other.name)
+                continue
+            # Outside the tile, or long strips spanning it, may be deliberate repeats or trim bands.
+            spans = np.ptp(tri, axis=1)
+            if (tri.min() < -_EPS or tri.max() > 1 + _EPS or
+                    np.any((spans.max(axis=1) >= .99) & (spans.min(axis=1) <= .25))):
+                quiet = True
+            _mark_tile(mask, tri)
+        share = _r(mask.mean())
+        row = {"material": mat.name, "objects": sorted(o.name for o, _ in users),
+               "coveredShare": None if missing else share, "gridSize": _COVERAGE_SIZE}
+        if missing:
+            row["unmeasuredObjects"] = sorted(missing)
+        elif not quiet and share < _LOW_FILL:
+            action = ("bl_uv_pack(objects=...) packs these meshes together for a shared atlas."
+                      if len(users) > 1 else "bl_uv_pack(object=...) packs the islands into one tile.")
+            row["fillNote"] = "%.1f%% covered. %s" % (100 * share, action)
+        rows.append(row)
+    return rows
+
+
 def op_uv_overlap_report(params):
     """Measure where a UV layout overlaps itself: each pair of islands that shares UV area, and each island folded onto
     itself, with the area shared and the faces involved.
@@ -883,8 +981,9 @@ def op_uv_overlap_report(params):
     Every triangle pair whose UV boxes meet is clipped exactly (Sutherland-Hodgman), so the area is the shared area, not
     a box estimate - a pair that only touches along an edge has none. Reply: pairs [{islands [a, b], area, shareOfSmaller,
     facesA, facesB}], folded [{island, area, faces}] (an island whose own faces cover each other: a fold or a flipped
-    face), overlapArea, uvArea, overlapShare, facesInvolved, lightmapClean (no pair and no fold). A read; nothing is
-    written.
+    face), overlapArea, uvArea, overlapShare, facesInvolved, lightmapClean (no pair and no fold).
+    materialCoverage measures the 0-1 tile across each material's mesh users on a 512 by 512 grid.
+    Read only.
     """
     reject_unknown(params, UV_OVERLAP_REPORT_PARAMS, "uv_overlap_report")
     what = "measured"
@@ -965,6 +1064,7 @@ def op_uv_overlap_report(params):
     total = sum(pair_area.values()) + sum(fold_area.values())
     out = {"object": obj.name, "layer": name, "islandCount": n_islands, "triangles": n,
            "candidatePairsClipped": len(seen), "minArea": min_area,
+           "materialCoverage": _material_coverage(obj, params),
            "islandPairsOverlapping": len(pairs), "islandsFolded": len(folds),
            "pairs": [{"islands": list(k_), "area": _r(pair_area[k_], 9),
                       "shareOfSmaller": _r(pair_area[k_] / min(isl_area[k_[0]], isl_area[k_[1]]), 4)

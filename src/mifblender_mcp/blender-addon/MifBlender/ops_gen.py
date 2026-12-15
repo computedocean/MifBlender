@@ -32,6 +32,7 @@ generated texture looks "off" in a way nobody can name.
 
 import json
 import os
+import random
 import tempfile
 import time
 import urllib.error
@@ -697,7 +698,7 @@ def op_gen_image(params):
                             "host", "server", "timeout"), "gen_image")
     host = _host(params)
     prompt = take(params, "prompt", required=True)
-    seed = take_int(params, "seed", default=0)
+    seed = _take_seed(params)
     variant = str(take(params, "variant", default="schnell"))
     width = take_int(params, "width", default=1024)
     height = take_int(params, "height", default=1024)
@@ -725,7 +726,7 @@ def op_gen_mesh(params):
     # Unique per run so the counter ComfyUI appends restarts at 1. That is what makes the
     # written filename derivable when the export node reports no output at all.
     run_prefix = "%s_%s" % (prefix, uuid.uuid4().hex[:8])
-    seed = take_int(params, "seed", default=0)
+    seed = _take_seed(params)
     steps = take_int(params, "steps", default=30)
     octree = take_int(params, "octree", default=512)
     guidance = take_float(params, "guidance", default=5.0)
@@ -743,6 +744,8 @@ def op_gen_mesh(params):
                                  "Hy3DVAEDecode", "Hy3DExportMesh"))
     if image_path:
         image = _upload_image(host, str(image_path))
+    elif isinstance(image, str):
+        image = _input_image(host, image)
     wf = _wf_shape(info, [str(image), 0] if not isinstance(image, list) else image,
                    run_prefix, seed, steps, octree, guidance)
     # LoadImage feeds the shape node when the caller supplied a filename.
@@ -771,7 +774,7 @@ def op_gen_texture(params):
     mesh_path = take(params, "meshPath", "mesh_path", required=True)
     prefix = str(take(params, "prefix", default="MifGen/mesh"))
     run_prefix = "%s_%s" % (prefix, uuid.uuid4().hex[:8])
-    seed = take_int(params, "seed", default=0)
+    seed = _take_seed(params)
     steps = take_int(params, "steps", default=15)
     view_size = take_int(params, "viewSize", default=512)
     timeout = take_int(params, "timeout", default=2400)
@@ -831,7 +834,7 @@ def op_gen_asset(params):
     host = _host(params)
     prompt = take(params, "prompt", required=True)
     name = take(params, "name", default=None)
-    seed = take_int(params, "seed", default=0)
+    seed = _take_seed(params)
     variant = str(take(params, "variant", default="schnell"))
     want_texture = take_bool(params, "texture", default=True)
     do_import = take_bool(params, "importResult", "import_result", default=True)
@@ -886,6 +889,44 @@ def op_gen_asset(params):
 # ---------------------------------------------------------------------------
 # helpers that need the HTTP layer
 # ---------------------------------------------------------------------------
+
+def _take_seed(params):
+    """The call's seed; 0 (the default) draws one (audit mcp#29, 2026-12-11). The help said "seed=0 means random" while
+    0 was sent to the sampler as seed 0, so every unseeded call made the same thing. The seed used is in the reply, so
+    a result can be made again."""
+    seed = take_int(params, "seed", default=0)
+    return seed if seed else random.SystemRandom().randrange(1, 2 ** 31)
+
+
+def _view_exists(host, filename, subfolder, kind):
+    """True when ComfyUI's /view serves filename from its `kind` folder (input or output)."""
+    query = urllib.parse.urlencode({"filename": filename, "subfolder": subfolder, "type": kind})
+    try:
+        with urllib.request.urlopen("http://%s/view?%s" % (host.rstrip("/"), query), timeout=60) as resp:
+            return 200 <= getattr(resp, "status", 200) < 300
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
+def _input_image(host, image):
+    """A ComfyUI image name as LoadImage can read it: from the INPUT folder.
+
+    gen_image saves its picture in output/MifGen/, and gen_mesh's help says to pass gen_image's name, but LoadImage reads
+    only the input folder, so that hand-off was refused with "Invalid image file" (audit mcp#28, 2026-12-11; gen_asset
+    met the same thing on 2026-09-13). A name already in the input folder is used as is. Otherwise it is looked for in
+    the output folder (as given, then under MifGen/, where gen_image saves), pulled back through /view and uploaded,
+    as gen_asset does."""
+    name = str(image).replace("\\", "/")
+    sub, _, base = name.rpartition("/")
+    if _view_exists(host, base, sub, "input"):
+        return name
+    for folder in ([sub] if sub else []) + ([] if sub else ["MifGen", ""]):
+        if _view_exists(host, base, folder, "output"):
+            return _upload_image(host, _download_output(host, base, folder))
+    raise MifOpError("gen_mesh: no image named '%s' in ComfyUI's input folder, nor in its output folder (as given or "
+                     "under MifGen/, where gen_image saves). Pass a name from gen_image's images, or imagePath with a "
+                     "file on this machine." % name)
+
 
 def _upload_image(host, path):
     """A local image file -> ComfyUI's input dir. Returns the name to use in LoadImage."""

@@ -741,6 +741,40 @@ def _hfm_parse(params, tail):
     return body, garments, layer, res, reach, band, margin, cull, keep_v, boxes, out_path
 
 
+def _hfm_wrap_uvs(tri_rows):
+    """(rows, report): each triangle lying in a UV tile other than 1001 moved into 0-1 by whole tiles, as the engine reads
+    it - or report None when none was moved.
+
+    WRAPPED, NOT REFUSED (1.5.6, spec L12991, found 2026-12-06): a MetaHuman body exported with its UV0 in UDIM tile 1002
+    was refused "outside 0-1", though the engine wraps the UVs it samples the map with (MetaHumanGeometryRemoval.cpp:338,
+    352-364), so the 0-1 map is the right one. A triangle's tile is its centroid's; one crossing a tile border keeps its
+    UVs and is counted, since no whole-tile shift puts it inside."""
+    import math                                                       # noqa: PLC0415
+    out, tiles, moved, crossing = [], {}, 0, 0
+    for vids, uvs in tri_rows:
+        cu = sum(u for u, _v in uvs) / 3.0
+        cv = sum(v for _u, v in uvs) / 3.0
+        tu, tv = math.floor(cu), math.floor(cv)
+        if tu == 0 and tv == 0:
+            out.append((vids, uvs))
+            continue
+        shifted = [(u - tu, v - tv) for u, v in uvs]
+        if any(not (-1e-6 <= c <= 1.0 + 1e-6) for uv in shifted for c in uv):
+            crossing += 1
+            out.append((vids, uvs))
+            continue
+        tile = 1001 + tu + 10 * tv
+        tiles[tile] = tiles.get(tile, 0) + 1
+        moved += 1
+        out.append((vids, shifted))
+    if not moved and not crossing:
+        return out, None
+    return out, {"trianglesWrapped": moved, "fromTiles": dict(sorted(tiles.items())) or None,
+                 "trianglesCrossingTiles": crossing,
+                 "note": "UVs outside 0-1 were read by whole tiles into 0-1, as the engine samples the map (it wraps "
+                         "the UVs); a triangle crossing a tile border keeps its UVs"}
+
+
 def op_bake_hidden_face_map(params):
     """Bake a body hidden-face map from garments: black where a garment covers the body, a gray band at the edges, white
     elsewhere, in the body's UV layout - the mask a MetaHuman outfit hides the body with.
@@ -757,6 +791,9 @@ def op_bake_hidden_face_map(params):
     from an uncovered one are 0, the rest of the covered ones 0.5, uncovered ones 1; keep [{min, max}] world boxes are
     forced to 1 (wrists and ankles left showing). margin (default 4) bleeds the values that many texels past the UV
     islands' edges. outputPath writes an 8-bit PNG (overwrite, default true); the image stays in the file either way.
+
+    UVs outside 0-1 (a body in UDIM tile 1002) are read by whole tiles into 0-1, as the engine samples the map; the reply's
+    uvWrapped counts them (None when none moved).
 
     Reply: the texel counts at 0, 0.5 and 1 and the covered share, and the engine's rule applied to this map:
     trianglesRemoved (every texel at or under maxCullValue) and verticesShrunk (on a texel between the two values), of
@@ -810,6 +847,7 @@ def op_bake_hidden_face_map(params):
         evb.to_mesh_clear()
     if not tri_rows:
         raise MifOpError("'%s' has no faces. %s" % (body.name, tail))
+    tri_rows, wrapped = _hfm_wrap_uvs(tri_rows)
     value = np.full((res, res), -1.0)          # -1: no triangle covers the texel
     owner = {}
     covered_px = np.zeros((res, res), dtype=bool)
@@ -909,6 +947,7 @@ def op_bake_hidden_face_map(params):
         saved = out_path
     return {"body": body.name, "garments": [g.name for g in garments], "uvMap": layer.name, "image": image.name,
             "resolution": res, "savedTo": saved, "maxDistance": reach, "grayBand": band, "margin": margin,
+            "uvWrapped": wrapped,
             "texels": {"black": n0, "gray": ngray, "white": n1, "outsideUv": int((~filled).sum())},
             "coveredShare": round((n0 + ngray) / float(max(1, n0 + ngray + n1)), 6),
             "engineCheck": {"maxCullValue": cull, "minKeepValue": keep_v, "trianglesRemoved": removed,
@@ -1209,7 +1248,8 @@ def op_create_udim_image(params):
 # --------------------------------------------------------------------------------------------- paint_texture
 
 _PAINT_KEYS = ("image", "material", "input", "object", "uvMap", "layers", "symmetry", "palette", "base")
-_PAINT_LAYER_KEYS = ("fill", "mask", "opacity", "blend", "tiles", "name")
+_PAINT_LAYER_KEYS = ("fill", "mask", "opacity", "blend", "tiles", "name", "growPx")
+_PAINT_GROW_MAX = 64
 _PAINT_MASK_KINDS = ("faces", "vertexGroup", "uvBox", "strokes", "image")
 _PAINT_BLENDS = ("MIX", "MULTIPLY", "ADD", "ERASE_ALPHA")
 _PAINT_NOTES = {
@@ -1265,6 +1305,24 @@ def _paint_color(raw, palette, where, tail):
     return col + [1.0] if len(col) == 3 else col
 
 
+def _paint_grow(np, m, r):
+    """The mask dilated by r pixels (a disc): each pixel takes the largest value within r of it, so a face's painted
+    value reaches r pixels past its rasterised edge and never further. Edges are not wrapped.
+
+    GROW (1.5.6, spec L13022, found 2026-12-06): a vertex-group mask painted into a hide map left the smallest faces
+    (toe tips) partly uncovered at 2048 px - rasterised to fewer texels than the engine samples - so they stayed and
+    showed through. Growing the painted value 4 px fixed it, done outside Blender until now."""
+    h, w = m.shape
+    pad = np.zeros((h + 2 * r, w + 2 * r), dtype=m.dtype)
+    pad[r:r + h, r:r + w] = m
+    out = m.copy()
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            if (dx or dy) and dx * dx + dy * dy <= r * r:
+                np.maximum(out, pad[r + dy:r + dy + h, r + dx:r + dx + w], out=out)
+    return out
+
+
 def _paint_parse_layer(i, lay, ctx, tail):
     """One layer checked whole - every refusal here fires before a pixel is written."""
     where = "layers[%d]" % i
@@ -1304,6 +1362,14 @@ def _paint_parse_layer(i, lay, ctx, tail):
     if blend not in _PAINT_BLENDS:
         raise MifOpError("%s.blend '%s' is not one of %s. %s" % (where, blend, ", ".join(_PAINT_BLENDS), tail))
     out["blend"] = blend
+    grow = lay.get("growPx", 0)
+    if isinstance(grow, bool) or not isinstance(grow, int) or not 0 <= grow <= _PAINT_GROW_MAX:
+        raise MifOpError("%s.growPx takes a whole number of pixels 0-%d, got %r. %s" % (where, _PAINT_GROW_MAX, grow,
+                                                                                       tail))
+    if grow and lay.get("mask") is None:
+        raise MifOpError("%s.growPx grows a mask, and this layer has none (it paints the whole image). %s"
+                         % (where, tail))
+    out["growPx"] = grow
     mask = lay.get("mask")
     if mask is None:
         out["mask"] = None
@@ -1512,9 +1578,11 @@ def op_paint_texture(params):
                                        unwrap)
       layers [{fill {color | image}, mask {faces [i] | 'all' | vertexGroup | uvBox [u0, v0, u1, v1] |
               strokes [{points [[u, v]], radiusPx 4, strength 1, falloff SMOOTH|LINEAR|CONSTANT}] | image},
-              opacity 0-1, blend MIX|MULTIPLY|ADD|ERASE_ALPHA, tiles [1001], name}]   bottom first; no mask paints the
+              opacity 0-1, blend MIX|MULTIPLY|ADD|ERASE_ALPHA, tiles [1001], growPx, name}]   bottom first; no mask paints the
                                        whole image; a vertexGroup mask is the weight; tiles keeps a mesh mask to faces
-                                       whose UVs sit in those tiles
+                                       whose UVs sit in those tiles; growPx (0-64) dilates the layer's mask that
+                                       many pixels (a disc) before compositing - small faces fully covered, nothing
+                                       painted further out than that; the row says grownPx
     Colours are written as the image stores them: for an 8-bit sRGB image, the value a colour picker shows. A tiled
     image is refused (Python reaches its first tile only). The image is painted in memory; save_image writes it.
     """
@@ -1607,6 +1675,11 @@ def op_paint_texture(params):
             else:
                 mp = _pixels_of(np, val)
                 m = (0.2126 * mp[..., 0] + 0.7152 * mp[..., 1] + 0.0722 * mp[..., 2]).astype(np.float32)
+        grown = 0
+        if lay.get("growPx"):
+            before = int((m > 0).sum())
+            m = _paint_grow(np, m, lay["growPx"])
+            grown = int((m > 0).sum()) - before
         src = (np.broadcast_to(np.array(lay["color"], dtype=np.float32), (h, w, 4)) if "color" in lay
                else _pixels_of(np, lay["fillImage"]))
         a = np.clip(m, 0.0, 1.0) * lay["opacity"] * src[..., 3]
@@ -1627,7 +1700,8 @@ def op_paint_texture(params):
         rows.append({"name": lay["name"], "blend": blend, "opacity": lay["opacity"],
                      "mask": lay["mask"][0] if lay["mask"] else None, "coveragePx": covered,
                      "coverageShare": round(covered / float(w * h), 6), "meanStrength": round(float(m.mean()), 6),
-                     "mirroredFaces": mirrored, "tiles": lay.get("tiles")})
+                     "mirroredFaces": mirrored, "tiles": lay.get("tiles"),
+                     **({"growPx": lay["growPx"], "grownPx": grown} if lay.get("growPx") else {})})
     img.pixels.foreach_set(canvas.ravel())
     img.update()
     out = {"image": img.name, "size": [w, h], "layers": rows, "base": base.name if base is not None else None,
@@ -3614,10 +3688,16 @@ def _read_pixels_of(ref, tail):
 # under the bake's own names, and measured: the base color's luminance detail at three scales before and after.
 _CM_KEYS = {"object", "folder", "pattern", "maps", "layers", "outFolder", "overwrite", "seed", "format", "quality"}
 _CM_MAPS = {"baseColor": "BC", "roughness": "R", "metallic": "M", "ao": "AO", "curvature": "Curv", "position": "Pos"}
-_CM_TYPES = ("cavity", "edge", "height", "noise", "image")
+_CM_TYPES = ("cavity", "edge", "height", "noise", "image", "islandedge")
 _CM_BLENDS = ("multiply", "mix", "overlay", "screen", "add")
 _CM_LAYER_KEYS = {"type", "blend", "amount", "color", "roughness", "metallic", "scale", "octaves", "power", "levels",
-                  "invert", "image", "axis", "gain", "seed"}
+                  "invert", "image", "axis", "gain", "seed", "widthPx", "falloffPx", "saveMask"}
+# AN ISLAND'S OUTLINE (1.5.6, spec L14011, FOUND 2026-12-10 texturing a glowing-edged accessory): every outline followed
+# an island border, and "texels within N px of their island's edge, with a falloff" was a local distance transform on an
+# exported UV layout. islandEdge measures each covered texel's distance to its island's border - the UV seams and open
+# mesh edges as segments, so two islands touching in the layout keep their own borders - 1 within widthPx, then
+# exp(-(d - widthPx) / falloffPx), 0 past the reach. The reach stops at widthPx + 8 falloffPx (exp(-8) = 0.0003).
+_CM_EDGE_MAX_REACH = 256.0
 
 
 def _cm_read(path, tail):
@@ -3713,7 +3793,8 @@ def _cm_layer_plan(raw, k, tail):
     t = str(raw.get("type", "")).lower()
     if t not in _CM_TYPES:
         raise MifOpError("layers[%d].type is one of %s, got %r. %s" % (k, ", ".join(_CM_TYPES), raw.get("type"), tail))
-    dflt_blend = {"cavity": "multiply", "edge": "screen", "height": "multiply", "noise": "overlay", "image": "mix"}[t]
+    dflt_blend = {"cavity": "multiply", "edge": "screen", "height": "multiply", "noise": "overlay", "image": "mix",
+                  "islandedge": "screen"}[t]
     blend = str(raw.get("blend", dflt_blend)).lower()
     if blend not in _CM_BLENDS:
         raise MifOpError("layers[%d].blend is one of %s, got %r. %s" % (k, ", ".join(_CM_BLENDS), raw.get("blend"), tail))
@@ -3747,11 +3828,104 @@ def _cm_layer_plan(raw, k, tail):
     octaves = raw.get("octaves", 4)
     if not isinstance(octaves, int) or isinstance(octaves, bool) or not 1 <= octaves <= 8:
         raise MifOpError("layers[%d].octaves is 1-8, got %r. %s" % (k, octaves, tail))
+    if t != "islandedge" and any(raw.get(key) is not None for key in ("widthPx", "falloffPx", "saveMask")):
+        raise MifOpError("layers[%d]: widthPx, falloffPx and saveMask belong to type islandEdge, not %s. %s"
+                         % (k, t, tail))
+    width_px, falloff_px = unit("widthPx", 4.0, 0.0, 128.0), unit("falloffPx", 0.0, 0.0, 64.0)
+    if t == "islandedge" and width_px == 0.0 and falloff_px == 0.0:
+        raise MifOpError("layers[%d] islandEdge with widthPx 0 and falloffPx 0 marks nothing - give the core a width, a "
+                         "falloff, or both. %s" % (k, tail))
     return {"type": t, "blend": blend, "amount": unit("amount", 0.5), "color": col,
+            "widthPx": width_px, "falloffPx": falloff_px, "saveMask": bool(raw.get("saveMask", False)),
             "roughness": unit("roughness", None), "metallic": unit("metallic", None),
             "scale": unit("scale", 8.0, 0.5, 4096.0), "octaves": octaves, "power": unit("power", 1.3, 0.05, 20.0),
             "gain": unit("gain", 8.0, 0.1, 1000.0), "levels": lv, "invert": bool(raw.get("invert", False)),
             "image": raw.get("image"), "axis": axis, "seed": unit("seed", float(k), -1e6, 1e6)}
+
+
+def _uv_border_segments(tri_uv, tri_verts):
+    """The island borders of a triangulated UV layout: (S, 2, 2) UV segments, each a triangle edge that no other
+    triangle shares with the same UVs at both ends - a seam, or an open edge of the mesh. A quad's or n-gon's own
+    diagonal is shared with matching UVs, so it is not a border. tri_uv (T, 3, 2), tri_verts (T, 3) vertex indices."""
+    import numpy as np                                               # noqa: PLC0415
+    seen = {}
+    for t in range(len(tri_verts)):
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            va, vb = int(tri_verts[t][a]), int(tri_verts[t][b])
+            ua, ub = tri_uv[t][a], tri_uv[t][b]
+            if va > vb:
+                va, vb, ua, ub = vb, va, ub, ua
+            key = (va, vb, round(float(ua[0]), 6), round(float(ua[1]), 6), round(float(ub[0]), 6),
+                   round(float(ub[1]), 6))
+            seen.setdefault(key, []).append((t, a, b))
+    segs = [[tri_uv[t][a], tri_uv[t][b]] for hits in seen.values() if len(hits) == 1 for t, a, b in hits]
+    return np.array(segs, dtype=np.float64).reshape(-1, 2, 2)
+
+
+def _border_distance(segs_px, w, h, reach):
+    """(h, w) float: each texel centre's distance in texels to the nearest segment (pixel coordinates, texel centres at
+    integers), capped at reach. Each segment updates only the texels within reach of it."""
+    import numpy as np                                               # noqa: PLC0415
+    d2 = np.full((h, w), reach * reach, dtype=np.float64)
+    r = int(math.ceil(reach))
+    for (ax, ay), (bx, by) in segs_px:
+        x0, x1 = max(int(math.floor(min(ax, bx))) - r, 0), min(int(math.ceil(max(ax, bx))) + r, w - 1)
+        y0, y1 = max(int(math.floor(min(ay, by))) - r, 0), min(int(math.ceil(max(ay, by))) + r, h - 1)
+        if x1 < x0 or y1 < y0:
+            continue
+        ys, xs = np.mgrid[y0:y1 + 1, x0:x1 + 1]
+        ex, ey = bx - ax, by - ay
+        ll = ex * ex + ey * ey
+        u = np.zeros_like(xs, dtype=np.float64) if ll < 1e-18 else \
+            (((xs - ax) * ex + (ys - ay) * ey) / ll).clip(0.0, 1.0)
+        dd = (xs - (ax + u * ex)) ** 2 + (ys - (ay + u * ey)) ** 2
+        np.minimum(d2[y0:y1 + 1, x0:x1 + 1], dd, out=d2[y0:y1 + 1, x0:x1 + 1])
+    return np.sqrt(d2)
+
+
+def _island_edge_mask(d, cover, width_px, falloff_px):
+    """1 within width_px of the border, exp(-(d - width_px) / falloff_px) beyond it (0 with no falloff), 0 off the
+    islands."""
+    import numpy as np                                               # noqa: PLC0415
+    if falloff_px > 0.0:
+        m = np.where(d <= width_px, 1.0, np.exp(-(d - width_px) / falloff_px))
+    else:
+        m = (d <= width_px).astype(np.float64)
+    return np.where(cover, m, 0.0)
+
+
+def _uv_island_edge(obj_name, w, h, reach, tail):
+    """(cover, distance, layer name) for an object's active UV layer at w x h: the coverage mask and each texel's
+    distance in texels to its island's border, capped at reach."""
+    import numpy as np                                               # noqa: PLC0415
+    cover, layer_name = _uv_cover_mask(obj_name, None, w, h, None, tail)
+    me = bpy.data.objects[str(obj_name)].data
+    layer = me.uv_layers[layer_name]
+    nt = len(me.loop_triangles)
+    uv = np.empty(len(layer.data) * 2, dtype=np.float64)
+    layer.data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2)
+    loops = np.empty(nt * 3, dtype=np.int64)
+    me.loop_triangles.foreach_get("loops", loops)
+    verts = np.empty(nt * 3, dtype=np.int64)
+    me.loop_triangles.foreach_get("vertices", verts)
+    tri = uv[loops.reshape(nt, 3)]
+    segs = _uv_border_segments(tri, verts.reshape(nt, 3))
+    if len(segs):
+        segs = segs - np.floor(segs.min(axis=1, keepdims=True))     # the cover mask's own per-piece wrap
+    segs_px = segs * np.array([w, h], dtype=np.float64) - 0.5
+    return cover, _border_distance(segs_px, w, h, reach), layer_name
+
+
+def _cm_path(val, base):
+    """A map or layer file as given: absolute or '//'-relative as Blender reads it, else (a bare name or a relative path)
+    inside folder when one was passed.
+
+    FOUND 2026-12-10: folder .../tex with maps {baseColor: 'T_X.png'} answered "no file .../<parent>/T_X.png" - a bare
+    name went through os.path.abspath, so it resolved against Blender's working folder, one level up, not the folder."""
+    if base is not None and not val.startswith("//") and not os.path.isabs(val):
+        return os.path.abspath(os.path.join(base, val))
+    return os.path.abspath(bpy.path.abspath(val))
 
 
 def op_compose_maps(params):
@@ -3760,11 +3934,16 @@ def op_compose_maps(params):
     params:
       object + folder [+ pattern]  the bake: bake_texture_set's names (pattern default T_{object}_{suffix}) - BC, R, M,
                                    AO, Curv, Pos - read where present
-      maps {baseColor, roughness, metallic, ao, curvature, position}  or the files by hand (overrides the names)
+      maps {baseColor, roughness, metallic, ao, curvature, position}  or the files by hand (overrides the names); a
+                                   bare name or relative path here, and a layer's image, is read inside folder when
+                                   folder is passed (folder with maps alone needs no object)
       layers [{type, blend, amount, ...}], applied in order:
         type   cavity (1 - AO^power, power 1.3) | edge (curvature over 0.5 x gain 8: the convex edges) | height (position's
                axis z, 1 at the bottom, 0 at the top) | noise (UV-space value noise: scale cells across, octaves 4,
-               seed) | image (a file's red)
+               seed) | image (a file's red) | islandEdge (1.5.6: 1 within widthPx (4) of the texel's UV-island border,
+               then exp(-(d - widthPx) / falloffPx) (falloffPx 0: a hard edge); needs object, a mesh with UVs; the
+               reply reads back coreShare and halfShare of the island texels; saveMask true also writes the mask as
+               <pattern with suffix IslandEdge<k>>.png)
         mask   levels [lo, hi] stretches it, invert flips it, amount (0.5) scales it
         blend  how the base color takes it: multiply (by color, default a dark warm gray) | mix (toward color) |
                overlay (the mask as light and dark, for noise) | screen (lighter toward color) | add
@@ -3787,10 +3966,13 @@ def op_compose_maps(params):
     if not isinstance(maps_raw, dict) or set(maps_raw) - set(_CM_MAPS):
         raise MifOpError("maps is {%s} - file paths; got %r. %s" % (", ".join(_CM_MAPS), maps_raw, tail))
     paths = {}
+    base = None
     if folder is not None:
-        if obj_name is None:
-            raise MifOpError("folder finds the bake's files by object name - pass object too. %s" % tail)
+        if obj_name is None and not maps_raw:
+            raise MifOpError("folder finds the bake's files by object name - pass object too, or maps naming the files "
+                             "in it. %s" % tail)
         base = os.path.abspath(bpy.path.abspath(folder))
+    if folder is not None and obj_name is not None:
         for key, suf in _CM_MAPS.items():
             stem = pattern.replace("{object}", obj_name).replace("{suffix}", suf)
             for ext in (".png", ".exr", ".tga", ".jpg", ".tif"):
@@ -3801,7 +3983,10 @@ def op_compose_maps(params):
     for key, val in maps_raw.items():
         if not isinstance(val, str) or not val:
             raise MifOpError("maps.%s is a file path, got %r. %s" % (key, val, tail))
-        paths[key] = os.path.abspath(bpy.path.abspath(val))
+        paths[key] = _cm_path(val, base)
+        if not os.path.isfile(paths[key]):
+            raise MifOpError("maps.%s: no file %s%s. %s" % (key, paths[key], " (a bare name is read inside folder)"
+                                                          if base is not None else "", tail))
     if "baseColor" not in paths:
         raise MifOpError("no base color to compose onto: %s. Bake one (bake_texture_set types BASE_COLOR) or pass "
                          "maps.baseColor. %s" % ("nothing named %s in %s" % (pattern.replace("{object}", str(obj_name))
@@ -3815,13 +4000,21 @@ def op_compose_maps(params):
     layers = [_cm_layer_plan(r, k, tail) for k, r in enumerate(raw_layers)]
     need = {"cavity": "ao", "edge": "curvature", "height": "position"}
     for k, ly in enumerate(layers):
+        if ly["type"] == "islandedge":
+            ob_e = bpy.data.objects.get(obj_name) if obj_name else None
+            if ob_e is None or ob_e.type != "MESH" or not ob_e.data.uv_layers:
+                raise MifOpError("layers[%d] type islandEdge reads the island borders off a mesh's UV layer: pass "
+                                 "object, a mesh with UVs in this file%s. %s"
+                                 % (k, "" if obj_name is None else " ('%s' is not one)" % obj_name, tail))
         src = need.get(ly["type"])
         if src and src not in paths:
             raise MifOpError("layers[%d] type %s reads the %s map, and there is none: bake it (bake_texture_set types %s) "
                              "or pass maps.%s. %s" % (k, ly["type"], src, {"ao": "AO", "curvature": "CURVATURE",
                                                                          "position": "POSITION"}[src], src, tail))
-        if ly["type"] == "image" and not os.path.isfile(os.path.abspath(bpy.path.abspath(ly["image"]))):
-            raise MifOpError("layers[%d].image: no file '%s'. %s" % (k, ly["image"], tail))
+        if ly["type"] == "image":
+            ly["image"] = _cm_path(ly["image"], base)
+            if not os.path.isfile(ly["image"]):
+                raise MifOpError("layers[%d].image: no file '%s'. %s" % (k, ly["image"], tail))
     out_folder = take(params, "outFolder", kind=str)
     out_dir = os.path.abspath(bpy.path.abspath(out_folder)) if out_folder else \
         os.path.join(os.path.dirname(paths["baseColor"]), "composed")
@@ -3847,9 +4040,13 @@ def op_compose_maps(params):
                             .replace("{suffix}", _CM_MAPS[k]) + ext_of[kinds[k]]) for k in writes}
     # EVERY TARGET IS CHECKED LIKE ANY OTHER OUTPUT (2026-12-10 audit A-06): outFolder was written without the write-root
     # check every other writer makes, so a caller's folder anywhere on disk received the maps.
-    for t in targets.values():
+    # THE ISLAND-EDGE MASK FILES (saveMask), checked with the maps so nothing is written when one is refused
+    mask_paths = {k: os.path.join(out_dir, pattern.replace("{object}", str(obj_name))
+                                  .replace("{suffix}", "IslandEdge%d" % k) + ".png")
+                  for k, ly in enumerate(layers) if ly["saveMask"]}
+    for t in list(targets.values()) + list(mask_paths.values()):
         check_output_path(t, t, "written")
-    taken = [t for t in targets.values() if os.path.isfile(t)]
+    taken = [t for t in list(targets.values()) + list(mask_paths.values()) if os.path.isfile(t)]
     if taken and not overwrite:
         raise MifOpError("%s already exist(s); pass overwrite true, or another outFolder. %s" % (", ".join(taken), tail))
     if any(os.path.abspath(t) == os.path.abspath(paths.get(k, "")) for k, t in targets.items()) and not overwrite:
@@ -3886,6 +4083,7 @@ def op_compose_maps(params):
         return cache[key]
     seed0 = take_float(params, "seed", default=0.0)
     resolved = []
+    mask_files = []
     for k, ly in enumerate(layers):
         t = ly["type"]
         if t == "cavity":
@@ -3897,6 +4095,12 @@ def op_compose_maps(params):
             m = 1.0 - src("position")[..., "xyz".index(ly["axis"])].clip(0, 1)
         elif t == "noise":
             m = _cm_noise(h, w, ly["scale"], ly["octaves"], seed0 * 7919 + ly["seed"] * 104729 + 17)
+        elif t == "islandedge":
+            reach = min(ly["widthPx"] + 8.0 * ly["falloffPx"] + 1.0, _CM_EDGE_MAX_REACH)
+            if "edge" not in cache or cache["edge"][0] < reach:
+                cache["edge"] = (reach,) + _uv_island_edge(obj_name, w, h, reach, tail)
+            _r, e_cover, e_dist, _ln = cache["edge"]
+            m = _island_edge_mask(e_dist, e_cover, ly["widthPx"], ly["falloffPx"])
         else:
             m = _cm_fit(_cm_read(ly["image"], tail)[0], h, w)[..., 0]
         if ly["levels"] is not None:
@@ -3927,9 +4131,17 @@ def op_compose_maps(params):
             rough = rough * (1.0 - m * a) + ly["roughness"] * m * a
         if ly["metallic"] is not None:
             metal = metal * (1.0 - m * a) + ly["metallic"] * m * a
-        resolved.append({"type": t, "blend": blend, "amount": a, "maskMean": round(float(m.mean()), 4),
-                         "color": [round(float(x), 4) for x in c], "roughness": ly["roughness"],
-                         "metallic": ly["metallic"]})
+        row = {"type": t, "blend": blend, "amount": a, "maskMean": round(float(m.mean()), 4),
+               "color": [round(float(x), 4) for x in c], "roughness": ly["roughness"], "metallic": ly["metallic"]}
+        if t == "islandedge":
+            n_cov = max(int(e_cover.sum()), 1)
+            row.update({"widthPx": ly["widthPx"], "falloffPx": ly["falloffPx"], "uvLayer": _ln,
+                        # THE SHARE READ BACK: of the island texels, those in the core and those the glow lifts past 0.5
+                        "coreShare": round(float((e_cover & (e_dist <= ly["widthPx"])).sum()) / n_cov, 4),
+                        "halfShare": round(float((e_cover & (m >= 0.5)).sum()) / n_cov, 4)})
+            if ly["saveMask"]:
+                mask_files.append((k, m.copy()))
+        resolved.append(row)
     after = measured(col)
     os.makedirs(out_dir, exist_ok=True)
     out_files = {}
@@ -3965,6 +4177,24 @@ def op_compose_maps(params):
         finally:
             bpy.data.images.remove(im)
         out_files[key] = path
+    for k, m in mask_files:
+        # THE MASK AS A FILE (saveMask): Non-Color PNG, the mask in all three channels, beside the composed maps
+        path = mask_paths[k]
+        rgba = np.ones((h, w, 4), dtype=np.float32)
+        rgba[..., :3] = m[..., None]
+        im = bpy.data.images.new("MifCompose_mask%d" % k, width=w, height=h, alpha=False)
+        try:
+            try:
+                colorspace_set(im.colorspace_settings, "Non-Color")
+            except TypeError:
+                pass
+            im.pixels.foreach_set(rgba.ravel())
+            im.filepath_raw, im.file_format = path, "PNG"
+            im.save()
+        finally:
+            bpy.data.images.remove(im)
+        out_files["islandEdgeMask%d" % k] = path
+        resolved[k]["maskFile"] = path
     return {"ok": True, "object": obj_name, "read": paths, "written": out_files, "outFolder": out_dir,
             "formats": kinds, "size": [w, h], "layers": resolved, "detail": {"before": before, "after": after,
                                                           "over": "the object's UV islands" if cover is not None

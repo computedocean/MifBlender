@@ -1063,19 +1063,22 @@ def _finish(job, baked):
 def _status(jid):
     job = _JOBS.get(jid)
     if job is None:
-        return {"unknownJob": True, "jobId": jid, "knownJobs": sorted(_JOBS),
+        return {"ok": False, "unknownJob": True, "jobId": jid, "knownJobs": sorted(_JOBS),
                 "error": "no detail-bake job '%s' in this Blender (never started here, or Blender restarted)" % jid}
     if job.get("result") is not None:
         return job["result"]
     from .ops_gamebake import op_bake_texture_set               # noqa: PLC0415
     try:
         st = op_bake_texture_set({"jobId": job["bakeJob"]})
-    except MifOpError as exc:                                   # a job with a failed map refuses its status
-        st = getattr(exc, "payload", None) or {"error": str(exc)}
+    except MifOpError as exc:                                   # a refused poll (a bad jobId): its status is the error
+        st = getattr(exc, "payload", None) or {"ok": False, "error": str(exc)}
     if st.get("running"):
         return {"jobId": jid, "running": True, "bake": st}
     if not st.get("complete"):
-        raise MifOpError("the bake job ended without every map: %s" % (st.get("error") or st))
+        # RETURNED, NOT RAISED, as bake_texture_set's own failed status is (1.5.6): a poll answers ok:false with the error
+        return {"ok": False, "jobId": jid, "running": False, "complete": False, "bake": st,
+                "mapsDone": st.get("mapsDone"), "failedMap": st.get("failedMap"),
+                "error": "the bake job ended without every map: %s" % (st.get("error") or st)}
     from . import ops_undo                                      # noqa: PLC0415
     ops_undo.poll_writes("recipe_detail_bake")                  # this poll draws into the session: it keeps its step
     try:

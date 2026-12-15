@@ -55,20 +55,41 @@ def _select_attr():
     return "pose" if "select" in bpy.types.PoseBone.bl_rna.properties else "bone"
 
 
-def _path_row(path, max_points, bone=None):
+def even_sample(n, step, cap):
+    """Indices of 0..n-1 every `step` (the last always added), thinned to exactly `cap` evenly spaced ones when there
+    are more - first and last kept, never cut from the start. Returns (indices, listedEvery): the step, or the mean
+    spacing in frames once thinned."""
+    if n <= 0:
+        return [], step
+    grid = list(range(0, n, step))
+    if grid[-1] != n - 1:
+        grid.append(n - 1)
+    if len(grid) <= cap:
+        return grid, step
+    if cap == 1:
+        return [grid[0]], n - 1
+    idx = [grid[round(j * (len(grid) - 1) / (cap - 1))] for j in range(cap)]
+    return idx, round((n - 1) / (cap - 1), 3)
+
+
+def _path_row(path, max_points, bone=None, step=1):
+    """A path's points listed every `step` frames (its frame_step), thinned evenly across the WHOLE path to max_points
+    (2026-12-11: every frame was listed whatever frame_step said, and max_points cut from the start, so a sampled read
+    of a long path was impossible). gap is the distance from the previous LISTED point; length, maxGap and minGap are
+    over every frame."""
     pts = list(path.points)
-    rows, gaps, prev = [], [], None
-    for i, p in enumerate(pts):
-        co = tuple(p.co)
-        gap = None if prev is None else math.dist(co, prev)
-        if gap is not None:
-            gaps.append(gap)
-        if i < max_points:
-            rows.append({"frame": path.frame_start + i, "co": rnd(list(co)), "gap": None if gap is None else
-                         round(gap, 6)})
+    gaps = [math.dist(tuple(pts[i].co), tuple(pts[i - 1].co)) for i in range(1, len(pts))]
+    idx, stride = even_sample(len(pts), max(1, int(step or 1)), max_points)
+    rows, prev = [], None
+    for i in idx:
+        co = tuple(pts[i].co)
+        rows.append({"frame": path.frame_start + i, "co": rnd(list(co)),
+                     "gap": None if prev is None else round(math.dist(co, prev), 6)})
         prev = co
     out = {"frameStart": path.frame_start, "frameEnd": path.frame_end - 1, "pointCount": len(pts), "points": rows,
-           "pointsTruncated": len(pts) > max_points, "length": round(sum(gaps), 6),
+           "pointsListed": len(rows), "listedEvery": stride,
+           "pointsTruncated": len(rows) < len(even_sample(len(pts), max(1, int(step or 1)), len(pts) + 1)[0]),
+           "length": round(sum(gaps), 6),
            "maxGap": round(max(gaps), 6) if gaps else None, "minGap": round(min(gaps), 6) if gaps else None,
            "bakeLocation": "HEADS" if bone is not None and path.use_bone_head else ("TAILS" if bone else None),
            "lineThickness": path.line_thickness, "lines": bool(path.lines),
@@ -107,12 +128,8 @@ def _display(params):
                 raise MifOpError("display.%s is true or false, got %r. %s" % (k, v, _TAIL))
             out[attr] = v
         else:
-            if not isinstance(v, (list, tuple)) or len(v) != 3:
-                raise MifOpError("display.%s is [r, g, b] (0-1), got %r. %s" % (k, v, _TAIL))
-            c = finite_floats(list(v), "display." + k)
-            if any(not 0 <= x <= 1 for x in c):
-                raise MifOpError("display.%s components are 0-1, got %r. %s" % (k, v, _TAIL))
-            out[attr] = c
+            from .ops_common import rgb3   # noqa: PLC0415 - RGBA read, alpha dropped and said in inputNotes
+            out[attr] = rgb3(v, "display." + k, _TAIL)
     return out
 
 
@@ -168,7 +185,9 @@ def op_motion_paths(params):
 
     object; bones [names] for bone paths (else the object's own). action CALCULATE (default) | UPDATE | CLEAR. type
     RANGE (default) | CURRENT_FRAME; range SCENE (default) | KEYS_ALL | KEYS_SELECTED | MANUAL with frameStart and
-    frameEnd (both, inclusive); frameBefore / frameAfter for CURRENT_FRAME; frameStep (display); bakeLocation HEADS |
+    frameEnd (both, inclusive); frameBefore / frameAfter for CURRENT_FRAME; frameStep (the display step, and the step
+    the reply lists points at); maxPoints (default 1000) thins the listed points evenly across the whole path, first and
+    last kept, never cut from the start; bakeLocation HEADS |
     TAILS for bones; display {lineThickness 1-6, lines, color, colorPost (4.2+), useCustomColor}; showFrameNumbers and
     the other show_* flags inside display are not taken - they are viewport drawing. A calculate clears the chosen
     paths first (see the module docstring: a bone path keeps its old bake location otherwise). The mode, the active
@@ -312,7 +331,7 @@ def op_motion_paths(params):
             continue
         for attr, v in disp.items():
             setattr(path, attr, v)
-        paths.append(_path_row(path, max_points, bone))
+        paths.append(_path_row(path, max_points, bone, step=avs.frame_step))
     out = {"object": obj.name, "action": action, "paths": paths,
            "settings": {"type": avs.type, "range": avs.range, "frameStart": avs.frame_start, "frameEnd": avs.frame_end,
                         "frameBefore": avs.frame_before, "frameAfter": avs.frame_after, "frameStep": avs.frame_step,
@@ -1693,11 +1712,36 @@ _PS_KEYS = ("object", "name", "action", "actions", "frameRange", "bones", "nameP
             "fadeBonesAboveDeg", "fix", "fadeFrames", "maxPasses", "maxRows")
 
 
+# THE TWIST IS READ AGAINST THE BONE'S REST, AND ONLY WHERE IT IS DEFINED (2026-12-11, found 2026-12-06). It was read
+# off the parent-relative rotation, which carries the bone's rest offset: a thigh hangs about 180 degrees from the
+# pelvis's Y, so at rest q.w and q.y are both near 0 and 2 atan2(q.y, q.w) swings wildly - hinge-only walks listed thigh
+# "flips" of 92-180 degrees on frames that turned 3-13 degrees, and renders showed no pop. Read relative to the rest
+# pose a hinge is a pure swing (twist 0), and the twist about Y is undefined only as the swing nears 180 degrees
+# (sqrt(w^2 + y^2) = cos(swing / 2) -> 0); a jump where either frame swings past _PS_TWIST_SWING_MAX is not judged and
+# is counted in twistUndefined instead. The turn is the same either way (a fixed rest offset cancels in a^-1 b).
+_PS_TWIST_SWING_MAX = 150.0
+
+
+def _twist_swing(q):
+    """(twistDeg about the bone's Y, swingDeg of Y away from its rest) of a rest-relative quaternion."""
+    c = math.sqrt(q.w * q.w + q.y * q.y)
+    swing = math.degrees(2.0 * math.acos(min(1.0, c)))
+    return math.degrees(2.0 * math.atan2(q.y, q.w)), swing
+
+
+def _rest_rel_inv(pb):
+    """The inverse of the bone's rest rotation relative to its parent (armature space for a root bone)."""
+    ml = pb.bone.matrix_local
+    rest = (pb.parent.bone.matrix_local.inverted_safe() @ ml) if pb.parent else ml
+    return rest.to_quaternion().inverted()
+
+
 def _ps_scan(obj, pbs, start, end, turn_lim, twist_lim):
-    """Per frame and bone: parent-relative quaternion, the turn and twist jump against the frame before; and each
-    bone's basis rotation, for the fade."""
+    """Per frame and bone: the rest-relative quaternion (parent-relative, rest offset removed), the turn and twist
+    jump against the frame before; and each bone's basis rotation, for the fade."""
     scene = bpy.context.scene
     rel, basis = {}, {}
+    rest_inv = {pb.name: _rest_rel_inv(pb) for pb in pbs}
     for f in range(start, end + 1):
         scene.frame_set(f)
         mats = {pb.name: pb.matrix.copy() for pb in obj.pose.bones}
@@ -1705,37 +1749,51 @@ def _ps_scan(obj, pbs, start, end, turn_lim, twist_lim):
         for pb in pbs:
             m = mats[pb.name]
             r = (mats[pb.parent.name].inverted_safe() @ m) if pb.parent else m
-            row[pb.name] = r.to_quaternion()
+            row[pb.name] = rest_inv[pb.name] @ r.to_quaternion()
             brow[pb.name] = pb.matrix_basis.to_quaternion()
         rel[f], basis[f] = row, brow
     jumps = {}
     worst_turn, worst_twist = (0.0, None, None), (0.0, None, None)
+    undefined, undefined_bones = 0, {}
     for f in range(start + 1, end + 1):
         row = {}
         for pb in pbs:
             a, b = rel[f - 1][pb.name], rel[f][pb.name]
             d = a.rotation_difference(b).angle
             turn = math.degrees(min(d, 2 * math.pi - d))
-            tw = lambda q: math.degrees(2.0 * math.atan2(q.y, q.w))  # noqa: E731
-            twist = (tw(b) - tw(a) + 180.0) % 360.0 - 180.0
+            (tw_a, sw_a), (tw_b, sw_b) = _twist_swing(a), _twist_swing(b)
+            if max(sw_a, sw_b) > _PS_TWIST_SWING_MAX:
+                twist = None                    # Y points nearly backwards from its rest: no twist to compare
+                undefined += 1
+                undefined_bones[pb.name] = undefined_bones.get(pb.name, 0) + 1
+            else:
+                twist = (tw_b - tw_a + 180.0) % 360.0 - 180.0
             row[pb.name] = (turn, twist)
             if turn > worst_turn[0]:
                 worst_turn = (turn, f, pb.name)
-            if abs(twist) > abs(worst_twist[0]):
+            if twist is not None and abs(twist) > abs(worst_twist[0]):
                 worst_twist = (twist, f, pb.name)
         jumps[f] = row
     seams, flips = [], []
     for f in range(start + 1, end + 1):
         over = sorted(((n, t, w) for n, (t, w) in jumps[f].items() if t > turn_lim), key=lambda x: -x[1])
         if over:
-            seams.append({"frame": f, "bones": [{"bone": n, "turnDeg": round(t, 3), "twistJumpDeg": round(w, 3)}
+            seams.append({"frame": f, "bones": [{"bone": n, "turnDeg": round(t, 3),
+                                                 "twistJumpDeg": None if w is None else round(w, 3)}
                                                 for n, t, w in over]})
         for n, (t, w) in jumps[f].items():
-            if abs(w) > twist_lim:
+            if w is not None and abs(w) > twist_lim:
                 flips.append({"frame": f, "bone": n, "twistJumpDeg": round(w, 3), "turnDeg": round(t, 3)})
     stats = {"maxTurnDeg": round(worst_turn[0], 3), "maxTurnAt": {"frame": worst_turn[1], "bone": worst_turn[2]},
              "maxTwistJumpDeg": round(abs(worst_twist[0]), 3),
-             "maxTwistJumpAt": {"frame": worst_twist[1], "bone": worst_twist[2]}}
+             "maxTwistJumpAt": {"frame": worst_twist[1], "bone": worst_twist[2]},
+             "twistUndefined": undefined}
+    if undefined:
+        top = sorted(undefined_bones.items(), key=lambda kv: -kv[1])[:8]
+        stats["twistUndefinedBones"] = {n: c for n, c in top}
+        stats["twistNote"] = ("%d bone-frame(s) swung more than %g degrees from rest, where a twist about the bone's Y "
+                              "is undefined; their twist jump was not judged (twistJumpDeg null). A turn there is "
+                              "still judged against turnDeg." % (undefined, _PS_TWIST_SWING_MAX))
     return {"jumps": jumps, "basis": basis, "seams": seams, "flips": flips, "stats": stats}
 
 
@@ -1808,9 +1866,10 @@ def op_pose_seams(params):
       bones [..] | namePrefix | all   the bones scanned (default all)
       turnDeg (float)           a seam: a bone whose parent-relative rotation turns more than this in one frame
                                 (default 60; fast authored motion measured up to 44)
-      twistDeg (float)          a flip: a bone whose twist about its own Y relative to its parent jumps more than this
-                                in one frame (default 90) - judged frame to frame, never by the absolute twist, which
-                                goes unstable near a 180-degree fold
+      twistDeg (float)          a flip: a bone whose twist about its own Y relative to its REST pose jumps more than
+                                this in one frame (default 90) - judged frame to frame, never by the absolute twist,
+                                and not at all on a frame where the bone swings more than 150 degrees from rest, where
+                                the twist is undefined (counted in before.twistUndefined, twistJumpDeg null)
       fix (bool)                fade them (default false: read only)
       fadeBonesAboveDeg (float) at a seam frame, every bone turning more than this there is faded with the one that
                                 crossed turnDeg, so the rest of a whole-pose jump goes too (default 15)
@@ -2249,6 +2308,333 @@ def _sc_clear(arm, deepest, grid, lo, cell, limb_set, step):
     return rows
 
 
+
+# ------------------------------------------------------------------------------------------------- anim_style_report
+# FOUND 2026-11-29 (spec "bl_anim_style_report"): keys, points and defects could each be listed, but nothing measured the
+# STYLE of a piece of animation - on ones, twos or threes, how long it holds, how it eases, how evenly it spaces, how
+# smooth its arcs are, how far a child trails its parent. Measured numbers only, no taste judgements. Reads keys through
+# ops_anim._fcurves (the slotted-action path for 4.4+/5.0) and the poses by stepping frames, as pose_seams does; the
+# figures are pure functions below so each one is worked out by hand offline.
+
+_ASR_KEYS = ("object", "name", "action", "referenceAction", "frameStart", "frameEnd", "bones", "namePrefix", "all",
+             "maxBones", "holdTolerance", "maxLag", "maxPoints", "maxChannels")
+_ASR_CADENCE = {1: "ones", 2: "twos", 3: "threes", 4: "fours"}
+_ASR_DOMINANT = 0.6                       # an interval is the cadence when it is at least this share of the intervals
+
+
+def key_cadence(frames, fps, start, end):
+    """Unique key frames in [start, end] -> keysPerSecond, the intervals between them, and the cadence: 'ones', 'twos',
+    'threes' or 'fours' when one interval is at least 60% of them, else 'mixed' (None under two keys)."""
+    ks = sorted({round(f, 3) for f in frames if start - 1e-6 <= f <= end + 1e-6})
+    span_s = (end - start + 1) / float(fps)
+    gaps = [round(b - a, 3) for a, b in zip(ks, ks[1:])]
+    hist = {}
+    for g in gaps:
+        key = int(g) if abs(g - round(g)) < 1e-6 else g
+        hist[key] = hist.get(key, 0) + 1
+    cadence, share = None, None
+    if gaps:
+        top, cnt = max(hist.items(), key=lambda kv: (kv[1], -float(kv[0])))
+        share = cnt / len(gaps)
+        cadence = _ASR_CADENCE.get(top, "every %s" % top) if share >= _ASR_DOMINANT else "mixed"
+    return {"keys": len(ks), "keysPerSecond": round(len(ks) / span_s, 4) if span_s > 0 else None,
+            "intervals": {str(k): v for k, v in sorted(hist.items(), key=lambda kv: float(kv[0]))},
+            "cadence": cadence, "cadenceShare": round(share, 4) if share is not None else None}
+
+
+def pose_holds(frames, values, tol):
+    """Consecutive keys whose every channel value agrees within tol hold the pose: merged runs [{start, end, frames}].
+    frames sorted, values one tuple of channel values per key."""
+    runs, i = [], 0
+    while i < len(frames) - 1:
+        j = i
+        while j < len(frames) - 1 and all(abs(a - b) <= tol for a, b in zip(values[j], values[j + 1])):
+            j += 1
+        if j > i:
+            runs.append({"start": frames[i], "end": frames[j], "frames": round(frames[j] - frames[i], 3)})
+        i = max(j, i + 1)
+    return runs
+
+
+def bezier_ease(p0, h0, h1, p1):
+    """A Bezier segment from key p0 (out handle h0) to key p1 (in handle h1), each (frame, value) -> (easeOut, easeIn):
+    1 minus the handle slope over the segment's mean slope, clamped 0-1 - 0 leaves at the straight-line speed, 1 leaves
+    from rest (a flat handle). None where the segment does not move or a handle has no length."""
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    if dx <= 0 or abs(dy) < 1e-9:
+        return None, None
+    mean = dy / dx
+
+    def one(a, b):
+        hx = b[0] - a[0]
+        if abs(hx) < 1e-9:
+            return None
+        return round(min(1.0, max(0.0, 1.0 - ((b[1] - a[1]) / hx) / mean)), 4)
+    return one(p0, h0), one(h1, p1)
+
+
+def spacing_arc(points):
+    """Per-frame points [(x, y, z)] -> spacing (distance each frame), and the arc: direction change in degrees from
+    one frame's step to the next (skipped where either step is under 1e-6, a held frame)."""
+    steps = [tuple(b[k] - a[k] for k in range(3)) for a, b in zip(points, points[1:])]
+    dist = [math.sqrt(sum(c * c for c in v)) for v in steps]
+    turns = []
+    for (u, lu), (v, lv) in zip(zip(steps, dist), zip(steps[1:], dist[1:])):
+        if lu < 1e-6 or lv < 1e-6:
+            continue
+        c = sum(a * b for a, b in zip(u, v)) / (lu * lv)
+        turns.append(math.degrees(math.acos(max(-1.0, min(1.0, c)))))
+    return dist, turns
+
+
+def _stats(xs, digits=6):
+    if not xs:
+        return {"mean": None, "max": None, "p90": None, "count": 0}
+    ys = sorted(xs)
+    return {"mean": round(sum(ys) / len(ys), digits), "max": round(ys[-1], digits),
+            "p90": round(ys[min(len(ys) - 1, int(math.ceil(0.9 * len(ys))) - 1)], digits), "count": len(ys)}
+
+
+def extremes(signal):
+    """Indices of the strict local maxima and minima of a sampled signal, a plateau counted once at its first frame:
+    [(index, 'max' | 'min')]."""
+    out, n = [], len(signal)
+    i = 1
+    while i < n - 1:
+        j = i
+        while j < n - 1 and abs(signal[j + 1] - signal[i]) < 1e-9:
+            j += 1
+        if j >= n - 1:
+            break
+        a, b, c = signal[i - 1], signal[i], signal[j + 1]
+        if b > a + 1e-9 and b > c + 1e-9:
+            out.append((i, "max"))
+        elif b < a - 1e-9 and b < c - 1e-9:
+            out.append((i, "min"))
+        i = j + 1
+    return out
+
+
+def extreme_lag(parent, child, max_lag):
+    """Each parent extreme matched to the child's first extreme of the same kind 0..max_lag frames later -> lags in
+    frames, and how many parent extremes found a match."""
+    ce = extremes(child)
+    lags = []
+    pe = extremes(parent)
+    for i, kind in pe:
+        hit = next((j - i for j, k in ce if k == kind and 0 <= j - i <= max_lag), None)
+        if hit is not None:
+            lags.append(hit)
+    return lags, len(pe)
+
+
+def _median(xs):
+    ys = sorted(xs)
+    if not ys:
+        return None
+    m = len(ys) // 2
+    return ys[m] if len(ys) % 2 else (ys[m - 1] + ys[m]) / 2.0
+
+
+def style_differences(a, b):
+    """The headline figures of report a less reference b (None where either is missing)."""
+    def g(r, path):
+        for k in path:
+            r = r.get(k) if isinstance(r, dict) else None
+        return r
+    paths = {"keysPerSecond": ("cadence", "keysPerSecond"), "cadenceShare": ("cadence", "cadenceShare"),
+             "heldFrames": ("holds", "heldFrames"), "easeOutMean": ("ease", "easeOutMean"),
+             "easeInMean": ("ease", "easeInMean"), "spacingMean": ("spacing", "mean"),
+             "spacingMax": ("spacing", "max"), "arcTurnMeanDeg": ("arc", "mean"), "arcTurnP90Deg": ("arc", "p90"),
+             "overlapMedianLag": ("overlap", "medianLag")}
+    out = {}
+    for name, path in paths.items():
+        x, y = g(a, path), g(b, path)
+        out[name] = round(x - y, 6) if isinstance(x, (int, float)) and isinstance(y, (int, float)) else None
+    out["cadence"] = [g(a, ("cadence", "cadence")), g(b, ("cadence", "cadence"))]
+    return out
+
+
+def _asr_channel(fc, start, end):
+    kps = [k for k in fc.keyframe_points if start - 1e-6 <= k.co[0] <= end + 1e-6]
+    interp, outs, ins = {}, [], []
+    for k0, k1 in zip(kps, kps[1:]):
+        interp[k0.interpolation] = interp.get(k0.interpolation, 0) + 1
+        if k0.interpolation == "BEZIER":
+            o, i = bezier_ease(tuple(k0.co), tuple(k0.handle_right), tuple(k1.handle_left), tuple(k1.co))
+            if o is not None:
+                outs.append(o)
+            if i is not None:
+                ins.append(i)
+        elif k0.interpolation == "LINEAR" and abs(k1.co[1] - k0.co[1]) > 1e-9:
+            outs.append(0.0)
+            ins.append(0.0)
+    label = fc.data_path + ("[%d]" % fc.array_index)
+    return {"channel": label, "bone": _bone_of_path(fc.data_path), "keys": len(kps), "interpolation": interp,
+            "easeOutMean": round(sum(outs) / len(outs), 4) if outs else None,
+            "easeInMean": round(sum(ins) / len(ins), 4) if ins else None, "_outs": outs, "_ins": ins}
+
+
+def _asr_measure(obj, act, start, end, bones, tol, max_lag, max_points, max_ch, fps):
+    scene = bpy.context.scene
+    _assign_action(obj, act)
+    curves = [fc for fc in _fcurves(obj) if not getattr(fc, "mute", False)]
+    if not curves:
+        raise MifOpError("action '%s' has no curves on '%s'. %s" % (act.name, obj.name, _TAIL))
+    frames = sorted({round(k.co[0], 3) for fc in curves for k in fc.keyframe_points
+                     if start - 1e-6 <= k.co[0] <= end + 1e-6})
+    cad = key_cadence(frames, fps, start, end)
+    vals = [tuple(fc.evaluate(f) for fc in curves) for f in frames]
+    runs = pose_holds(frames, vals, tol)
+    chans = [_asr_channel(fc, start, end) for fc in curves]
+    outs = [x for c in chans for x in c.pop("_outs")]
+    ins = [x for c in chans for x in c.pop("_ins")]
+    chans.sort(key=lambda c: -c["keys"])
+    interp = {}
+    for c in chans:
+        for k, v in c["interpolation"].items():
+            interp[k] = interp.get(k, 0) + v
+    # poses frame by frame: world head (or the object's origin) and each bone's turn from rest
+    tracks = {(pb.name if pb is not None else obj.name): [] for pb in bones} if bones else {obj.name: []}
+    angle = {k: [] for k in tracks}
+    for f in range(start, end + 1):
+        scene.frame_set(f)
+        if bones:
+            mw = obj.matrix_world
+            for pb in bones:
+                tracks[pb.name].append(tuple(mw @ pb.head))
+                angle[pb.name].append(math.degrees(pb.matrix_basis.to_quaternion().angle))
+        else:
+            tracks[obj.name].append(tuple(obj.matrix_world.translation))
+    spacing, arcs, rows = [], [], []
+    for name, pts in tracks.items():
+        dist, turns = spacing_arc(pts)
+        spacing += dist
+        arcs += turns
+        idx, every = even_sample(len(dist), 1, max_points)
+        rows.append({"name": name, "travel": round(sum(dist), 6), "spacing": _stats(dist),
+                     "arc": _stats(turns, 3), "spacingChart": [{"frame": start + 1 + i, "distance": round(dist[i], 6)}
+                                                               for i in idx], "chartEvery": every})
+    pairs = []
+    if bones:
+        chosen = {pb.name: pb for pb in bones}
+        for pb in bones:
+            par = pb.parent
+            while par is not None and par.name not in chosen:
+                par = par.parent
+            if par is None:
+                continue
+            lags, n_ext = extreme_lag(angle[par.name], angle[pb.name], max_lag)
+            pairs.append({"parent": par.name, "child": pb.name, "parentExtremes": n_ext, "matched": len(lags),
+                          "medianLag": _median(lags), "lags": lags[:20]})
+    all_lags = [x for p in pairs for x in p["lags"]]
+    return {"action": act.name, "frameStart": start, "frameEnd": end, "fps": fps, "cadence": cad,
+            "holds": {"count": len(runs), "heldFrames": round(sum(r["frames"] for r in runs), 3),
+                      "longest": max((r["frames"] for r in runs), default=0), "runs": runs[:50],
+                      "tolerance": tol},
+            "ease": {"interpolation": interp, "easeOutMean": round(sum(outs) / len(outs), 4) if outs else None,
+                     "easeInMean": round(sum(ins) / len(ins), 4) if ins else None, "segments": len(outs),
+                     "channels": chans[:max_ch], "channelCount": len(chans),
+                     "channelsTruncated": len(chans) > max_ch},
+            "spacing": _stats(spacing), "arc": _stats(arcs, 3), "tracks": rows,
+            "overlap": {"pairs": pairs, "medianLag": _median(all_lags), "maxLag": max_lag,
+                        "signal": "each bone's turn from rest (degrees) per frame; a lag is a parent extreme to the "
+                                  "child's same-kind extreme 0..maxLag frames later"} if bones else None}
+
+
+def op_anim_style_report(params):
+    """Measure the style of an action on an object or armature: cadence, holds, ease, spacing, arcs and overlap.
+
+    params:
+      object (str)              the object or armature
+      action (str)              default the assigned one; another is assigned for the read and the one before put back
+      referenceAction (str)     also measured over the same frames, and differences = this report less it
+      frameStart, frameEnd      default the action's own range
+      bones [..] | namePrefix | all   (armature) the bones tracked for spacing, arcs and overlap (default: the keyed
+                                bones, the maxBones that travel most)
+      maxBones (int)            default 12
+      holdTolerance (float)     channel values within this hold the pose (default 1e-4)
+      maxLag (int)              overlap: frames a child extreme may trail its parent's (default 12)
+      maxPoints (int)           spacing chart points per track (default 50, thinned evenly)
+      maxChannels (int)         per-channel ease rows (default 20, most keys first)
+    Reply: cadence {keys, keysPerSecond, intervals, cadence (ones, twos, threes, fours or mixed), cadenceShare}, holds
+    {count, heldFrames, longest, runs}, ease {interpolation counts, easeOutMean, easeInMean (0 straight-line speed, 1
+    from rest, read off the Bezier handles), channels}, spacing and arc {mean, max, p90} (arc: direction change per
+    frame, degrees), tracks per bone, overlap {pairs [{parent, child, medianLag}], medianLag}; with referenceAction,
+    reference and differences. Read only: the scene frame and the assigned action are put back.
+    """
+    reject_unknown(params, _ASR_KEYS, "anim_style_report")
+    obj = get_object(take(params, "object", "name", required=True, kind=str))
+    ad = obj.animation_data
+    name = take(params, "action", default=None, kind=str)
+    act = bpy.data.actions.get(name) if name is not None else (ad.action if ad else None)
+    if act is None:
+        raise MifOpError(("no action named %r. " % name if name is not None else
+                          "'%s' has no action assigned - name one with action. " % obj.name) + _TAIL)
+    ref_name = take(params, "referenceAction", default=None, kind=str)
+    ref = bpy.data.actions.get(ref_name) if ref_name is not None else None
+    if ref_name is not None and ref is None:
+        raise MifOpError("no action named %r (referenceAction). %s" % (ref_name, _TAIL))
+    tol = take_float(params, "holdTolerance", default=1e-4)
+    max_lag = finite_int(params.get("maxLag", 12), "maxLag")
+    max_bones = finite_int(params.get("maxBones", 12), "maxBones")
+    max_points = finite_int(params.get("maxPoints", 50), "maxPoints")
+    max_ch = finite_int(params.get("maxChannels", 20), "maxChannels")
+    if not tol >= 0 or max_lag < 0 or max_bones < 1 or max_points < 2 or max_ch < 0:
+        raise MifOpError("holdTolerance 0 or more, maxLag 0 or more, maxBones at least 1, maxPoints at least 2, "
+                         "maxChannels 0 or more. %s" % _TAIL)
+    fs, fe = params.get("frameStart"), params.get("frameEnd")
+    start = finite_int(fs, "frameStart") if fs is not None else int(round(act.frame_range[0]))
+    end = finite_int(fe, "frameEnd") if fe is not None else int(round(act.frame_range[1]))
+    if end <= start:
+        raise MifOpError("frameEnd %d is not after frameStart %d. %s" % (end, start, _TAIL))
+    scene = bpy.context.scene
+    fps = scene.render.fps / scene.render.fps_base
+    explicit = any(params.get(k) is not None for k in ("bones", "namePrefix")) or params.get("all")
+    if obj.type == "ARMATURE":
+        bones = pick_bones(obj, params, "changed", default_all=True)
+    elif explicit:
+        raise MifOpError("bones, namePrefix and all are for an armature; '%s' is a %s. %s" % (obj.name, obj.type, _TAIL))
+    else:
+        bones = []
+    made = obj.animation_data is None                 # a named action on an object without animation data
+    ad = obj.animation_data or obj.animation_data_create()
+    saved = (ad.action, getattr(ad, "action_slot", None), scene.frame_current)
+    try:
+        if bones and not explicit:                  # the keyed bones that travel most
+            _assign_action(obj, act)
+            keyed = {_bone_of_path(fc.data_path) for fc in _fcurves(obj)} - {None}
+            bones = [pb for pb in bones if pb.name in keyed]
+            if len(bones) > max_bones:
+                travel = {}
+                mw = obj.matrix_world
+                for f in (start, (start + end) // 2, end):
+                    scene.frame_set(f)
+                    for pb in bones:
+                        travel.setdefault(pb.name, []).append(mw @ pb.head)
+                bones = sorted(bones, key=lambda pb: -sum((b - a).length for a, b in zip(travel[pb.name],
+                                                                                          travel[pb.name][1:])))
+                bones = bones[:max_bones]
+        elif len(bones) > max_bones:
+            raise MifOpError("%d bones chosen, over maxBones %d - raise maxBones or name fewer. %s"
+                             % (len(bones), max_bones, _TAIL))
+        out = {"object": obj.name, "bonesTracked": [pb.name for pb in bones]}
+        out.update(_asr_measure(obj, act, start, end, bones, tol, max_lag, max_points, max_ch, fps))
+        if ref is not None:
+            r = _asr_measure(obj, ref, start, end, bones, tol, max_lag, max_points, max_ch, fps)
+            out["reference"] = r
+            out["differences"] = style_differences(out, r)
+    finally:
+        if made:
+            obj.animation_data_clear()
+        else:
+            ad.action = saved[0]
+            if saved[1] is not None and "action_slot" in ad.bl_rna.properties:
+                ad.action_slot = saved[1]
+        scene.frame_set(saved[2])
+    return out
+
+
 def _assign_action(obj, act):
     ad = obj.animation_data or obj.animation_data_create()
     ad.action = act
@@ -2267,4 +2653,5 @@ OPS = {
     "match_world_transform": op_match_world_transform,
     "pose_seams": op_pose_seams,
     "self_clipping": op_self_clipping,
+    "anim_style_report": op_anim_style_report,
 }

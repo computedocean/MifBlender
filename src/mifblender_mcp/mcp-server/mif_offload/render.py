@@ -42,8 +42,9 @@ THE CONFIG (path: config, else MIF_RENDER_SEATS, else ~/.mifbridge/render_seats.
               "blender": "C:/Blender/Blender {major}.{minor}/blender.exe", "workDir": "C:/render_work",
               "shell": "powershell", "maxJobs": 1, "minFreeGB": 3, "busyRoot": "C:/Blender"}],
    "localMinFreeGB": 12, "prefer": "local"}
-  shell: "powershell" (a Windows seat: its OpenSSH login shell is Windows PowerShell) - the only one built so far; a
-  seat naming another is refused by name. busyRoot (default workDir): a Blender running from under it counts as a job
+  shell: "powershell" (a Windows seat: its OpenSSH login shell is Windows PowerShell) or "sh" (a Linux or macOS seat,
+  2026-12-11: ssh runs `sh -s` whatever the login shell, the same steps in POSIX sh, free memory from /proc/meminfo or
+  vm_stat, Blender jobs from /proc or ps); any other is refused by name. busyRoot (default workDir): a Blender running from under it counts as a job
   on that seat, whoever started it. prefer "remote" tries a seat before this machine.
 
 UNITS. Memory in GB (10^9 bytes is not used: GB here is 2^30 bytes, as the OS reports it), times in seconds, sizes in
@@ -78,7 +79,7 @@ POLL_SECONDS = 5.0
 ABANDON_WAIT_SECONDS = 300.0
 SEAT_KEYS = ("name", "host", "user", "port", "key", "blender", "workDir", "shell", "maxJobs", "minFreeGB", "busyRoot")
 CONFIG_KEYS = ("seats", "localMinFreeGB", "prefer")
-SHELLS = ("powershell",)
+SHELLS = ("powershell", "sh")
 ROUTES = ("auto", "local", "remote")
 # A container format has one file for the whole range, so a chunk of it cannot be checked or joined: refused.
 MOVIE_FORMATS = ("FFMPEG", "AVI_JPEG", "AVI_RAW")
@@ -260,8 +261,8 @@ def load_config(path=None, need_seats=True):
         names.add(s["name"])
         shell = s.get("shell", "powershell")
         if shell not in SHELLS:
-            _refuse("%s (%s) names shell %r; only %s seats are built so far." % (where, s["name"], shell,
-                                                                                   ", ".join(SHELLS)))
+            _refuse("%s (%s) names shell %r; a seat's shell is %s (powershell for Windows, sh for Linux and macOS)."
+                    % (where, s["name"], shell, " or ".join(SHELLS)))
         key = os.path.abspath(os.path.expanduser(s["key"]))
         if not os.path.isfile(key):
             _refuse("%s (%s): its SSH key %s is not a file on this machine." % (where, s["name"], key))
@@ -366,6 +367,18 @@ class SshRunner:
         except OSError as exc:
             return 127, "", "ssh could not start: %s" % exc
         return r.returncode, r.stdout or "", _decode_clixml(r.stderr)
+
+    def run_sh(self, script, timeout):
+        """A POSIX seat: `sh -s` reads the whole script on stdin, which ends at EOF, so no length limit applies."""
+        try:
+            r = subprocess.run(["ssh"] + self.opts + ["-p", str(self.seat["port"]), self.target, "sh -s"],
+                               input=_sh_body(script), capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=timeout, env=ssh_env(), **_childproc.hidden({}))
+        except subprocess.TimeoutExpired:
+            return 124, "", "ssh timed out after %ds" % timeout
+        except OSError as exc:
+            return 127, "", "ssh could not start: %s" % exc
+        return r.returncode, r.stdout or "", r.stderr or ""
 
     def _scp(self, args, timeout):
         try:
@@ -592,6 +605,262 @@ Get-ChildItem %(out)s -File | ForEach-Object { 'FRAME|' + $_.Name + '|' + $_.Len
         return rc == 0
 
 
+# --------------------------------------------------------------------------------- reaching a seat (POSIX sh: Linux, macOS)
+
+def sh_literal(s):
+    """One sh word, whatever it holds: single quotes, each ' written as '\\''."""
+    return "'" + str(s).replace("'", "'\\''") + "'"
+
+
+def _sh_args(argv):
+    return " ".join(sh_literal(a) for a in argv)
+
+
+def _sh_body(script):
+    # set -u: an unset name is an error, not an empty string; no set -e, because a probe that finds nothing (a grep, a
+    # kill -0) is an answer here, and each step prints its own tagged line for the caller to read.
+    return "set -u\numask 077\n" + script + "\nexit 0\n"
+
+
+# The seat's free memory and its Blender jobs, in sh. Linux reads /proc (MemAvailable, each process's exe link and
+# command line); macOS has no /proc, so vm_stat (free + speculative + inactive pages, the figure mif_childproc reads
+# there through host_statistics64) and ps (comm is the full program path on macOS, args the command line).
+_SH_LOAD = r"""
+busy=%(busy)s
+mine=%(job)s
+if [ -r /proc/meminfo ]; then
+  # MemAvailable from Linux 3.14; before it (and where /proc is emulated) free + buffers + page cache
+  awk '/^MemAvailable:/ {a = $2} /^(MemFree|Buffers|Cached):/ {f += $2}
+    END {printf "FREEKB|%%d\n", (a != "" ? a : f)}' /proc/meminfo
+elif command -v vm_stat >/dev/null 2>&1; then
+  vm_stat | awk '/page size of/ {for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) ps = $i}
+    /^Pages (free|speculative|inactive):/ {gsub(/\./, "", $NF); n += $NF}
+    END {printf "FREEKB|%%d\n", n * ps / 1024}'
+else
+  echo "FREEKB|"
+fi
+blender_args() {
+  if [ -d /proc/self ] && [ -r /proc/self/cmdline ]; then
+    for d in /proc/[0-9]*; do
+      exe=$(readlink "$d/exe" 2>/dev/null) || continue
+      case "$exe" in "$busy"/*) ;; *) continue ;; esac
+      case "${exe##*/}" in blender|blender-bin|Blender) ;; *) continue ;; esac
+      printf '%%s\n' "$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null)"
+    done
+  else
+    ps -A -o pid= -o comm= | while read -r pid exe; do
+      case "$exe" in "$busy"/*) ;; *) continue ;; esac
+      case "${exe##*/}" in blender|blender-bin|Blender) ;; *) continue ;; esac
+      ps -p "$pid" -o args= 2>/dev/null
+    done
+  fi
+}
+all=$(blender_args)
+if [ -n "$all" ]; then
+  echo "RUNNING|$(printf '%%s\n' "$all" | wc -l | tr -d ' ')"
+  echo "MINE|$(printf '%%s\n' "$all" | grep -cF -- "$mine")"
+else
+  echo "RUNNING|0"; echo "MINE|0"
+fi
+"""
+
+# Blender started in the background with its output in files, its pid written beside them, waited for, and stopped by
+# that pid (KILL) by a watchdog past its time: RC is the exit code, or -1 for a timeout - PsSeat's Invoke-Blender.
+_SH_ENV = r"""
+job=%(job)s
+exe=%(exe)s
+export TMPDIR="$job/tmp" BLENDER_USER_CONFIG="$job/cfg" BLENDER_USER_SCRIPTS="$job/scripts"
+unset MIF_BLENDER_TOKEN 2>/dev/null || true
+invoke_blender() {
+  tag=$1; secs=$2; shift 2
+  rm -f "$job/$tag.done" "$job/$tag.timeout"
+  "$exe" "$@" > "$job/$tag.out" 2> "$job/$tag.err" < /dev/null &
+  pid=$!
+  echo "$pid" > "$job/$tag.pid"
+  # A WATCHDOG, not a kill -0 poll: kill -0 succeeds on a child that has exited but is not yet reaped, so a poll waits
+  # out the whole timeout after every run (measured: an 82 s --version probe). The watchdog's output goes nowhere, so
+  # it never holds ssh's pipe open, and it ends within a second of the run.
+  ( n=0
+    while [ "$n" -lt "$secs" ]; do
+      sleep 1; n=$((n + 1))
+      [ -f "$job/$tag.done" ] && exit 0
+    done
+    [ -f "$job/$tag.done" ] || { : > "$job/$tag.timeout"; kill -KILL "$pid"; } ) < /dev/null > /dev/null 2>&1 &
+  wait "$pid"; RC=$?
+  : > "$job/$tag.done"
+  [ -f "$job/$tag.timeout" ] && RC=-1
+  return 0
+}
+"""
+
+# The relink zip expanded by the seat's own Blender: its Python has zipfile, where unzip may not be installed.
+_UNZIP_EXPR = "import sys, zipfile; a = sys.argv[sys.argv.index('--') + 1:]; zipfile.ZipFile(a[0]).extractall(a[1])"
+
+
+class LocalPosixRunner:
+    """The same sh scripts run by an sh on THIS machine, and copies made as file copies: the tests that prove the
+    scripts without a second machine."""
+
+    def __init__(self, seat, sh="sh"):
+        self.seat, self.sh = seat, sh
+
+    def run_sh(self, script, timeout):
+        try:
+            r = subprocess.run([self.sh, "-s"], input=_sh_body(script), capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=timeout, env=ssh_env(),
+                               **_childproc.hidden({}))
+        except subprocess.TimeoutExpired:
+            return 124, "", "timed out after %ds" % timeout
+        except OSError as exc:
+            return 127, "", "sh could not start: %s" % exc
+        return r.returncode, r.stdout or "", r.stderr or ""
+
+    def put(self, local, remote, timeout=900):
+        shutil.copyfile(local, remote)
+
+    def get_dir(self, remote_dir, local_parent, timeout=900):
+        shutil.copytree(remote_dir, os.path.join(local_parent, os.path.basename(remote_dir.rstrip("/\\"))))
+
+
+class ShSeat:
+    """A Linux or macOS seat (shell "sh"): PsSeat's steps and replies, its scripts in POSIX sh over `ssh ... sh -s`, so
+    the seat's login shell (bash, zsh, fish) only starts sh. Paths stay as written in the config, with forward slashes."""
+
+    def __init__(self, seat, runner, run_id):
+        self.seat, self.runner, self.run_id = seat, runner, run_id
+        self.job = "%s/offload_%s" % (seat["workDir"], run_id)
+
+    _version = None
+
+    def _load_sh(self):
+        return _SH_LOAD % {"busy": sh_literal(self.seat["busyRoot"]), "job": sh_literal(self.job)}
+
+    def _env_sh(self, version=None):
+        exe = seat_blender(self.seat, version or self._version)
+        return _SH_ENV % {"job": sh_literal(self.job), "exe": sh_literal(exe)}
+
+    def probe(self, version):
+        exe = seat_blender(self.seat, version)
+        script = (self._env_sh(version) + r"""
+echo "HOST_OK|$(uname -s)"
+mkdir -p "$job"
+if [ ! -x "$exe" ]; then echo "NO_BLENDER|$exe"; else
+  invoke_blender version 90 --version
+  if [ "$RC" = "-1" ]; then echo "VERSION|timed out"; else echo "VERSION|$(grep -m1 Blender "$job/version.out")"; fi
+  rm -f "$job"/version.*
+  rmdir "$job" 2>/dev/null || true
+fi
+""" + self._load_sh())
+        t = time.time()
+        rc, out, err = self.runner.run_sh(script, 180)
+        res = {"seat": self.seat["name"], "blender": exe, "seconds": round(time.time() - t, 1)}
+        if rc != 0 or not _lines(out, "HOST_OK"):
+            res["error"] = "does not answer over SSH (rc %d): %s" % (rc, (err or out).strip()[-300:])
+            return res
+        if _lines(out, "NO_BLENDER"):
+            res["error"] = "has no Blender at %s" % exe
+            return res
+        res["versionLine"] = (_lines(out, "VERSION") or [""])[0]
+        res["version"] = ".".join(str(x) for x in (version_triplet(res["versionLine"]) or ())) or None
+        PsSeat._read_load(out, res)
+        return res
+
+    def load(self):
+        rc, out, err = self.runner.run_sh(self._load_sh(), 60)
+        res = {}
+        if rc != 0:
+            res["error"] = "load not read (rc %d): %s" % (rc, (err or out).strip()[-200:])
+            return res
+        PsSeat._read_load(out, res)
+        return res
+
+    def setup(self, copy, script_path, scene, version, relink=None):
+        """PsSeat.setup in sh: the copy and the check script sent, the seat's Blender reports every external file; with
+        relink the files a pack could not carry go too and are repointed by their exact stored path."""
+        self._version = version
+        rc, out, err = self.runner.run_sh("j=%s\nmkdir -p \"$j/tmp\" \"$j/cfg\" \"$j/scripts\" && echo 'MADE|1'"
+                                          % sh_literal(self.job), 60)
+        if rc != 0 or not _lines(out, "MADE"):
+            raise Abandon("the job folder was not made (rc %d): %s" % (rc, (err or out).strip()[-300:]))
+        t = time.time()
+        self.runner.put(copy, self.job + "/scene.blend")
+        self.runner.put(script_path, self.job + "/offload_script.py")
+        mode, extra, expand = "check", [], ""
+        if relink:
+            plan = [{"kind": x["kind"], "name": x["name"], "filepath": x["filepath"],
+                     "to": "%s/%s" % (self.job, x["rel"])} for x in relink["items"]]
+            local_map = os.path.join(os.path.dirname(relink["zip"]), "relink_%s.json"
+                                     % re.sub(r"[^A-Za-z0-9_-]", "_", self.seat["name"]))
+            with open(local_map, "w", encoding="utf-8") as fh:
+                json.dump(plan, fh)
+            self.runner.put(relink["zip"], self.job + "/ext.zip")
+            self.runner.put(local_map, self.job + "/relink.json")
+            mode, extra = "relink", [self.job + "/relink.json"]
+            expand = ("invoke_blender unzip 300 -b --factory-startup -noaudio --python-expr %s -- \"$job/ext.zip\" "
+                      "\"$job/ext\"\n[ \"$RC\" = 0 ] && rm -f \"$job/ext.zip\"\necho \"UNZIP_EXIT|$RC\"\n"
+                      % sh_literal(_UNZIP_EXPR))
+        sent = time.time() - t
+        argv = ["-b", "--factory-startup", "-noaudio", self.job + "/scene.blend", "--python",
+                self.job + "/offload_script.py", "--", mode, self.job + "/check.json", scene] + extra
+        rc, out, err = self.runner.run_sh(self._env_sh() + expand + r"""
+invoke_blender check 300 %(argv)s
+echo "CHECK_EXIT|$RC"
+if [ -f "$job/check.json" ]; then printf 'CHECK|%%s\n' "$(tr -d '\n' < "$job/check.json")"; fi
+""" % {"argv": _sh_args(argv)}, 400 + (300 if relink else 0))
+        if relink and (_lines(out, "UNZIP_EXIT") or ["?"])[0] != "0":
+            raise Abandon("the seat's Blender did not expand the relinked files (%s): %s" % (
+                (_lines(out, "UNZIP_EXIT") or ["no answer"])[0], (err or out).strip()[-300:]))
+        rows = _lines(out, "CHECK")
+        if rc != 0 or not rows:
+            raise Abandon("the seat's Blender did not check the copy (rc %d): %s" % (rc, (err or out).strip()[-300:]))
+        try:
+            rep = json.loads(rows[0])
+        except ValueError:
+            raise Abandon("the seat's check answered in a form not read: %s" % rows[0][:200])
+        rep["sendSeconds"] = round(sent, 1)
+        return rep
+
+    def render(self, chunk, scene, prefix, timeout):
+        """Render one chunk there. Returns the remote output folder and its file rows [(name, bytes)]."""
+        tag = "c%d" % chunk["index"]
+        out_dir = "%s/out_%s" % (self.job, tag)
+        argv = ["-b", "--factory-startup", "-noaudio", self.job + "/scene.blend", "-S", scene,
+                "-o", "%s/%s_#####" % (out_dir, prefix), "-s", str(chunk["frameStart"]),
+                "-e", str(chunk["frameEnd"]), "-j", str(chunk["frameStep"]), "-a"]
+        rc, out, err = self.runner.run_sh(self._env_sh() + r"""
+out=%(out)s
+mkdir -p "$out"
+t0=$(date +%%s)
+invoke_blender render_%(tag)s %(secs)d %(argv)s
+echo "RENDER_EXIT|$RC|$(( $(date +%%s) - t0 ))"
+for f in "$out"/*; do
+  [ -f "$f" ] && echo "FRAME|${f##*/}|$(wc -c < "$f" | tr -d ' ')"
+done
+""" % {"out": sh_literal(out_dir), "tag": tag, "secs": max(1, int(math.ceil(timeout))), "argv": _sh_args(argv)},
+            timeout + 120)
+        ex = _lines(out, "RENDER_EXIT")
+        if rc != 0 or not ex:
+            raise Abandon("the render session failed (rc %d): %s" % (rc, (err or out).strip()[-300:]))
+        code = ex[0].split("|")[0]
+        if code != "0":
+            raise Abandon("the seat's Blender exited %s%s" % (code, " (timed out, stopped by its pid)"
+                                                               if code == "-1" else ""))
+        files = []
+        for row in _lines(out, "FRAME"):
+            name, _, size = row.rpartition("|")
+            files.append((name, int(size) if size.isdigit() else 0))
+        return out_dir, files
+
+    def fetch(self, remote_dir, local_parent):
+        self.runner.get_dir(remote_dir, local_parent)
+        return os.path.join(local_parent, os.path.basename(remote_dir))
+
+    def cleanup(self):
+        rc, out, err = self.runner.run_sh("j=%s\nif [ -d \"$j\" ]; then rm -rf -- \"$j\" && echo 'REMOVED|1'; fi"
+                                          % sh_literal(self.job), 120)
+        return rc == 0
+
+
 def _win_arg(a):
     """One argument for Start-Process's -ArgumentList, which joins its items with spaces and quotes nothing."""
     return subprocess.list2cmdline([str(a)])
@@ -774,7 +1043,7 @@ def _seat_objects(cfg, names, run_id, runner_for):
         if unknown:
             _refuse("no seat named %s in the seat config; it lists %s." % (unknown, sorted(known) or "none"))
         seats = [known[n] for n in dict.fromkeys(names)]
-    return [PsSeat(s, runner_for(s), run_id) for s in seats]
+    return [(ShSeat if s["shell"] == "sh" else PsSeat)(s, runner_for(s), run_id) for s in seats]
 
 
 def _need_ssh():

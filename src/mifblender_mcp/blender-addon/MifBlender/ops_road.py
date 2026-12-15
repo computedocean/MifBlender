@@ -88,7 +88,7 @@ _ROAD_NOTES = {
     "skid": "decals {\"skid\": true} lays skid marks in the braking zone before each tight corner.",
     "fit": "smoothing takes {\"fit\": true} to follow a Bezier curve as drawn (its handles).",
     "handles": "smoothing {\"fit\": true} with a Bezier 'curve' follows its knots and handles.",
-    "junction": "join {\"road\": name} ends this road at another one's side, with a junction piece between them.",
+    "junction": "join {\"road\": name, \"at\": \"start\" or \"end\"} meets that road's side.",
     "host": "join {\"road\": name} names the road this one meets.",
     "outline": "sketch {\"object\": name} reads a drawn outline (closed) as a road along its middle.",
     "stroke": "sketch {\"object\": name} reads a Grease Pencil stroke, a curve or a mesh line as the centreline.",
@@ -932,9 +932,10 @@ class _Road:
     def slopes(self, s):
         """(left, right) cross slopes at s: from the bank and crown, blended over a join's ease to the host's plane."""
         sl, sr = _side_slopes(self.al.bank(s), self.cfg["crown"])
-        if self.ease is not None and s > self.ease[0]:
+        if self.ease is not None:
             s0, s1, tl, tr = self.ease
-            u = min(1.0, (s - s0) / max(1e-9, s1 - s0))
+            # s1 is always the seam. At a start join station increases away from it.
+            u = max(0.0, min(1.0, (s - s0) / (s1 - s0)))
             f = u * u * (3.0 - 2.0 * u)
             sl, sr = sl + (tl - sl) * f, sr + (tr - sr) * f
         return sl, sr
@@ -1691,6 +1692,10 @@ def op_build_road(params):
       materials (dict)      role -> existing material: asphalt, marking, curb, grass, gravel, runoff, wall, guardrail,
                             tyre, fence; missing roles get a default look
       collision (bool)      UCX_ hulls, default true
+      join                  {road: host name, at: end (default) or start, radius: m or [left, right], ease: m}.
+                            Left and right follow the input points. Each mouth needs clear space on its side.
+                            Rebuilds the host and the roads joining it from saved designs, including their junctions.
+                            Earlier exports are unchanged.
       collection (str)      parent collection for the road's own collection <name>
       file (str)            write every piece, LOD and hull to this .fbx
       overwrite (bool)      default true
@@ -1732,9 +1737,16 @@ def _make_alignment(cfg, pis):
     return al, fit_out, rc, rs
 
 
-def _build_road(params, parsed=None, mouths=(), ease=None, keep=None, design_extra=None):
+def _gap_stations(jump, shape, rc, rs):
+    """The same lowered road must meet a junction during construction and when replaying an unchanged parent."""
+    a = jump["at"] + shape["lipX"]
+    b = jump["at"] + shape["footX"] + jump["runOut"]
+    return a, a + _GAP_WALL, b, b + 2.0 * math.sqrt(jump["drop"] * max(rc, rs))
+
+
+def _build_road(params, parsed=None, mouths=(), ease=None, keep=None):
     """build_road's body. parsed: (cfg, pis) already read; mouths: where joining roads meet this one (a host rebuilt
-    by join); ease: (meters, left, right) - the cross slopes this road's end blends to (a joining road); keep: filled
+    by join); ease: (meters, left, right, at) - the cross slopes this road's end blends to (a joining road); keep: filled
     with what join needs afterwards (road, rows, collection, root, materials)."""
     started = time.perf_counter()
     cfg, pis = parsed if parsed is not None else _parse_build(params)
@@ -1762,16 +1774,7 @@ def _build_road(params, parsed=None, mouths=(), ease=None, keep=None, design_ext
     # EVERY DRESSING STATION IS CHECKED AGAINST THE ALIGNMENT HERE, before anything is made: _dress runs last, after
     # the road's collection, meshes and hulls exist, so a refusal there could not say nothing was created
     _check_dressing_stations(cfg["dressing"], L, al.closed)
-    if ease is not None:
-        e_len, e_l, e_r = ease
-        if e_len > L - 1.0:
-            raise MifOpError("join.ease is %.1f m and the road is %.1f m long; lower it. NOTHING was created."
-                             % (e_len, L))
-        late = [c for c in al.corners if c["s1"] > L - e_len]
-        if late:
-            raise MifOpError("join eases the road's last %.1f m into the host's cross slope, and its corner at point %d "
-                             "ends %.1f m from the end, inside that; lower join.ease or move the point. NOTHING was "
-                             "created." % (e_len, late[0]["pi"], L - late[0]["s1"]))
+    blend = _join_ease(al, ease)
     # EVERY JUMP IS CHECKED HERE, before the road holds anything: its length against the road's and each one's zone
     # (with a gap's climb back) against the next. Both refusals sat in the loop that writes the gaps into the
     # alignment, after the road had taken its mouths and ease.
@@ -1783,8 +1786,8 @@ def _build_road(params, parsed=None, mouths=(), ease=None, keep=None, design_ext
             raise MifOpError("jump at %.1f m runs %.1f m and the road ends at %.1f m. NOTHING was created."
                              % (j["at"], shp["length"], L))
         if j["kind"] == "gap":
-            b0 = j["at"] + shp["footX"] + j["runOut"]
-            zones.append((j["at"], b0 + 2.0 * math.sqrt(j["drop"] * max(rc, rs)), ji))
+            shp["drops"] = _gap_stations(j, shp, rc, rs)
+            zones.append((j["at"], shp["drops"][-1], ji))
         else:
             zones.append((j["at"], j["at"] + shp["length"], ji))
     zones.sort()
@@ -1795,7 +1798,7 @@ def _build_road(params, parsed=None, mouths=(), ease=None, keep=None, design_ext
                                                              if cfg["jumps"][i]["kind"] == "gap" else "", b))
     # the mouths and the ease go in through the constructor: the road is this call's own object, and nothing of it
     # reaches the file until the meshes are made below, so a refusal from here to there still makes nothing
-    road = _Road(al, cfg, _Section(), mouths=mouths, ease=(L - e_len, L, e_l, e_r) if ease is not None else None)
+    road = _Road(al, cfg, _Section(), mouths=mouths, ease=blend)
 
     # ------------------------------------------------------------------ the section table
     sect = road.sect
@@ -1821,12 +1824,8 @@ def _build_road(params, parsed=None, mouths=(), ease=None, keep=None, design_ext
         if j["kind"] == "gap":
             # THE ROAD FALLS AWAY past the lip, runs on lower under the landing and its run-out, and climbs back at the
             # crest or sag radius the design speed asks for (the larger), the two parabolas 2 sqrt(D R) long in all
-            a0 = j["at"] + shp["lipX"]
-            b0 = j["at"] + shp["footX"] + j["runOut"]
-            span = 2.0 * math.sqrt(j["drop"] * max(rc, rs))
-            al.drops.append((a0, a0 + _GAP_WALL, b0, b0 + span, j["drop"]))
-            road.gap_walls.append((a0, a0 + _GAP_WALL))
-            shp["drops"] = (a0, a0 + _GAP_WALL, b0, b0 + span)
+            al.drops.append((*shp["drops"], j["drop"]))
+            road.gap_walls.append(shp["drops"][:2])
             # the barriers ride the ramp, follow the road down into the gap, and ride the landing over the lower road
             road.jump_profiles.append((j["at"], shp["rampRows"]))
             road.jump_profiles.append((j["at"], [(x, y + j["drop"]) for x, y in shp["landRows"]]))
@@ -2308,7 +2307,6 @@ def _build_road(params, parsed=None, mouths=(), ease=None, keep=None, design_ext
     }
     if road.mouths:
         design["mouths"] = road.mouths
-    design.update(design_extra or {})
     root["mif_road"] = json.dumps(design)
     out = {"ok": True, "road": name, "collection": coll.name, "length": round(L, 3), "closed": al.closed,
            "chunks": len(chunks), "segments": len(segs), "rows": len(rows),
@@ -2377,9 +2375,9 @@ def _stored_params(params, cfg, pis):
 # from the parameters it was built with (stored on its root), with a mouth: no barrier, no curb and no shoulder faces
 # along it, its edge line broken between the corners, and its rows and hull cuts placed on the mouth's ends and the
 # corners' ends, so the junction shares every seam vertex with both roads and its hulls meet theirs face to face. The
-# new road's last `ease` meters (default 20) blend its crown into the plane of the host's cross slope carried out to it,
+# new road's first or last `ease` meters (default 20) blend its crown into the plane of the host's cross slope carried out to it,
 # so its end row lies on that plane: the step at both seams is zero by construction, and road_report measures it.
-_JOIN_KEYS = ("road", "radius", "ease")
+_JOIN_KEYS = ("road", "radius", "ease", "at")
 _JOIN_RADIUS = 4.0            # design: a street corner's kerb radius, 3-5 m
 _JOIN_EASE = 20.0             # design: the length the new road blends its crown into the host's over
 _JOIN_CLEAR = 0.5             # design: the new road's end row stands this far outside the host's shoulder
@@ -2442,7 +2440,8 @@ def _base_section(road, cfg):
 
 def _parse_join(raw):
     if not isinstance(raw, dict):
-        raise MifOpError("'join' takes {\"road\": name, \"radius\": m or [left, right], \"ease\": m}. NOTHING was "
+        raise MifOpError("'join' takes {\"road\": name, \"at\": start or end, \"radius\": m or [left, right], "
+                         "\"ease\": m}. NOTHING was "
                          "created.")
     bad = sorted(set(raw) - set(_JOIN_KEYS))
     if bad:
@@ -2459,7 +2458,28 @@ def _parse_join(raw):
         rl, rr = (_num(v, "join.radius", 1.0, 100.0) for v in r)
     else:
         rl = rr = _num(r, "join.radius", 1.0, 100.0)
-    return host, rl, rr, _num(raw.get("ease", _JOIN_EASE), "join.ease", 2.0, 500.0)
+    at = raw.get("at", "end")
+    if at not in ("start", "end"):
+        raise MifOpError("join.at takes 'start' or 'end'. NOTHING was created.")
+    return host, rl, rr, _num(raw.get("ease", _JOIN_EASE), "join.ease", 2.0, 500.0), at
+
+
+def _join_ease(al, ease):
+    """Blend from the normal road profile to the seam, keeping stations in the caller's direction."""
+    if ease is None:
+        return None
+    length, left, right, at = ease
+    if length > al.length - 1.0:
+        raise MifOpError("join.ease is %.1f m and the road is %.1f m long; lower it. NOTHING was created."
+                         % (length, al.length))
+    for corner in al.corners:
+        gap = corner["s0"] if at == "start" else al.length - corner["s1"]
+        if gap < length:
+            raise MifOpError("the corner at point %d is %.1f m from the %s, inside join.ease (%.1f m); lower "
+                             "join.ease or move the point. NOTHING was created." % (corner["pi"], gap, at, length))
+    if at == "start":
+        return length, 0.0, left, right
+    return al.length - length, al.length, left, right
 
 
 def _join_geometry(road_h, cfg_h, pis, cfg_n, rl, rr):
@@ -2595,18 +2615,23 @@ def _set_aside(name):
     if root is not None and root not in objs:
         objs.append(root)
     renamed, seen = [], set()
-    for o in objs:
-        renamed.append((o, o.name))
-        o.name = ("MifOld_" + o.name)[:63]
-        d = o.data
-        if d is not None and d.as_pointer() not in seen:
-            seen.add(d.as_pointer())
-            renamed.append((d, d.name))
-            d.name = ("MifOld_" + d.name)[:63]
-    if coll is not None:
-        renamed.append((coll, coll.name))
-        coll.name = ("MifOld_" + coll.name)[:63]
-    return {"coll": coll, "objs": objs, "renamed": renamed}
+    aside = {"coll": coll, "objs": objs, "renamed": renamed}
+    try:
+        for o in objs:
+            renamed.append((o, o.name))
+            o.name = ("MifOld_" + o.name)[:63]
+            d = o.data
+            if d is not None and d.as_pointer() not in seen:
+                seen.add(d.as_pointer())
+                renamed.append((d, d.name))
+                d.name = ("MifOld_" + d.name)[:63]
+        if coll is not None:
+            renamed.append((coll, coll.name))
+            coll.name = ("MifOld_" + coll.name)[:63]
+    except Exception:
+        _restore(aside)
+        raise
+    return aside
 
 
 def _restore(aside):
@@ -2739,7 +2764,8 @@ def _junction(geo, keep_h, keep_n, coll, made, collision, lod=0, host_tree=None,
     its end row in every LOD, so each LOD's outline meets its neighbours' LOD vertex for vertex."""
     from mathutils.geometry import delaunay_2d_cdt  # noqa: PLC0415
     road_h, rows_h = keep_h["road"], keep_h["rows"]
-    road_n, s_end = keep_n["road"], keep_n["rows"][-1]
+    start = geo["at"] == "start"
+    road_n, s_end = keep_n["road"], keep_n["rows"][0 if start else -1]
     cfg_n, mats, tile = keep_n["cfg"], keep_n["mats"], keep_n["cfg"]["uvTile"]
     sig = geo["side"]
     proj = _Proj(road_h.al)
@@ -2751,6 +2777,9 @@ def _junction(geo, keep_h, keep_n, coll, made, collision, lod=0, host_tree=None,
 
     x, y, th, _k, z, _b = road_n.frame(s_end)
     cols, _r = road_n.columns(s_end, False)
+    if start:
+        # Walk the seam facing the host. Keep world positions but reverse the column order and side codes.
+        cols = [(-code, n, h) for code, n, h in reversed(cols)]
     if lod >= 2:                                       # LOD2 of every road part drops the marking columns
         cols = [c for c in cols if abs(c[0]) not in (2, 6)]
     endrow = [add(_pt(x, y, th, n, z + h), _JOIN_NEW, s_end) for _c, n, h in cols]
@@ -2790,6 +2819,8 @@ def _junction(geo, keep_h, keep_n, coll, made, collision, lod=0, host_tree=None,
     # the corners: from the new road's paved edge (its end row's curb-strip edge, carried on) round to the host's
     arcs = {}
     for side, i3, ts, code in ((1, i_l3, t_l, _JOIN_ARC_L), (-1, i_r3, t_r, _JOIN_ARC_R)):
+        if start:
+            code = _JOIN_ARC_R if side == 1 else _JOIN_ARC_L
         c = geo["corners"][side]
         cx, cy = c["centre"]
         tn = c["tNew"]
@@ -2886,10 +2917,7 @@ def _junction(geo, keep_h, keep_n, coll, made, collision, lod=0, host_tree=None,
                         "shoulderFaces": sum(1 for r in buf.role if r != "asphalt")}
 
 
-def _build_joined(params):
-    """build_road with join: the new road, the host rebuilt with a mouth, and the junction between them - all or none."""
-    started = time.perf_counter()
-    host, rl, rr, ease = _parse_join(params.get("join"))
+def _road_design(host):
     hroot = bpy.data.objects.get(host)
     if hroot is None or not hroot.get("mif_road"):
         raise MifOpError("no road named '%s' to join (build_road's root Empty, which carries mif_road). NOTHING was "
@@ -2898,19 +2926,161 @@ def _build_joined(params):
     if not hd.get("params"):
         raise MifOpError("the road '%s' was built before build_road kept its parameters on its root, so it cannot be "
                          "rebuilt with a mouth; build it again, then join. NOTHING was created." % host)
-    if hd.get("mouths"):
-        raise MifOpError("the road '%s' already has a join (from %s); a second join onto one road is not built yet. "
-                         "NOTHING was created." % (host, ", ".join(m.get("by", "?") for m in hd["mouths"])))
-    if hd.get("join"):
-        raise MifOpError("the road '%s' itself joins '%s'; a road that ends in a join cannot take one. NOTHING was "
-                         "created." % (host, hd["join"].get("host")))
+    coll = bpy.data.collections.get(host)
+    if hd.get("name") != host or coll is None or hroot not in list(coll.objects):
+        raise MifOpError("the root or collection for road '%s' was renamed or removed. NOTHING was created." % host)
+    return hd
+
+
+def _join_approach(parent, cfg, pis, rl, rr, ease, at):
+    """Solve looking toward the host, then put the seam and slopes in the road's own station direction."""
+    if cfg["closed"] or cfg["fitSegs"] is not None:
+        raise MifOpError("join ends an open road laid on points (or a curve's control polygon); a circuit or "
+                         "smoothing.fit has no end to join. NOTHING was created.")
+    start = at == "start"
+    geo = _join_geometry(parent, parent.cfg, pis[::-1] if start else pis, cfg,
+                         rr if start else rl, rl if start else rr)
+    index = 0 if start else -1
+    geo.update(at=at, givenZ=pis[index]["co"][2], radius=[rl, rr])
+    pis[index] = dict(pis[index], co=geo["end"])
+    left, right = geo["slopes"][::-1] if start else geo["slopes"]
+    return geo, (ease, left, right, at)
+
+
+def _replay_road(name, design, parent):
+    """Recover the actual alignment, including the trimmed endpoint omitted from legacy point parameters."""
+    params = dict(design["params"])
+    cfg, pis = _parse_build(params)
+    # Retain the original export in the stored parameters for future warnings. Only the new road may export.
+    cfg["file"] = None
+    if cfg["name"] != name:
+        raise MifOpError("the saved parameters for '%s' name a different road. NOTHING was created." % name)
+    geo = ease = None
+    if parent is not None:
+        jd = design["join"]
+        rl, rr = jd["radius"]
+        at = jd.get("at", "end")
+        length = jd.get("easeTo", design["length"]) - jd["easeFrom"]
+        geo, ease = _join_approach(parent, cfg, pis, rl, rr, length, at)
+        mouth = next((m for m in parent.mouths if m["by"] == name), None)
+        if not mouth or any(abs(mouth[k] - v) > 1e-5 for k, v in geo["mouth"].items()):
+            raise MifOpError("the saved mouth for '%s' no longer matches its host. NOTHING was created." % name)
+    al, _, rc, rs = _make_alignment(cfg, pis)
+    for jump in cfg["jumps"]:
+        if jump["kind"] == "gap":
+            al.drops.append((*_gap_stations(jump, _jump_shape(jump), rc, rs), jump["drop"]))
+    if abs(al.length - design["length"]) > 1e-3:
+        raise MifOpError("rebuilt from its parameters the road '%s' is %.3f m long, and it was built %.3f m long - its "
+                         "curve has changed since; build it again, then join. NOTHING was created."
+                         % (name, al.length, design["length"]))
+    road = _Road(al, cfg, _Section(), mouths=design.get("mouths", ()), ease=_join_ease(al, ease))
+    _base_section(road, cfg)
+    return road, params, pis, geo, ease
+
+
+def _join_plan(host):
+    """Read ancestors without editing them. Replay the host and its incoming roads in parent-first order."""
+    designs = {}
+    name = host
+    while name:
+        if name in designs:
+            raise MifOpError("cycle in the saved joins at '%s'. NOTHING was created." % name)
+        designs[name] = _road_design(name)
+        name = designs[name].get("join", {}).get("host")
+    parent = None
+    for name in reversed(designs):
+        entry = _replay_road(name, designs[name], parent)
+        if name == host:
+            break
+        parent = entry[0]
+    # If the host itself joins another road, its outgoing junction meets the unchanged parent's actual rows.
+    upstream = None
+    if parent is not None:
+        pname = parent.cfg["name"]
+        rows, _ = _road_rows(pname)
+        if not rows:
+            raise MifOpError("no surface rows on the parent road '%s'. NOTHING was created." % pname)
+        upstream = dict(road=parent, cfg=parent.cfg, rows=[r[0] for r in rows], coll=bpy.data.collections.get(pname))
+    plan = {host: entry}
+    queue = [host]
+    for name in queue:
+        road = plan[name][0]
+        for mouth in road.mouths:
+            child = mouth["by"]
+            if child in designs:
+                raise MifOpError("duplicate or cyclic mouth for '%s'. NOTHING was created." % child)
+            saved = designs[child] = _road_design(child)
+            if saved.get("join", {}).get("host") != name:
+                raise MifOpError("the mouth for '%s' has no matching join on '%s'. NOTHING was created." % (child, name))
+            plan[child] = _replay_road(child, saved, road)
+            queue.append(child)
+    return plan, upstream, designs
+
+
+def _finish_join(geo, ease, keep_h, keep_n, out):
+    """All junctions, including earlier ones, must use the new host cuts at every LOD."""
+    jobj, jhulls, jpart = _junction(geo, keep_h, keep_n, keep_n["coll"], [], keep_n["cfg"]["collision"])
+    # 2026-12-02: the junction had no LOD1/LOD2 under a LodGroup, unlike every other road part
+    if keep_n["cfg"]["lods"]:
+        jlods, jrows = [], []
+        for li, div in ((1, 2), (2, 4)):
+            tree = _host_lod_tree(keep_h, li)
+            if tree is None:
+                break
+            lo, _h, row = _junction(geo, keep_h, keep_n, keep_n["coll"], [], False, lod=li, host_tree=tree,
+                                    arc_div=div)
+            jlods.append(lo)
+            jrows.append(row)
+        if jlods:
+            _quiet_lods(jlods)
+            _make_lod_group(jobj, jlods, keep_n["coll"])
+            jpart["lods"] = jpart["lods"] + [r["tris"] for r in jrows]
+            jpart["lodRows"] = jrows
+    host = keep_h["cfg"]["name"]
+    edge = keep_h["cfg"]["edgeLines"]
+    length, tl, tr, at = ease
+    lo, hi = (0.0, length) if at == "start" else (keep_n["L"] - length, keep_n["L"])
+    rl, rr = geo["radius"]
+    join_out = {
+        "at": at, "host": host, "side": "left" if geo["side"] > 0 else "right", "angleDeg": round(geo["angleDeg"], 2),
+        "hostStation": round(geo["station"], 3), "junction": jobj.name, "hulls": len(jhulls),
+        "radius": {"left": rl, "right": rr},
+        "mouth": {k: round(v, 3) for k, v in geo["mouth"].items() if k != "side"},
+        "edgeLineBroken": [round(geo["mouth"]["A"], 3), round(geo["mouth"]["B"], 3)] if edge else None,
+        at: [round(v, 4) for v in geo["end"]], at + "HeightGiven": round(geo["givenZ"], 4),
+        "ease": {"from": round(lo, 3), "to": round(hi, 3), "slopes": [round(tl, 5), round(tr, 5)],
+                 "measure": "the crown blends into the host's cross slope at the joined %s" % at},
+        "measure": "road_report on this road judges the join: the step at both seams, each corner's radius, no line "
+                   "across the join, hulls without gap or overlap"}
+    rootn = keep_n["root"]
+    d = json.loads(rootn["mif_road"])
+    d["join"] = {"host": host, "at": at, "side": geo["side"], "junction": jobj.name, "radius": [rl, rr],
+                 "mouth": geo["mouth"], "easeFrom": lo, "easeTo": hi, "edgeLines": edge}
+    rootn["mif_road"] = json.dumps(d)
+    out["parts"].append(jpart)
+    out["join"] = join_out
+
+
+def _build_joined(params):
+    """Rebuild all affected junctions together. Keep the old collections until the last seam succeeds."""
+    started = time.perf_counter()
+    host, rl, rr, ease, at = _parse_join(params.get("join"))
+    plan, upstream, designs = _join_plan(host)
     pn = {k: v for k, v in params.items() if k != "join"}
     cfg_n, pis_n = _parse_build(pn)
     if cfg_n["name"] == host:
         raise MifOpError("the new road and the road it joins are both named '%s'. NOTHING was created." % host)
-    if cfg_n["closed"] or cfg_n["fitSegs"] is not None:
-        raise MifOpError("join ends an open road laid on points (or a curve's control polygon); a circuit or "
-                         "smoothing.fit has no end to join. NOTHING was created.")
+    new = cfg_n["name"]
+    if bpy.data.collections.get(new) is not None or bpy.data.objects.get(new) is not None:
+        raise MifOpError("a collection or object named '%s' already exists. NOTHING was created." % new)
+    host_road = plan[host][0]
+    geo, blend = _join_approach(host_road, cfg_n, pis_n, rl, rr, ease, at)
+    mouth = dict(geo["mouth"], by=new)
+    for old in host_road.mouths:
+        if old["side"] == mouth["side"] and old["a"] <= mouth["b"] and mouth["a"] <= old["b"]:
+            raise MifOpError("the road '%s' already has a join from '%s' here. Mouths on the same side would "
+                             "overlap. NOTHING was created." % (host, old["by"]))
+    host_road.mouths.append(mouth)
     file_n = cfg_n["file"]
     cfg_n["file"] = None
     path = before_file = None
@@ -2920,81 +3090,39 @@ def _build_joined(params):
         before_file = file_before(path)
         if before_file and not cfg_n["overwrite"]:
             raise MifOpError("%s exists and overwrite is false. NOTHING was created." % path)
-    hp = dict(hd["params"])
-    host_notes = []
-    if hp.pop("file", None):
-        host_notes.append("the host's own FBX was not rewritten; export it again to carry the mouth")
-    cfg_h, pis_h = _parse_build(hp)
-    al_h = _make_alignment(cfg_h, pis_h)[0]
-    if abs(al_h.length - hd["length"]) > 1e-3:
-        raise MifOpError("rebuilt from its parameters the road '%s' is %.3f m long, and it was built %.3f m long - its "
-                         "curve has changed since; build it again, then join. NOTHING was created."
-                         % (host, al_h.length, hd["length"]))
-    road_h = _Road(al_h, cfg_h, _Section())
-    _base_section(road_h, cfg_h)
-    geo = _join_geometry(road_h, cfg_h, pis_n, cfg_n, rl, rr)
-    given_z = pis_n[-1]["co"][2]
-    pis_n[-1] = dict(pis_n[-1], co=geo["end"])
-    tl, tr = geo["slopes"]
+    notes = ["%s's own FBX was not rewritten; export it again" % name
+             for name in plan if designs[name]["params"].get("file")]
+    aside, rebuilt, keeps = [], [], {}
     keep_n = {}
-    out = _build_road(pn, parsed=(cfg_n, pis_n), ease=(ease, tl, tr), keep=keep_n)
-    mouth = dict(geo["mouth"], by=cfg_n["name"])
+    # Build the new road under its own name first, so a name conflict cannot hide an existing piece.
+    out = _build_road(pn, parsed=(cfg_n, pis_n), ease=blend, keep=keep_n)
     try:
-        aside = _set_aside(host)
-        try:
-            keep_h = {}
-            out_h = _build_road(hp, mouths=[mouth], keep=keep_h, design_extra={"mouths": [mouth]})
-            jobj, jhulls, jpart = _junction(geo, keep_h, keep_n, keep_n["coll"], [], keep_n["cfg"]["collision"])
-            # 2026-12-02: the junction had no LOD1/LOD2 under a LodGroup, unlike every other road part
-            if keep_n["cfg"]["lods"]:
-                jlods, jrows = [], []
-                for li, div in ((1, 2), (2, 4)):
-                    tree = _host_lod_tree(keep_h, li)
-                    if tree is None:
-                        break
-                    lo, _h, row = _junction(geo, keep_h, keep_n, keep_n["coll"], [], False, lod=li, host_tree=tree,
-                                            arc_div=div)
-                    jlods.append(lo)
-                    jrows.append(row)
-                if jlods:
-                    _quiet_lods(jlods)
-                    _make_lod_group(jobj, jlods, keep_n["coll"])
-                    jpart["lods"] = jpart["lods"] + [r["tris"] for r in jrows]
-                    jpart["lodRows"] = jrows
-        except Exception:
-            _discard_road(host)
-            _restore(aside)
-            raise
-        _discard(aside["objs"], aside["coll"])
+        for name in plan:
+            aside.append(_set_aside(name))
+        for name, (road, saved, pis, old_geo, old_blend) in plan.items():
+            rebuilt.append(name)
+            keep = keeps[name] = {}
+            result = _build_road(saved, parsed=(road.cfg, pis), mouths=road.mouths, ease=old_blend, keep=keep)
+            if old_geo:
+                parent = upstream if name == host else keeps[designs[name]["join"]["host"]]
+                _finish_join(old_geo, old_blend, parent, keep, result)
+            if name == host:
+                out_h = result
+        _finish_join(geo, blend, keeps[host], keep_n, out)
+        if path is not None:
+            out["file"] = _export(keep_n["coll"], keep_n["root"], path, before_file)
     except Exception:
-        _discard_road(cfg_n["name"])
+        for name in reversed(rebuilt):
+            _discard_road(name)
+        _discard_road(new)
+        for old in reversed(aside):
+            _restore(old)
         raise
-    c = geo["corners"]
-    join_out = {
-        "host": host, "side": "left" if geo["side"] > 0 else "right", "angleDeg": round(geo["angleDeg"], 2),
-        "hostStation": round(geo["station"], 3), "junction": jobj.name, "hulls": len(jhulls),
-        "radius": {"left": c[1]["r"], "right": c[-1]["r"]},
-        "mouth": {k: round(v, 3) for k, v in geo["mouth"].items() if k != "side"},
-        "edgeLineBroken": [round(geo["mouth"]["A"], 3), round(geo["mouth"]["B"], 3)] if cfg_h["edgeLines"] else None,
-        "end": [round(v, 4) for v in geo["end"]], "endHeightGiven": round(given_z, 4),
-        "ease": {"from": round(keep_n["L"] - ease, 3), "to": round(keep_n["L"], 3),
-                 "slopes": [round(tl, 5), round(tr, 5)],
-                 "measure": "the new road's crown over its last meters blends into the host's cross slope carried "
-                            "out to it; its end row lies on that plane, and so does the junction"},
-        "measure": "road_report on this road judges the join: the step at both seams, each corner's radius, no line "
-                   "across the join, hulls without gap or overlap"}
-    rootn = keep_n["root"]
-    d = json.loads(rootn["mif_road"])
-    d["join"] = {"host": host, "side": geo["side"], "junction": jobj.name, "radius": [c[1]["r"], c[-1]["r"]],
-                 "mouth": geo["mouth"], "easeFrom": keep_n["L"] - ease, "edgeLines": cfg_h["edgeLines"]}
-    rootn["mif_road"] = json.dumps(d)
-    out["parts"].append(jpart)
-    out["join"] = join_out
+    for old in aside:
+        _discard(old["objs"], old["coll"])
     out["host"] = {"road": host, "rebuilt": True, "chunks": out_h["chunks"], "parts": len(out_h["parts"]),
-                   "notes": host_notes or None}
+                   "rebuiltRoads": rebuilt, "mouths": len(host_road.mouths), "notes": notes or None}
     out["next"] = "road_report {\"road\": \"%s\"} measures it and judges the join" % cfg_n["name"]
-    if path is not None:
-        out["file"] = _export(keep_n["coll"], rootn, path, before_file)
     out["elapsedSeconds"] = round(time.perf_counter() - started, 2)
     return out
 
@@ -3045,7 +3173,7 @@ def _join_check(road_name, design, thr, judge):
     ca = me.attributes.get("mif_col")
     jv = [mw @ v.co for v in me.vertices]
     jc = [ca.data[i].value for i in range(len(me.vertices))] if ca else [0] * len(jv)
-    out = {"junction": jobj.name}
+    out = {"junction": jobj.name, "at": jd.get("at", "end")}
     # ---- the seams: every junction vertex on a seam against the nearest vertex of that road's surface
     seam = {}
     for code, rn in ((_JOIN_HOST, host), (_JOIN_NEW, road_name)):
@@ -5421,9 +5549,12 @@ def op_road_report(params):
     if mode == "road":
         # bank_rows and S come from the same rows, index for index
         # A JOIN'S EASE is the join's (judged below): the crown there blends into the host's cross slope
-        ease_from = (design.get("join") or {}).get("easeFrom")
+        join = design.get("join") or {}
+        # Stations from the mesh are rounded. Include the entire seam end even if the last row rounds up.
+        first = join["easeTo"] if join.get("at") == "start" else -math.inf
+        last = join["easeFrom"] if join and join.get("at") != "start" else math.inf
         straight = [b for i, b in enumerate(bank_rows) if abs(K[i]) < 1.0 / thr["straightRadius"] and abs(b[1]) < 0.2
-                    and (ease_from is None or b[0] < ease_from)]
+                    and first < b[0] < last]
         hw = design["width"] / 2.0
         crowns = [b[3] / hw for b in straight]
         widths = [b[2] for b in bank_rows]

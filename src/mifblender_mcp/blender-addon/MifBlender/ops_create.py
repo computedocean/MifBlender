@@ -374,6 +374,11 @@ def op_create_primitive(params):
             (coll or bpy.context.collection).objects.link(obj)
             obj.location = kwargs["location"]
             obj.rotation_euler = kwargs["rotation"]
+            # THE WORLD MATRIX FOLLOWS ONLY AFTER AN UPDATE (2026-12-09). Set this way, location and rotation were in
+            # place but matrix_world was still identity when the reply read it, so the reply said worldLocationBU
+            # [0, 0, 0] and an identity matrixWorld. A cold Haiku worker believed it and spent two bl_transform_object
+            # calls placing pipes that were already placed. The bpy.ops kinds update the view layer themselves.
+            bpy.context.view_layer.update()
         else:
             getattr(bpy.ops.mesh, spec["fn"])(**kwargs)
         made = [n for n in bpy.data.objects.keys() if n not in before]
@@ -412,6 +417,17 @@ def op_create_primitive(params):
         out["bore"] = pipe_bore_report(obj, pipe[0], pipe[1], pipe[2])
         if not out["bore"]["openAtBothEnds"] or out["bore"]["eulerCharacteristic"] != 0:
             out["warnings"] = ["the pipe's bore did not measure open at both ends: %s" % out["bore"]]
+    elif kind == "cylinder":
+        # A BARREL BUILT AS A CYLINDER STAYS CAPPED (2026-12-08). kind pipe in the description's lead did not reach cold
+        # workers: two Haiku minigun runs on the fixed build still made six capped cylinders, through bl_batch. The
+        # reply is what every one of them reads, so a long thin cylinder - measured off its own dimensions, length
+        # along local Z at least six diameters - says how to make it open.
+        dim = obj.dimensions
+        across = max(min(dim.x, dim.y), 1e-12)
+        if dim.z >= 6.0 * across:
+            out["note"] = ("a long thin cylinder (%.1f diameters long) is capped at both ends. For a barrel, pipe or "
+                           "tube, kind pipe with inner_radius makes one watertight part open at both ends, and its "
+                           "reply's bore measures the opening." % (dim.z / across))
     if align_z is not None:
         from mathutils import Vector                  # noqa: PLC0415
         bpy.context.view_layer.update()
@@ -2125,6 +2141,30 @@ def op_boolean_op(params):
     return result
 
 
+def join_unreachable(objs):
+    """The objects of a join that bpy.ops.object.join() cannot take, each with why: not in the active view layer, hidden,
+    or hidden by a collection. ONE CHECK FOR THE JOIN AND FOR ITS PREVIEW (cap.py, 1.5.6): a capped join's preview listed
+    a hidden target as fine and its commit was then refused (FOUND 2026-12-10), and a collection with hide_viewport on
+    passed both this check (hide_get() and the object's own hide_viewport read false) and the preview, and the join
+    answered a bare CANCELLED. visible_get() takes every visibility setting into account, the collection's included."""
+    vl_names = set(bpy.context.view_layer.objects.keys())   # one pass, not one scan per source
+    out = []
+    for obj in objs:
+        if obj.name not in vl_names:
+            out.append("%s (not in the active view layer)" % obj.name)
+        elif obj.hide_get() or obj.hide_viewport:
+            out.append("%s (hidden)" % obj.name)
+        elif not obj.visible_get():
+            out.append("%s (hidden by a collection it is in)" % obj.name)
+    return out
+
+
+def join_unreachable_message(unreachable):
+    return ("these cannot take part in a join, because bpy.ops.object.join() only consumes objects it can SELECT and "
+            "skips the rest silently: %s. Unhide them first (set_object_visibility, or set_collection_visibility for a "
+            "hidden collection). NOTHING was changed." % ", ".join(unreachable))
+
+
 def op_join_objects(params):
     """Join several mesh objects into one, keeping every material slot.
 
@@ -2219,20 +2259,9 @@ def op_join_objects(params):
         raise MifOpError("objects[] is empty - nothing to join. NOTHING was changed.")
 
     view_layer = bpy.context.view_layer
-    # One pass, not one linear scan per source - a join of many objects made this quadratic. Same
-    # shape as the list_objects note in ops_scene.
-    vl_names = set(view_layer.objects.keys())
-    unreachable = []
-    for obj in [target] + sources:
-        if obj.name not in vl_names:
-            unreachable.append("%s (not in the active view layer)" % obj.name)
-        elif obj.hide_get() or obj.hide_viewport:
-            unreachable.append("%s (hidden)" % obj.name)
+    unreachable = join_unreachable([target] + sources)
     if unreachable:
-        raise MifOpError(
-            "these cannot take part in a join, because bpy.ops.object.join() only consumes objects "
-            "it can SELECT and skips the rest silently: %s. Unhide them first. NOTHING was changed."
-            % ", ".join(unreachable))
+        raise MifOpError(join_unreachable_message(unreachable))
 
     slots_before = [s.material.name if s.material else None for s in target.material_slots]
     counts_before = mesh_counts(target)
@@ -3107,16 +3136,37 @@ def op_convert_object(params):
     Armature modifier's rig is not at rest the convert is refused unless `pose` says which: "rest" converts with the
     rig switched to its rest position and puts it back, "current" bakes the pose as it stands.
 
+    OPEN OR CLOSED (2026-12-11): a FONT, CURVE or other non-mesh converted to a MESH replies boundaryEdges,
+    nonManifoldEdges and closed; weld (true = 0.0001, or a distance) merges a FONT's or CURVE's caps to its walls first.
+    meshCounts and bakedMatchesEvaluated are the counts before the weld.
+
     HAIR, BETWEEN ITS TWO SYSTEMS (2026-10-06): target HAIR_PARTICLES turns a Curves object's stored curves into a hair
     particle system on its surface; HAIR_CURVES turns a mesh's hair particle system (particleSystem, default the active
     one) into a new Curves object. See _convert_hair for what Blender does, measured.
     """
-    reject_unknown(params, ("object", "name", "target", "keepOriginal", "dropInstances", "pose", "particleSystem"),
-                   "convert_object")
+    reject_unknown(params, ("object", "name", "target", "keepOriginal", "dropInstances", "pose", "particleSystem",
+                            "weld"), "convert_object")
     _require_object_mode("convert_object")
     obj = get_object(take(params, "object", "name", required=True, kind=str))
     requested = obj.name
     target = str(take(params, "target", default="MESH", kind=str)).upper()
+    # weld (2026-12-11, found 2026-12-10 on extruded text): a glyph's caps and side walls share no vertices, so every
+    # glyph converted to an open shell (a voxel remesh then refused 2,316 open edges). weld true merges by 0.0001, a
+    # number by that distance (object units), on a FONT or CURVE converted to a MESH.
+    weld = params.get("weld")
+    if weld is not None:
+        if isinstance(weld, bool):
+            weld_dist = 1e-4 if weld else None
+        elif isinstance(weld, (int, float)) and weld > 0 and weld == weld and weld != float("inf"):
+            weld_dist = float(weld)
+        else:
+            raise MifOpError("weld is true (merge by 0.0001) or a distance above 0, got %r. NOTHING was changed."
+                             % (weld,))
+        if weld_dist is not None and (target != "MESH" or obj.type not in ("FONT", "CURVE")):
+            raise MifOpError("weld merges the vertices a FONT or CURVE leaves apart when it becomes a MESH; this is %s "
+                             "to %s. NOTHING was changed." % (obj.type, target))
+    else:
+        weld_dist = None
     if target in _HAIR_TARGETS:
         return _convert_hair(params, obj, target)
     if params.get("particleSystem") is not None:
@@ -3290,8 +3340,42 @@ def op_convert_object(params):
                 bm.free()
             uv_written = project_flat_uvs(result_obj, only_collapsed=bool(len(result_obj.data.uv_layers)))
         uv_opened = open_collapsed_uvs_of(result_obj)
+    # OPEN OR CLOSED, SAID (2026-12-11): the reply carried meshCounts only, so an open shell was found by the next tool.
+    shell = None
+    shell_note = ""
+    if result_obj.type == "MESH" and type_before != "MESH":
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(result_obj.data)
+            welded = None
+            if weld_dist is not None:
+                v0 = len(bm.verts)
+                bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=weld_dist)
+                welded = {"distance": weld_dist, "verticesRemoved": v0 - len(bm.verts)}
+                if welded["verticesRemoved"]:
+                    bm.to_mesh(result_obj.data)
+                    result_obj.data.update()
+            open_e = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+            nm_e = sum(1 for e in bm.edges if len(e.link_faces) > 2)
+        finally:
+            bm.free()
+        shell = {"boundaryEdges": open_e, "nonManifoldEdges": nm_e, "closed": open_e == 0 and nm_e == 0}
+        if welded is not None:
+            shell["weld"] = welded
+        elif open_e and type_before in ("FONT", "CURVE"):
+            shell_note = (" the converted mesh is open (%d boundary edges): a %s's caps and walls share no vertices. "
+                          "weld true merges them (convert again with weld, or bl_clean_mesh merge_distance)."
+                          % (open_e, type_before))
     also = [n for n in sharers if bpy.data.objects.get(n) is not None and bpy.data.objects[n].type == target] \
         if not keep else []
+    if keep:
+        note = ("keepOriginal: '%s' is unchanged, modifiers and all, and '%s' holds the converted copy."
+                % (requested, result_obj.name))
+    else:
+        note = ("converted IN PLACE - same object, same name, parent and children; the modifier stack is baked "
+                "in and gone, and there is no undo through the bridge.")
+        if also:
+            note += " %d other object(s) shared its data and converted with it: %s." % (len(also), ", ".join(also))
     return {
         "object": result_obj.name,
         "requested": requested,
@@ -3305,6 +3389,7 @@ def op_convert_object(params):
         "modifiersAfter": [m.name for m in result_obj.modifiers],
         "evaluatedVertsBefore": evaluated_verts,
         "meshCounts": counts,
+        **(shell or {}),
         # THE BAKE, MEASURED: the real mesh holds what the stack evaluated to. None when there is no mesh to compare.
         "bakedMatchesEvaluated": (counts["verts"] == evaluated_verts
                                   if counts is not None and evaluated_verts is not None else None),
@@ -3321,12 +3406,7 @@ def op_convert_object(params):
                                                  else "", ("the %d particle system(s)" % particle_systems)
                                                  if particle_systems else "") if x))
                       if keep and (gn_instances or particle_systems) else None),
-        "note": ("keepOriginal: '%s' is unchanged, modifiers and all, and '%s' holds the converted copy."
-                 % (requested, result_obj.name)) if keep else (
-                 "converted IN PLACE - same object, same name, parent and children; the modifier stack is baked "
-                 "in and gone, and there is no undo through the bridge." + (
-                     " %d other object(s) shared its data and converted with it: %s."
-                     % (len(also), ", ".join(also)) if also else "")),
+        "note": note + shell_note,
     }
 
 
@@ -3419,6 +3499,22 @@ def _resolve_collection(params):
                          "NOTHING was created."
                          % (name, ", ".join(known) if known else "<none>"))
     return coll
+
+
+def _move_to_collection(obj, coll):
+    """obj into coll and out of every other collection that holds it, read back. -> {to, from, moved, readBack}.
+    Also what an operator-made object needs: the operator links it into the active collection."""
+    before = sorted(c.name for c in obj.users_collection)
+    if before == [coll.name]:
+        return {"to": coll.name, "from": before, "moved": False, "readBack": before, "matches": True,
+                "note": "already only in '%s'" % coll.name}
+    if coll not in obj.users_collection:
+        coll.objects.link(obj)
+    for c in list(obj.users_collection):
+        if c != coll:
+            c.objects.unlink(obj)
+    after = sorted(c.name for c in obj.users_collection)
+    return {"to": coll.name, "from": before, "moved": True, "readBack": after, "matches": after == [coll.name]}
 
 
 def _link_new(obj, coll):
@@ -5457,15 +5553,6 @@ def _evaluated_counts(obj):
         ev.to_mesh_clear()
 
 
-def _move_to_collection(obj, coll):
-    """An operator-made object links into the active collection; put it in the resolved one instead."""
-    if obj.name not in coll.objects:
-        coll.objects.link(obj)
-    for other in list(obj.users_collection):
-        if other != coll:
-            other.objects.unlink(obj)
-
-
 def _nurbs_request(params):
     """Every key read and checked BEFORE the operator runs - a refusal leaves nothing behind."""
     tail = "NOTHING was created."
@@ -6264,7 +6351,7 @@ def op_create_texture(params):
 
 _CREATE_MESH_KEYS = {"name", "vertices", "faces", "edges", "materialIndices", "materials", "uvs", "vertexGroups",
                      "smooth", "location", "rotation", "scale", "collection", "takeOverName", "file", "replaceData",
-                     "recalcNormals"}
+                     "recalcNormals", "allUsers"}
 
 
 _ORIENT_CHECK_FACES = 250000
@@ -6680,7 +6767,12 @@ def op_create_mesh(params):
                                          material reads) carry over when their domain's element count is unchanged -
                                          attributesCarried and attributesDropped {name, reason} say which; material slots carry over unless
                                          materials or materialIndices are given; the old mesh is removed when nothing
-                                         else uses it. With no such object the mesh is created as usual (replaced false)
+                                         else uses it. With no such object the mesh is created as usual (replaced false).
+                                         collection with it MOVES the object there (linked, unlinked from its other
+                                         collections), reported in collectionMove (2026-12-14; it used to be refused)
+      allUsers (bool)                    (2026-12-11) with replaceData: every other object on the old mesh (linked
+                                         duplicates) is moved to the new one too, named in alsoReplaced. Without it
+                                         they stay on the old mesh and sharedWith names them
 
     The reply reads every count back off the built mesh, and reports zeroAreaFaces (area under 1e-12 m2) - legal, but
     the Unreal hand-off refuses them.
@@ -6694,6 +6786,12 @@ def op_create_mesh(params):
     if replace is not None and not isinstance(replace, bool):
         raise MifOpError("'replaceData' must be true or false, got %r. %s" % (replace, tail))
     target = None
+    all_users = params.get("allUsers")      # refused here unless true or false; _replace_mesh_data reads it
+    if all_users is not None and not isinstance(all_users, bool):
+        raise MifOpError("'allUsers' must be true or false, got %r. %s" % (all_users, tail))
+    if all_users and not replace:
+        raise MifOpError("allUsers moves every user of the replaced mesh to the new one - it goes with replaceData true. %s"
+                         % tail)
     if replace:
         if params.get("takeOverName"):
             raise MifOpError("replaceData keeps the object holding the name and takeOverName removes it - pass one. %s"
@@ -6706,9 +6804,6 @@ def op_create_mesh(params):
             if target.mode != "OBJECT":
                 raise MifOpError("'%s' is in %s mode - leave it first. %s" % (target.name, target.mode, tail))
             require_editable(target, "changed")
-            if params.get("collection") is not None:
-                raise MifOpError("replaceData keeps '%s' in its own collections, so collection does not apply. %s"
-                                 % (target.name, tail))
     _placed = _place_values(params)
     try:
         want_scale = _vec3(params, "scale", (1.0, 1.0, 1.0)) if "scale" in params else None
@@ -6779,9 +6874,18 @@ def op_create_mesh(params):
     elif inside_out:
         orient["normalsNote"] = "%d closed part(s) came in inside out and were turned to face out." % len(inside_out)
     if target is not None:
-        out = _replace_mesh_data(target, mesh, groups, materials is not None or mat_idx is not None, params, _placed,
-                                 want_scale)
+        # SLOTS ARE GIVEN ONLY BY `materials` (FOUND 2026-12-07): materialIndices alone made empty slots, so the
+        # materials they held had no user and the next save deleted them. Without `materials`, the old slots'
+        # materials fill the new mesh's slots by index.
+        out = _replace_mesh_data(target, mesh, groups, materials is not None, params, _placed, want_scale)
         out["fromFile"] = from_file
+        # COLLECTION WITH replaceData MOVES THE OBJECT (1.5.6, found 2026-12-14): it was refused - "replaceData keeps
+        # the object in its own collections" - and three of four builders lost a whole batch to it on their first mesh
+        # call. The caller asked for the object in that collection, so it is put there: linked to it and unlinked from
+        # the others, as a new object would have been. collectionMove says what moved; nothing when it was already only
+        # there.
+        if params.get("collection") is not None:
+            out["collectionMove"] = _move_to_collection(target, coll)
         out.update(orient)
         return out
 
@@ -6845,6 +6949,10 @@ def op_create_mesh(params):
     if replace:
         out["replaced"] = False
         out["replaceNote"] = "no object named '%s' existed, so the mesh was created as a new object" % wanted
+    # A COLLECTION OUTSIDE THE VIEW LAYER (FOUND 2026-12-06): 96 meshes made into a light-linking collection (the first
+    # of a body's collections, not under the scene) never evaluated, and transform_object then left them at the origin.
+    # create_object and duplicate_object already said so; create_mesh said nothing. Same keys.
+    out.update(outside_view_layer_note([obj]))
     return out
 
 
@@ -6931,10 +7039,21 @@ def _replace_mesh_data(obj, mesh, groups, slots_given, params, placed, want_scal
     # THE GROUP NAMES ARE THE MESH'S TOO since Blender 3.0 (Mesh.vertex_group_names): swapping the data empties
     # obj.vertex_groups, so they are recorded here, in order and with their locks, and made again on the new mesh.
     old_groups = [(vg.name, vg.index, bool(vg.lock_weight)) for vg in obj.vertex_groups]
+    # LINKED DUPLICATES (FOUND 2026-12-04): replaceData gave the named object a new mesh and left its linked copies on
+    # the old one, and the reply said nothing. allUsers moves them too; without it sharedWith names them.
+    others = [o for o in bpy.data.objects if o is not obj and getattr(o, "data", None) is old]
+    move_all = params.get("allUsers") is True      # op_create_mesh refused anything but true or false
     obj.data = mesh
-    if not slots_given and old_mats and not mesh.materials:
-        for m in old_mats:
-            mesh.materials.append(m)
+    if move_all:
+        for o in others:
+            o.data = mesh
+    if not slots_given and old_mats:
+        for i, m in enumerate(old_mats):
+            if i < len(mesh.materials):
+                if mesh.materials[i] is None:
+                    mesh.materials[i] = m
+            else:
+                mesh.materials.append(m)
     by_old_index = {}
     for gname, gi, locked in old_groups:
         vg = obj.vertex_groups.get(gname) or obj.vertex_groups.new(name=gname)
@@ -6980,10 +7099,17 @@ def _replace_mesh_data(obj, mesh, groups, slots_given, params, placed, want_scal
     attrs_carried, attrs_dropped = _restore_custom_attributes(mesh, old_attrs)
     old_removed = False
     old_left = old.users
+    new_mats = list(mesh.materials)
+    dropped_mats = [m for m in old_mats if m is not None and m not in new_mats]
+    dropped_names = {id(m): m.name for m in dropped_mats}
     if old.users == 0:
         bpy.data.meshes.remove(old)
         old_removed = True
         assign_id_name(mesh, old_name, bpy.data.meshes)
+    # A MATERIAL THE OLD SLOTS HELD THAT NOW HAS NO USER is deleted by the next save: named, never left silent. Read
+    # after the old mesh is removed, which was its last user; a kept old mesh still holds them.
+    unused_mats = sorted({dropped_names[id(m)] for m in dropped_mats
+                          if old_removed and m.users == 0 and not getattr(m, "use_fake_user", False)})
     loc, rot = placed
     if params.get("location") is not None:
         obj.location = loc
@@ -7013,6 +7139,12 @@ def _replace_mesh_data(obj, mesh, groups, slots_given, params, placed, want_scal
         "carryNote": (None if same_count or not (dropped_weights or dropped_keys) else
                       "the vertex count changed (%d -> %d), so weights and shape keys could not be carried by index: "
                       "the group names stay on the object, empty" % (n_old, n_new)),
+        "alsoReplaced": sorted(o.name for o in others) if move_all else None,
+        "sharedWith": None if move_all or not others else sorted(o.name for o in others),
+        "sharedNote": None if move_all or not others else (
+            "%d other object(s) still use the old mesh %s: allUsers true moves them too, or remap_datablock {kind: "
+            "'MESH', source: '%s', target: '%s'} relinks every user" % (len(others), old_name, old_name, mesh.name)),
+        "materialsNowUnused": unused_mats or None,
         "materialSlots": [m.name if m else None for m in mesh.materials],
         "materialsCarried": (not slots_given) and bool(old_mats),
         "uvLayers": [u.name for u in mesh.uv_layers],
@@ -7027,7 +7159,11 @@ def _replace_mesh_data(obj, mesh, groups, slots_given, params, placed, want_scal
 # ---------------------------------------------------------------------------
 
 _DUPLICATE_KEYS = ("objects", "object", "name", "names", "suffix", "linked", "collection", "offset", "rotation",
-                   "scale", "includeChildren", "hide", "visible")
+                   "scale", "includeChildren", "hide", "visible",
+                   # how much of each copy the reply reads back (1.5.6): names | errors | full
+                   "results")
+_DUPLICATE_RESULTS = ("names", "errors", "full")
+_DUPLICATE_FULL_UP_TO = 10          # copies read back whole by default; above it the reply lists their names
 
 
 def _data_collection(data):
@@ -7094,6 +7230,30 @@ def _world_from_basis(obj):
     return _world_from_basis(obj.parent) @ obj.matrix_parent_inverse @ obj.matrix_basis
 
 
+def _duplicate_rows(copies, mode):
+    """The reply's copies, cut to `results` (FOUND 2026-12-05: duplicating 85 objects answered about 25,000 characters,
+    a full read-back per copy, when the caller needed only the names). The copies' names are always listed, in source
+    order. full: every row; errors: only a row with something to say (a name Blender suffixed, a hide_render kept from
+    its source); names: no rows. Without results, full up to ten copies and names above."""
+    mode = mode or ("full" if len(copies) <= _DUPLICATE_FULL_UP_TO else "names")
+    out = {"names": [r["name"] for r in copies], "results": mode}
+    if mode == "full":
+        out["copies"] = copies
+        return out
+    flagged = [r for r in copies if r.get("nameWasSuffixed") or r.get("hiddenNote")]
+    if mode == "errors":
+        out["copies"] = flagged
+    elif flagged:
+        out["copiesWithNotes"] = len(flagged)
+    out["copiesOmitted"] = len(copies) - len(out.get("copies") or [])
+    out["resultsNote"] = ("results '%s': %d copy row(s) left out%s. results 'full' reads back each copy (data, "
+                          "collections, parent, location, hidden state)."
+                          % (mode, out["copiesOmitted"],
+                             "; %d have a note (a suffixed name or a kept hide_render) - results 'errors' lists them"
+                             % len(flagged) if mode == "names" and flagged else ""))
+    return out
+
+
 def op_duplicate_object(params):
     """Duplicate objects under new names: a full copy (its own mesh) or a linked one (the same mesh, as Alt+D).
 
@@ -7111,9 +7271,14 @@ def op_duplicate_object(params):
     about its own origin and scale multiplies its scale. includeChildren copies each object's children too, parented to the copies. hide
     'original' or 'copy' hides that one in the view layer and the render (a kept backup). A copy keeps its source's
     hidden state; each row's hidden says it, and visible true shows every copy in the viewport and the render. Every name and target is
-    checked before anything is made.
+    checked before anything is made. results (1.5.6) is how much of each copy the reply reads back: full (every copy's
+    row), errors (only rows with a note: a suffixed name, a kept hide_render) or names (no rows); names lists the copies'
+    names in every mode, and the default is full up to ten copies and names above.
     """
     reject_unknown(params, _DUPLICATE_KEYS, "duplicate_object")
+    results_mode = params.get("results")
+    if results_mode is not None and results_mode not in _DUPLICATE_RESULTS:
+        raise MifOpError("results is 'names', 'errors' or 'full', not %r. NOTHING was changed." % (results_mode,))
     tail = "NOTHING was created."
     if params.get("name") is not None and (params.get("object") is not None or params.get("objects") is not None):
         raise MifOpError("duplicate_object takes the new names as `names` (one per object) or a `suffix`; `name` is the "
@@ -7198,14 +7363,17 @@ def op_duplicate_object(params):
             while stack:
                 parent_src, parent_new = stack.pop()
                 for child in parent_src.children:
-                    c_new, c_asked = copy_object(child, linked, None)
+                    # THE SUFFIX REACHES THE CHILDREN (FOUND 2026-12-04): a car root and its 44 children duplicated with
+                    # suffix _CarB named only the root; the children came out .001 and were renamed by hand. Every copy
+                    # is source + suffix, as the params line says.
+                    c_new, c_asked = copy_object(child, linked, child.name + suffix if suffix is not None else None)
                     c_new.parent = parent_new
                     c_new.matrix_parent_inverse = child.matrix_parent_inverse.copy()
                     for home in ([target] if target is not None else
                                  (list(child.users_collection) or [bpy.context.scene.collection])):
                         home.objects.link(c_new)
                     made.append(c_new)
-                    family.append((child, c_new))
+                    family.append((child, c_new, c_asked))
                     stack.append((child, c_new))
         if scale is not None:
             new.scale = [a * b for a, b in zip(new.scale, scale)]
@@ -7249,17 +7417,17 @@ def op_duplicate_object(params):
         row = copy_row(src, new, asked, linked)
         _dup_hidden_row(row, src, new)
         if len(family) > 1:
-            row["children"] = [copy_row(s, n, s.name, linked) for s, n in family[1:]]
+            row["children"] = [copy_row(s, n, a or s.name, linked) for s, n, a in family[1:]]
         copies.append(row)
     view_objects = bpy.context.view_layer.objects
     outside = [o.name for o in made if o.name not in view_objects]
-    out = {
-        "copies": copies,
+    out = _duplicate_rows(copies, results_mode)
+    out.update({
         "count": len(made),
         "linked": linked,
         "collection": target.name if target is not None else None,
         "materialsShared": True,
-    }
+    })
     if hide is not None:
         hidden = [r["name"] if hide.lower() == "copy" else r["source"] for r in copies]
         out["hidden"] = {"which": hide.lower(), "objects": hidden,
@@ -7274,7 +7442,111 @@ def op_duplicate_object(params):
 
 
 # ------------------------------------------------------------------------------------------------------- sdf_union
-_SDF_KEYS = ("chains", "spheres", "boxes", "smooth", "voxelSize", "name", "maxVoxels", "location", "collection")
+_SDF_KEYS = ("chains", "spheres", "boxes", "smooth", "voxelSize", "name", "maxVoxels", "location", "collection",
+             "file")
+_SDF_FILE_ARRAYS = ("spheres", "boxes", "chainPoints", "chainCounts", "chainSmoothPath", "chainAspects", "chainUp")
+
+
+def _sdf_file(params, tail):
+    """(params with chains, spheres and boxes read from params['file'], the counts read) - FOUND 2026-12-02: a body
+    chain, 29 fill spheres and 89 surface locks were 16-20 KB of inline JSON, pasted again on every round of a loop.
+
+    A .json holds {chains, spheres, boxes}, each spelled as the call spells it. A .npz holds arrays: spheres (n, 4)
+    x, y, z, radius; boxes (n, 6) center and size, or (n, 7) with round last; chainPoints (m, 4) x, y, z, radius with
+    chainCounts (k,) the points of each chain in order (summing to m), and chainSmoothPath (k,) optional. What is read
+    becomes the inline lists, so every element is checked by the same code as a call's. Given beside chains, spheres
+    or boxes on the call, it is refused rather than one silently winning."""
+    import os
+    path = params.get("file")
+    if not isinstance(path, str) or not path.strip():
+        raise MifOpError("'file' is a path to a .json or .npz of chains, spheres and boxes, got %r. %s" % (path, tail))
+    inline = [k for k in ("chains", "spheres", "boxes") if params.get(k) is not None]
+    if inline:
+        raise MifOpError("'file' gives the elements, and %s were passed on the call too - one source, not a merge of "
+                         "two. %s" % (", ".join(inline), tail))
+    path = bpy.path.abspath(path.strip())
+    if not os.path.isfile(path):
+        raise MifOpError("'file' %s does not exist (a relative path is read against the .blend's folder with //; give "
+                         "an absolute path). %s" % (path, tail))
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".json":
+        import json
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            raise MifOpError("'file' %s could not be read as JSON: %s. %s" % (path, exc, tail))
+        if not isinstance(data, dict):
+            raise MifOpError("'file' %s must hold an object of {chains, spheres, boxes}, got a %s. %s"
+                             % (path, type(data).__name__, tail))
+        extra = sorted(set(data) - {"chains", "spheres", "boxes"})
+        if extra:
+            raise MifOpError("'file' %s holds keys sdf_union does not read from a file: %s. A file carries chains, "
+                             "spheres and boxes; smooth, voxelSize and placement go on the call. %s"
+                             % (path, ", ".join(extra), tail))
+    elif ext == ".npz":
+        import numpy as np
+        try:
+            with np.load(path, allow_pickle=False) as npz:
+                arrays = {k: npz[k] for k in npz.files}
+        except (OSError, ValueError) as exc:
+            raise MifOpError("'file' %s could not be read as .npz: %s. %s" % (path, exc, tail))
+        extra = sorted(set(arrays) - set(_SDF_FILE_ARRAYS))
+        if extra:
+            raise MifOpError("'file' %s holds arrays sdf_union does not read: %s. It reads %s. %s"
+                             % (path, ", ".join(extra), ", ".join(_SDF_FILE_ARRAYS), tail))
+
+        def rows(key, widths):
+            a = arrays.get(key)
+            if a is None:
+                return []
+            if a.ndim != 2 or a.shape[1] not in widths:
+                raise MifOpError("'file' %s: %s is an array of shape %s; it takes (n, %s). %s"
+                                 % (path, key, list(a.shape), " or ".join(str(w) for w in widths), tail))
+            return a.astype(float).tolist()
+        data = {"spheres": [{"center": r[:3], "radius": r[3]} for r in rows("spheres", (4,))],
+                "boxes": [dict({"center": r[:3], "size": r[3:6]}, **({"round": r[6]} if len(r) == 7 else {}))
+                          for r in rows("boxes", (6, 7))]}
+        pts = rows("chainPoints", (4,))
+        counts = arrays.get("chainCounts")
+        if (counts is None) != (not pts):
+            raise MifOpError("'file' %s: chainPoints and chainCounts go together - the points, and how many of them "
+                             "each chain takes. %s" % (path, tail))
+        if pts:
+            counts = counts.reshape(-1)
+            if counts.dtype.kind not in "iu" or int(counts.sum()) != len(pts) or (counts < 2).any():
+                raise MifOpError("'file' %s: chainCounts must be whole numbers of 2 or more summing to the %d "
+                                 "chainPoints, got %s. %s" % (path, len(pts), counts.tolist()[:8], tail))
+            smooth = arrays.get("chainSmoothPath")
+            if smooth is not None and smooth.reshape(-1).size != counts.size:
+                raise MifOpError("'file' %s: chainSmoothPath has %d values for %d chains. %s"
+                                 % (path, smooth.reshape(-1).size, counts.size, tail))
+            asp = arrays.get("chainAspects")
+            if asp is not None and asp.reshape(-1).size != len(pts):
+                raise MifOpError("'file' %s: chainAspects has %d values for %d chainPoints - one per point. %s"
+                                 % (path, asp.reshape(-1).size, len(pts), tail))
+            ups = arrays.get("chainUp")
+            if ups is not None and (ups.ndim != 2 or ups.shape != (counts.size, 3)):
+                raise MifOpError("'file' %s: chainUp is (chains, 3), one depth axis a chain, got %s for %d chains. %s"
+                                 % (path, list(ups.shape), counts.size, tail))
+            data["chains"], at = [], 0
+            for i, c in enumerate(counts.tolist()):
+                ch = {"points": [r[:3] for r in pts[at:at + c]], "radii": [r[3] for r in pts[at:at + c]]}
+                if smooth is not None:
+                    ch["smoothPath"] = bool(smooth.reshape(-1)[i])
+                if asp is not None:
+                    ch["aspects"] = asp.reshape(-1)[at:at + c].astype(float).tolist()
+                if ups is not None:
+                    ch["up"] = ups[i].astype(float).tolist()
+                data["chains"].append(ch)
+                at += c
+    else:
+        raise MifOpError("'file' must be a .json or .npz, got %s. %s" % (path, tail))
+    got = {k: data.get(k) or [] for k in ("chains", "spheres", "boxes")}
+    for k, v in got.items():
+        if not isinstance(v, list):
+            raise MifOpError("'file' %s: %s is a list, got a %s. %s" % (path, k, type(v).__name__, tail))
+    return dict(params, **got), dict({"file": path}, **{k: len(v) for k, v in got.items()})
 
 
 def _sdf_catmull(pts, rad, per):
@@ -7308,10 +7580,10 @@ def _sdf_elements(params, tail):
     if not isinstance(chains, list) or not isinstance(spheres, list) or not isinstance(boxes, list):
         raise MifOpError("chains, spheres and boxes are lists. %s" % tail)
     for k, ch in enumerate(chains):
-        if not isinstance(ch, dict) or set(ch) - {"points", "radii", "radius", "smoothPath"} \
+        if not isinstance(ch, dict) or set(ch) - {"points", "radii", "radius", "smoothPath", "aspects", "up"} \
                 or not isinstance(ch.get("points"), list) or len(ch["points"]) < 2:
-            raise MifOpError("chains[%d] is {points [[x,y,z], ...] (2 or more), radii [r, ...] | radius, smoothPath}. %s"
-                             % (k, tail))
+            raise MifOpError("chains[%d] is {points [[x,y,z], ...] (2 or more), radii [r, ...] | radius, smoothPath, "
+                             "aspects [width/depth, ...], up [x,y,z]}. %s" % (k, tail))
         pts = [np.array(finite_floats(list(p), "chains[%d].points" % k), dtype=float) for p in ch["points"]]
         if any(p.shape != (3,) for p in pts):
             raise MifOpError("chains[%d].points are [x, y, z]. %s" % (k, tail))
@@ -7322,12 +7594,23 @@ def _sdf_elements(params, tail):
         if len(rad) != len(pts) or any(r <= 0 for r in rad):
             raise MifOpError("chains[%d]: one radius above 0 per point (%d points, %d radii). %s"
                              % (k, len(pts), len(rad), tail))
+        ell = _sdf_chain_ellipse(ch, k, len(pts), tail)
         if ch.get("smoothPath", True):
+            if ell is not None:
+                ell["aspects"] = _sdf_catmull(pts, ell["aspects"], 8)[1]
             pts, rad = _sdf_catmull(pts, rad, 8)
         segs = [(pts[i], pts[i + 1], rad[i], rad[i + 1]) for i in range(len(pts) - 1)]
-        lo = np.min([np.minimum(a - ra, b - rb) for a, b, ra, rb in segs], axis=0)
-        hi = np.max([np.maximum(a + ra, b + rb) for a, b, ra, rb in segs], axis=0)
-        elems.append(("chain", segs, (lo, hi)))
+        if ell is None:
+            lo = np.min([np.minimum(a - ra, b - rb) for a, b, ra, rb in segs], axis=0)
+            hi = np.max([np.maximum(a + ra, b + rb) for a, b, ra, rb in segs], axis=0)
+            elems.append(("chain", segs, (lo, hi)))
+            continue
+        asp = ell["aspects"]
+        reach = [max(r, r / e) for r, e in zip(rad, asp)]
+        lo = np.min([np.minimum(pts[i] - reach[i], pts[i + 1] - reach[i + 1]) for i in range(len(segs))], axis=0)
+        hi = np.max([np.maximum(pts[i] + reach[i], pts[i + 1] + reach[i + 1]) for i in range(len(segs))], axis=0)
+        axes = _sdf_depth_axes(segs, ell["up"], k, tail)
+        elems.append(("echain", {"segs": segs, "aspects": asp, "axes": axes, "chain": k, "up": ell["up"]}, (lo, hi)))
     for k, sp in enumerate(spheres):
         if not isinstance(sp, dict) or set(sp) - {"center", "radius"} or sp.get("center") is None \
                 or sp.get("radius") is None:
@@ -7351,6 +7634,58 @@ def _sdf_elements(params, tail):
     if not elems:
         raise MifOpError("nothing to fuse: pass chains, spheres or boxes. %s" % tail)
     return elems
+
+
+_SDF_ASPECT = (0.1, 10.0)
+
+
+def _sdf_chain_ellipse(ch, k, n, tail):
+    """None for a round chain, else {aspects (one per point), up (the depth axis, or None: carried along the chain)} -
+    ELLIPTICAL CHAINS (FOUND 2026-12-02 on fur tufts): chains were round cones, so a flattened lens section meant
+    building the model at 1/0.45 depth and squashing it afterwards, fillets and all."""
+    if ch.get("aspects") is None and ch.get("up") is None:
+        return None
+    if ch.get("aspects") is None:
+        raise MifOpError("chains[%d]: up sets the depth axis of an elliptical section - give aspects (width/depth, "
+                         "one per point) with it. %s" % (k, tail))
+    raw = ch["aspects"]
+    asp = finite_floats(list(raw), "chains[%d].aspects" % k) if isinstance(raw, (list, tuple)) else None
+    if asp is None or len(asp) != n or any(not _SDF_ASPECT[0] <= e <= _SDF_ASPECT[1] for e in asp):
+        raise MifOpError("chains[%d].aspects is one width/depth ratio a point (%d points), each %g to %g, got %r. %s"
+                         % (k, n, _SDF_ASPECT[0], _SDF_ASPECT[1], raw, tail))
+    up = None
+    if ch.get("up") is not None:
+        up = finite_floats(list(ch["up"]), "chains[%d].up" % k) if isinstance(ch["up"], (list, tuple)) else []
+        if len(up) != 3 or math.sqrt(sum(c * c for c in up)) < 1e-9:
+            raise MifOpError("chains[%d].up is the depth axis [x, y, z], not zero, got %r. %s" % (k, ch["up"], tail))
+    return {"aspects": asp, "up": up}
+
+
+def _sdf_depth_axes(segs, up, k, tail):
+    """One unit depth axis a segment, square to it: up projected off the segment (refused where up runs along it), or
+    with no up, world Z (X for a chain starting upright) carried along the chain segment to segment - the same
+    section turns with the chain instead of with the view."""
+    import numpy as np   # noqa: PLC0415
+    axes, prev = [], None
+    for i, (a, b, _ra, _rb) in enumerate(segs):
+        t = b - a
+        ln = float(np.linalg.norm(t))
+        t = t / ln if ln > 1e-12 else np.array([1.0, 0.0, 0.0])
+        if up is not None:
+            ref = np.array(up, dtype=float)
+            n = ref - ref.dot(t) * t
+            if np.linalg.norm(n) < 0.05 * np.linalg.norm(ref):
+                raise MifOpError("chains[%d].up %s runs along the chain at segment %d (within 3 degrees), so it gives "
+                                 "no depth axis there - pick an up across the chain. %s" % (k, list(up), i, tail))
+        else:
+            n = prev if prev is not None else np.array([0.0, 0.0, 1.0])
+            n = n - n.dot(t) * t
+            if np.linalg.norm(n) < 1e-3:
+                n = np.array([1.0, 0.0, 0.0]) - t[0] * t
+        n = n / np.linalg.norm(n)
+        axes.append(n)
+        prev = n
+    return axes
 
 
 def _sdf_field(elems, k_smooth, voxel, max_vox, tail):
@@ -7383,6 +7718,28 @@ def _sdf_field(elems, k_smooth, voxel, max_vox, tail):
             c, h, rd = data
             q = np.abs(P - c) - (h - rd)
             d = np.linalg.norm(np.maximum(q, 0.0), axis=-1) + np.minimum(q.max(axis=-1), 0.0) - rd
+        elif kind == "echain":
+            # an elliptical section: half width r across, r / aspect deep along the segment's depth axis, r along it
+            # at the ends; the ellipsoid estimate k0 (k0 - 1) / k1 is exact on the surface and is |v| - r when the
+            # aspect is 1, so a round section fuses exactly as a round chain does
+            d = np.full(X.shape, 1e9)
+            asp = data["aspects"]
+            for i, (a, b, ra, rb) in enumerate(data["segs"]):
+                ab = b - a
+                ll = float(ab.dot(ab))
+                t = np.zeros(X.shape) if ll < 1e-18 else np.clip(((P - a) @ ab) / ll, 0.0, 1.0)
+                v = P - (a + t[..., None] * ab)
+                tang = ab / math.sqrt(ll) if ll >= 1e-18 else np.array([1.0, 0.0, 0.0])
+                nrm = data["axes"][i]
+                wid = np.cross(tang, nrm)
+                r = ra + (rb - ra) * t
+                e = asp[i] + (asp[i + 1] - asp[i]) * t
+                c = np.stack([(v @ tang) / r, (v @ wid) / r, (v @ nrm) * e / r], axis=-1)
+                c2 = np.stack([(v @ tang) / r ** 2, (v @ wid) / r ** 2, (v @ nrm) * (e / r) ** 2], axis=-1)
+                k0 = np.linalg.norm(c, axis=-1)
+                k1 = np.linalg.norm(c2, axis=-1)
+                de = np.where(k1 > 1e-18, k0 * (k0 - 1.0) / np.where(k1 > 1e-18, k1, 1.0), -np.minimum(r, r / e))
+                d = np.minimum(d, de)
         else:
             d = np.full(X.shape, 1e9)
             for a, b, ra, rb in data:
@@ -7460,6 +7817,190 @@ def _surface_nets(field, lo, voxel):
     return verts, quads
 
 
+# ============================================================================ mesh_from_outline inflate (2026-12-11)
+# FOUND 2026-12-02 on a stylized fur tail from a front reference: the outline (360 points) made an exact slab, and the
+# useful step was inflating it - each vertex lifted to +-sqrt(d (2D - d)), d its distance inside the outline and D the
+# inscribed radius at its nearest point of the medial axis, so the trunk comes out round and every thin point thins to
+# its own edge. It matched the reference at IoU 0.984 (capsule chains plus spheres 0.931) but took an outside script.
+_INFLATE_KEYS = ("profile", "depthScale", "minThickness")
+_INFLATE_PROFILES = ("circle", "ellipse")
+
+
+def _inflate_spec(raw, tail):
+    """{profile, depthScale, minThickness} from mesh_from_outline's inflate (true or a dict)."""
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict) or set(raw) - set(_INFLATE_KEYS):
+        raise MifOpError("inflate is true or {profile circle | ellipse, depthScale, minThickness}, got %r. %s"
+                         % (raw, tail))
+    prof = raw.get("profile", "circle")
+    if prof not in _INFLATE_PROFILES:
+        raise MifOpError("inflate.profile is circle or ellipse, got %r. %s" % (prof, tail))
+    if prof == "circle" and raw.get("depthScale") not in (None, 1, 1.0):
+        raise MifOpError("inflate.profile circle lifts each point by the circle's own height (depthScale 1); a "
+                         "flatter or deeper section is profile ellipse with depthScale. %s" % tail)
+    scale = finite_float(raw.get("depthScale", 1.0 if prof == "circle" else 0.5), "inflate.depthScale")
+    if not 0.05 <= scale <= 4.0:
+        raise MifOpError("inflate.depthScale is 0.05-4 (the section's half depth over the inscribed radius), got %g. "
+                         "%s" % (scale, tail))
+    thick = finite_float(raw.get("minThickness", 0.0), "inflate.minThickness")
+    if thick < 0:
+        raise MifOpError("inflate.minThickness is 0 or more (the rim's wall height), got %g. %s" % (thick, tail))
+    return {"profile": prof, "depthScale": scale, "minThickness": thick}
+
+
+def _seg_dist(P, A, B):
+    """(distance (n,), nearest point (n, 2)) from each point of P (n, 2) to the nearest of the segments A -> B (m, 2)."""
+    import numpy as np   # noqa: PLC0415
+    AB = B - A
+    ll = np.maximum((AB * AB).sum(axis=1), 1e-30)
+    t = np.clip(((P[:, None, :] - A[None, :, :]) * AB[None, :, :]).sum(axis=2) / ll[None, :], 0.0, 1.0)
+    Q = A[None, :, :] + t[..., None] * AB[None, :, :]
+    d2 = ((P[:, None, :] - Q) ** 2).sum(axis=2)
+    k = d2.argmin(axis=1)
+    rows = np.arange(len(P))
+    return np.sqrt(d2[rows, k]), Q[rows, k]
+
+
+def _inflate_heights(pts, rings, spec):
+    """(h per point, D per point): d is a point's distance to the outline (every ring) and D the radius of the largest
+    disc inside the outline that holds the point - the inscribed radius at its part of the medial axis, the
+    local-thickness measure; h = depthScale x sqrt(d (2D - d)): a circle's height for circle, scaled for ellipse. Ring
+    points stay at 0.
+
+    THE EXACT MEDIAL AXIS IS NOT THE ONE WANTED (measured 2026-12-11): a polygon's medial axis has a spur to every
+    convex corner, so walking in from a 256-gon's edge to the axis stopped at a spur a hair inside, and a unit disc's
+    points rose 0.41 short of the sphere. The discs here are centred only on RIDGE points of the filled lattice - a point
+    with no neighbour (within 1.5 x the ring spacing) farther inside - which is the axis a distance transform's thinning
+    keeps, without the corner spurs."""
+    import numpy as np   # noqa: PLC0415
+    P = np.asarray(pts, dtype=float)
+    A = np.concatenate([P[r] for r in rings])
+    B = np.concatenate([P[r[1:] + r[:1]] for r in rings])
+    on_ring = np.zeros(len(P), dtype=bool)
+    for r in rings:
+        on_ring[r] = True
+    h = np.zeros(len(P))
+    D = np.zeros(len(P))
+    idx = np.nonzero(~on_ring)[0]
+    if not len(idx):
+        return h.tolist(), D.tolist()
+    d0 = np.concatenate([_seg_dist(P[idx[c:c + 2048]], A, B)[0] for c in range(0, len(idx), 2048)])
+    spacing = float(np.median(np.linalg.norm(B - A, axis=1)))
+    reach = 1.5 * spacing
+    cells = {}
+    for k, (x, y) in enumerate(P[idx]):
+        cells.setdefault((int(math.floor(x / reach)), int(math.floor(y / reach))), []).append(k)
+    ridge = []
+    for k, (x, y) in enumerate(P[idx]):
+        cx, cy = int(math.floor(x / reach)), int(math.floor(y / reach))
+        higher = False
+        for gx in (cx - 1, cx, cx + 1):
+            for gy in (cy - 1, cy, cy + 1):
+                for o in cells.get((gx, gy), ()):
+                    if d0[o] > d0[k] + 1e-12 and (P[idx[o], 0] - x) ** 2 + (P[idx[o], 1] - y) ** 2 <= reach * reach:
+                        higher = True
+                        break
+                if higher:
+                    break
+            if higher:
+                break
+        if not higher:
+            ridge.append(k)
+    C, Rc = P[idx[ridge]], d0[ridge]
+    order = np.argsort(-Rc)
+    C, Rc = C[order], Rc[order]
+    Dv = d0.copy()
+    V = P[idx]
+    for c0 in range(0, len(V), 2048):
+        Vc = V[c0:c0 + 2048]
+        dist = np.sqrt(((Vc[:, None, :] - C[None, :, :]) ** 2).sum(axis=2))
+        inside = dist <= Rc[None, :] + 1e-9
+        best = np.where(inside, Rc[None, :], 0.0).max(axis=1)
+        Dv[c0:c0 + 2048] = np.maximum(Dv[c0:c0 + 2048], best)
+    D[idx] = Dv
+    h[idx] = spec["depthScale"] * np.sqrt(np.maximum(d0 * (2.0 * Dv - d0), 0.0))
+    return h.tolist(), D.tolist()
+
+
+def _split_rim_chords(pts, cap, bound):
+    """(pts, cap) with every inner edge that joins two outline points split at its middle. At a sharp corner the fill
+    joins two rim points straight across, and with no rim wall both caps hold that edge, so the two surfaces meet there:
+    a triangle or a leaf came back as 'faces[160] uses the same vertices as faces[0]' (found 2026-12-14). The middle is an
+    inner point, lifted each way like any other, so the caps meet only on the outline."""
+    ring_pts = {i for r in bound for i in r}
+    rim = {frozenset(e) for r in bound for e in zip(r, r[1:] + r[:1])}
+    pts, mid, out = [tuple(p) for p in pts], {}, []
+    for f in cap:
+        loop = []
+        for a, b in zip(f, list(f[1:]) + [f[0]]):
+            loop.append(a)
+            key = frozenset((a, b))
+            if a in ring_pts and b in ring_pts and key not in rim:
+                if key not in mid:
+                    mid[key] = len(pts)
+                    pts.append(((pts[a][0] + pts[b][0]) / 2.0, (pts[a][1] + pts[b][1]) / 2.0))
+                loop.append(mid[key])
+        if len(loop) == len(f):
+            out.append(list(f))
+            continue
+        mids = set(mid.values())
+        while len(loop) > 3:            # cut a corner between two middles first, else fan from a middle
+            n = len(loop)
+            k = next((k for k in range(n) if loop[k] not in mids and loop[k - 1] in mids and loop[(k + 1) % n] in mids),
+                     None)
+            if k is None:
+                k = (next(k for k in range(n) if loop[k] in mids) + 1) % n
+            out.append([loop[k - 1], loop[k], loop[(k + 1) % n]])
+            loop.pop(k)
+        out.append(loop)
+    return pts, out
+
+
+def _inflate_solid(pts, cap, bound, spec, at, uv_scale):
+    """(verts, faces, material indices, uvs, info) of the inflated solid: the top cap lifted by t/2 + h along the plane's
+    normal, the bottom by -(t/2 + h), t the minThickness; with t 0 both caps share the outline's points, above 0 a wall
+    t high runs round every ring between them. Slots top 0, side 1, bottom 2 as the slab's."""
+    t2 = spec["minThickness"] / 2.0
+    if t2 == 0.0:
+        pts, cap = _split_rim_chords(pts, cap, bound)
+    h, D = _inflate_heights(pts, bound, spec)
+    n = len(pts)
+    on_ring = {i for r in bound for i in r}
+    verts = [at(p, t2 + h[i]) for i, p in enumerate(pts)]
+    bot = {}
+    for i, p in enumerate(pts):
+        if t2 == 0.0 and i in on_ring:
+            bot[i] = i
+        else:
+            bot[i] = len(verts)
+            verts.append(at(p, -(t2 + h[i])))
+    faces, mats, uvs = [], [], []
+    for f in cap:
+        faces.append(list(f))
+        mats.append(0)
+        uvs.append([[pts[i][0] / uv_scale, pts[i][1] / uv_scale] for i in f])
+    if t2 > 0.0:
+        for ring in bound:
+            dist = [0.0]
+            for a, b in zip(ring, ring[1:] + ring[:1]):
+                dist.append(dist[-1] + math.dist(pts[a], pts[b]))
+            for j, (a, b) in enumerate(zip(ring, ring[1:] + ring[:1])):
+                faces.append([bot[a], bot[b], b, a])
+                mats.append(1)
+                u0, u1 = dist[j] / uv_scale, dist[j + 1] / uv_scale
+                uvs.append([[u0, 0.0], [u1, 0.0], [u1, 2.0 * t2 / uv_scale], [u0, 2.0 * t2 / uv_scale]])
+    for f in cap:
+        fb = [bot[i] for i in reversed(f)]
+        faces.append(fb)
+        mats.append(2)
+        uvs.append([[-pts[i][0] / uv_scale, pts[i][1] / uv_scale] for i in reversed(f)])
+    info = {"profile": spec["profile"], "depthScale": spec["depthScale"], "minThickness": spec["minThickness"],
+            "maxDepth": round(2.0 * (t2 + max(h)), 6), "maxInscribedRadius": round(max(D), 6),
+            "liftedPoints": n - len(on_ring)}
+    return verts, faces, mats, uvs, info
+
+
 def op_sdf_union(params):
     """Fuse capsule chains, spheres and boxes with a smooth minimum into ONE mesh - roots filleted into a trunk, a
     creature's limbs into its body - meshed from the field, not from joined shells.
@@ -7470,11 +8011,17 @@ def op_sdf_union(params):
 
     chains [{points [[x,y,z], ...], radii [r, ...] | radius, smoothPath (default true: a Catmull-Rom through the
     points, radius alike, 8 steps a span)}] - each a chain of round cones, its own segments joined by a plain union;
+    CHAINS (2026-12-11): aspects [width/depth, one a point, 0.1-10] makes the section an ellipse, radius its half width and radius / aspect
+    its half depth along up [x, y, z] (projected square to each segment; default world Z carried along the chain), so
+    a lens or blade section fuses with smooth fillets instead of being squashed afterwards; the reply's
+    ellipticalChains names them;
     spheres [{center, radius}]; boxes [{center, size, round}]. smooth (metres, default 0): the smooth minimum's width
     between elements - the fillet; 0 is a hard union. voxelSize (default a quarter of the smallest radius): the grid the
     field is sampled on, refused past maxVoxels (default 12,000,000). The zero level is meshed by surface nets (a vertex
     per crossed cell at the mean of its edge crossings, a quad per crossed grid edge) into one mesh, every face out;
-    name (default "SDFUnion"), location, collection as create_mesh's. Reply: elements, voxels, the field's grid,
+    name (default "SDFUnion"), location, collection as create_mesh's. file (2026-12-11): a .json of {chains, spheres,
+    boxes} or a .npz of arrays (_sdf_file) in place of the inline lists, refused beside them; the reply's fromFile
+    gives the counts it read. Reply: elements, voxels, the field's grid,
     closedCheck {boundaryEdges, nonManifoldEdges} and islands. Refused before anything exists: nothing to fuse, a
     chain under two points or with a radius not above 0, radii and radius both or neither, a box rounder than half its
     side, smooth below 0, a voxelSize not above 0, a grid past maxVoxels.
@@ -7482,6 +8029,9 @@ def op_sdf_union(params):
     import numpy as np   # noqa: PLC0415
     tail = "NOTHING was created."
     reject_unknown(params, _SDF_KEYS, "sdf_union")
+    from_file = None
+    if params.get("file") is not None:
+        params, from_file = _sdf_file(params, tail)
     elems = _sdf_elements(params, tail)
     k_smooth = take_float(params, "smooth", default=0.0)
     if not math.isfinite(k_smooth) or k_smooth < 0:
@@ -7490,6 +8040,8 @@ def op_sdf_union(params):
     for kind, data, _b in elems:
         if kind == "chain":
             radii.extend(min(ra, rb) for _a, _b2, ra, rb in data)
+        elif kind == "echain":
+            radii.extend(min(r, r / e) for (_a, _b2, r, _rb), e in zip(data["segs"], data["aspects"]))
         elif kind == "sphere":
             radii.append(data[1])
         else:
@@ -7541,13 +8093,17 @@ def op_sdf_union(params):
     _place(obj, placed)
     out = _created(obj, coll, "MESH", "sdf_union", name)
     out.update({
-        "elements": {"chains": sum(1 for e in elems if e[0] == "chain"),
+        "elements": {"chains": sum(1 for e in elems if e[0] in ("chain", "echain")),
                      "spheres": sum(1 for e in elems if e[0] == "sphere"),
                      "boxes": sum(1 for e in elems if e[0] == "box")},
         "smooth": k_smooth, "voxelSize": round(voxel, 9), "grid": [int(x) for x in dims],
         "voxels": int(np.prod(dims)), "vertices": len(me.vertices), "faces": len(me.polygons),
         "closedCheck": {"boundaryEdges": boundary, "nonManifoldEdges": nonman, "nonManifoldVertices": nonman_v},
         "islands": islands,
+        "fromFile": from_file,
+        "ellipticalChains": [{"chain": d["chain"], "aspects": [round(min(d["aspects"]), 6), round(max(d["aspects"]), 6)],
+                              "up": d["up"] if d["up"] is not None else "world Z carried along the chain"}
+                             for kd, d, _b in elems if kd == "echain"] or None,
         "note": ("surface nets can pinch a vertex where two parts nearly touch (%d here); remesh_mesh VOXEL at this "
                  "voxelSize makes it manifold" % nonman_v) if nonman_v else None,
     })

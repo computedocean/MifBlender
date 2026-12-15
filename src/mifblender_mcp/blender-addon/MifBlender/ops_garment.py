@@ -1099,6 +1099,100 @@ def op_pose_coverage(params):
     return out
 
 
+_TOPCOV_KEYS = ("garment", "body", "region", "reach", "maxAngle", "limit")
+
+
+def op_top_coverage(params):
+    """Where a worn garment leaves the body's top open: rays cast up from every upward-facing body face.
+
+    THE GAP (FOUND 2026-12-10): a cloak's shoulder tops beside the neck stayed open for several rounds while every front,
+    side and back render looked covered; one top-down render with the head hidden showed it. pose_coverage casts along
+    each vertex normal over frames; this answers the view from above, now. Each body face (as it evaluates now, world
+    space) whose normal is within maxAngle (default 60 degrees) of straight up, and whose vertices are all in region
+    (box | sphere | vertexGroup, rest space - leave the head out with it), casts a ray straight up from its centre: it is
+    covered when the garment (as it evaluates) is met within reach (default 0.25 m).
+
+    Reply: facesTested, coveredShare (by area) and coveredFaces, and openPatches - the open faces joined by shared edges,
+    largest first (limit, default 20): area, faces, centre, box, side (+X, -X or centre against the tested area's middle).
+    Read-only. Refused: garment = body, no tested face, a garment with no faces, maxAngle outside 0-89.
+    """
+    tail = "NOTHING was read."
+    reject_unknown(params, _TOPCOV_KEYS, "top_coverage")
+    garment, body, reach = _cover_objects(params, tail)
+    max_angle = take_float(params, "maxAngle", default=60.0)
+    if not (math.isfinite(max_angle) and 0 <= max_angle <= 89):
+        raise MifOpError("maxAngle must be 0-89 degrees from straight up, got %r. %s" % (max_angle, tail))
+    limit = take_int(params, "limit", default=20)
+    if not 1 <= limit <= 1000:
+        raise MifOpError("limit must be 1-1000 patches, got %d. %s" % (limit, tail))
+    idx, desc = _body_setup(params, body, tail)
+    inside = set(idx)
+    tree, _gp, _gf = _garment_tree(garment)
+    if tree is None:
+        raise MifOpError("'%s' has no faces for a ray to meet. %s" % (garment.name, tail))
+    up = Vector((0.0, 0.0, 1.0))
+    cos_max = math.cos(math.radians(max_angle))
+    bm = evaluated_world(body, True)
+    try:
+        bm.faces.ensure_lookup_table()
+        tested, area_of, centre_of, open_faces = [], {}, {}, set()
+        for f in bm.faces:
+            if f.normal.dot(up) < cos_max or any(v.index not in inside for v in f.verts):
+                continue
+            c = f.calc_center_median()
+            tested.append(f.index)
+            area_of[f.index] = f.calc_area()
+            centre_of[f.index] = c
+            loc = tree.ray_cast(c + up * 1e-5, up, reach)[0]
+            if loc is None:
+                open_faces.add(f.index)
+        if not tested:
+            raise MifOpError("no face of '%s' in the region %s faces within %g degrees of up - a measurement of nothing "
+                             "is not clean. %s" % (body.name, desc, max_angle, tail))
+        # open faces joined across shared edges
+        parent = {i: i for i in open_faces}
+
+        def root(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+        for fi in open_faces:
+            for e in bm.faces[fi].edges:
+                for g in e.link_faces:
+                    if g.index != fi and g.index in open_faces:
+                        a, b = root(fi), root(g.index)
+                        if a != b:
+                            parent[a] = b
+    finally:
+        bm.free()
+    groups = {}
+    for fi in open_faces:
+        groups.setdefault(root(fi), []).append(fi)
+    total = sum(area_of.values())
+    xs = [centre_of[i].x for i in tested]
+    mid = (min(xs) + max(xs)) / 2.0
+    side_tol = max(1e-6, (max(xs) - min(xs)) * 0.05)
+    patches = []
+    for faces in groups.values():
+        a = sum(area_of[i] for i in faces)
+        cen = sum((centre_of[i] * area_of[i] for i in faces), Vector()) / a if a > 0 else centre_of[faces[0]]
+        lo = [min(centre_of[i][k] for i in faces) for k in range(3)]
+        hi = [max(centre_of[i][k] for i in faces) for k in range(3)]
+        patches.append({"area": round(a, 6), "faces": len(faces), "centre": [round(x, 4) for x in cen],
+                        "box": {"min": [round(x, 4) for x in lo], "max": [round(x, 4) for x in hi]},
+                        "side": "+X" if cen.x > mid + side_tol else ("-X" if cen.x < mid - side_tol else "centre")})
+    patches.sort(key=lambda r: -r["area"])
+    open_area = sum(area_of[i] for i in open_faces)
+    return {"garment": garment.name, "body": body.name, "region": desc, "reach": reach, "maxAngle": max_angle,
+            "facesTested": len(tested), "coveredFaces": len(tested) - len(open_faces),
+            "coveredShare": round(1.0 - open_area / total, 6) if total > 0 else None,
+            "openArea": round(open_area, 6), "openPatchCount": len(patches), "openPatches": patches[:limit],
+            "truncated": len(patches) > limit,
+            "note": "a body face facing up is covered when a ray straight up from its centre meets the garment within "
+                    "reach; the garment and body are read as they evaluate now"}
+
+
 def _falloff(d, spread):
     x = d / spread
     return (1.0 - x * x) ** 2 if x < 1.0 else 0.0
@@ -4513,7 +4607,7 @@ def op_add_accessory_physics(params):
 # --------------------------------------------------------------------------------------------- wrap_to_target
 
 _WRAP_KEYS = ("object", "target", "wrapMethod", "offset", "pins", "landmarks", "landmarkRadius", "smoothIterations",
-              "reach", "dryRun", "previewId", "previewTtlSeconds")
+              "reach", "dryRun", "previewId", "previewTtlSeconds", "holdSharp")
 _WRAP_METHODS = ("NEAREST_SURFACEPOINT", "PROJECT", "NEAREST_VERTEX")
 
 
@@ -4568,10 +4662,15 @@ def op_wrap_to_target(params):
     wrapMethod NEAREST_SURFACEPOINT (default), PROJECT (along its normal, either way, within reach; a miss stays put
     and is counted) or NEAREST_VERTEX - plus offset along the target's normal there; (3) smoothIterations passes move
     each free vertex half way to its neighbours' mean and back onto the target. pins {vertexGroup, minWeight} holds a
-    group's vertices where they are.
+    group's vertices where they are. holdSharp (a share 0-1, default 0) keeps that share of the free vertices out of
+    the relax, the sharpest first - sharpness is how far a vertex stands from its neighbours' mean over their mean edge
+    length, on the object as given - so thin tips are not relaxed to stubs (FOUND 2026-12-02: 10 iterations cut tufts
+    from a 3 mm to a 4.6 cm p99 high-to-low distance while the edge-length spread improved).
 
     Reply: the largest and mean distance to the target before and after, landmark errors, pinned and missed counts,
-    the edge-length spread (coefficient of variation) before and after, and the counts (unchanged by construction).
+    the edge-length spread (coefficient of variation) before and after, relaxMoved {mean, p99, max} (how far the relax
+    moved each free vertex from where the fit put it; zeros at 0 iterations), heldSharp (how many the relax kept), and
+    the counts (unchanged by construction).
     dryRun measures and writes nothing. Refused: the target being the object, a bad method, pins naming no group or
     holding nothing, a malformed landmark, offset or reach not finite, smoothIterations over 100, shape keys.
     """
@@ -4598,6 +4697,12 @@ def op_wrap_to_target(params):
         raise MifOpError("reach must be above 0 and landmarkRadius at least 0. %s" % tail)
     if not 0 <= iters <= 100:
         raise MifOpError("smoothIterations must be 0-100, got %r. %s" % (iters, tail))
+    try:
+        hold_sharp = take_float(params, "holdSharp", default=0.0)
+    except MifOpError as exc:
+        raise MifOpError("%s %s" % (str(exc).rstrip("."), tail))
+    if not (math.isfinite(hold_sharp) and 0 <= hold_sharp <= 1):
+        raise MifOpError("holdSharp is the share 0-1 of free vertices the relax keeps, got %r. %s" % (hold_sharp, tail))
     dry = take_bool(params, "dryRun", default=False)
     landmarks = _wrap_landmarks(params.get("landmarks"), len(obj.data.vertices), tail)
     pin_raw = params.get("pins")
@@ -4636,6 +4741,16 @@ def op_wrap_to_target(params):
             return h[3] if h[0] is not None else math.inf
         before = [dist(p) for p in pts]
         cv0 = _edge_cv(bm)
+        nbrs = [[e.other_vert(v).index for e in v.link_edges] for v in verts]
+        # sharpness on the object as given: a tip stands far from its neighbours' mean for its edge length
+        sharp = []
+        for i, nb in enumerate(nbrs):
+            if not nb:
+                sharp.append(0.0)
+                continue
+            mean = sum((pts[j] for j in nb), Vector()) / len(nb)
+            el = sum((pts[j] - pts[i]).length for j in nb) / len(nb)
+            sharp.append((mean - pts[i]).length / el if el > 0 else 0.0)
         # (1) landmarks
         lm_rows, lm_pin = [], set()
         for vi, fr, to in landmarks:
@@ -4680,11 +4795,14 @@ def op_wrap_to_target(params):
                 missed += 1
             else:
                 pts[i] = q
-        nbrs = [[e.other_vert(v).index for e in v.link_edges] for v in verts]
+        free = [i for i in range(len(pts)) if i not in held]
+        n_sharp = int(round(hold_sharp * len(free)))
+        kept = set(sorted(free, key=lambda i: -sharp[i])[:n_sharp]) if iters else set()
+        fitted = list(pts)
         for _k in range(iters):
             new = list(pts)
             for i, nb in enumerate(nbrs):
-                if i in held or not nb:
+                if i in held or i in kept or not nb:
                     continue
                 mean = sum((pts[j] for j in nb), Vector()) / len(nb)
                 half = pts[i] + (mean - pts[i]) * 0.5
@@ -4697,6 +4815,7 @@ def op_wrap_to_target(params):
                     new[i] = q
             pts = new
         after = [dist(p) for p in pts]
+        moved = sorted((pts[i] - fitted[i]).length for i in free)
         lm_err = [round((pts[vi] - to).length, 9) for vi, to in lm_rows]
         for v, p in zip(verts, pts):
             v.co = p - shift
@@ -4712,12 +4831,355 @@ def op_wrap_to_target(params):
            "after": {"maxDistance": round(max(after), 6), "meanDistance": round(sum(after) / len(after), 6)},
            "landmarks": [{"vertex": vi, "error": e} for (vi, _t), e in zip(lm_rows, lm_err)],
            "pinned": len(held), "missed": missed, "smoothIterations": iters,
-           "edgeLengthCV": {"before": cv0, "after": cv1}, "counts": mesh_counts(obj)}
+           "edgeLengthCV": {"before": cv0, "after": cv1}, "counts": mesh_counts(obj),
+           "relaxMoved": {"mean": round(sum(moved) / len(moved), 6) if moved else 0.0,
+                          "p99": round(moved[min(len(moved) - 1, int(0.99 * len(moved)))], 6) if moved else 0.0,
+                          "max": round(moved[-1], 6) if moved else 0.0},
+           "holdSharp": hold_sharp, "heldSharp": len(kept)}
     if missed:
         out["missedNote"] = ("%d vertex/vertices found no target surface along their normal%s and stayed put."
                              % (missed, "" if reach is None else " within reach %g" % reach))
     if not dry:
         out.update(shared_data_note(obj))
+    return out
+
+
+# --------------------------------------------------------------------------------------------- roblox_fit_cage
+
+_FITCAGE_KEYS = ("garment", "cage", "innerCage", "cone", "reach", "margin", "hold", "holdFacingSelf", "capUnseen",
+                 "smoothIterations", "dryRun", "limit")
+
+
+def _inside_count(tree, pts):
+    """Indices of pts inside a closed world BVH by three skew rays (odd crossings is inside, the majority decides)."""
+    dirs = [Vector(d).normalized() for d in _WINDING_DIRS]
+    return [i for i, p in enumerate(pts)
+            if sum(1 for d in dirs if len(_hits_along(tree, p, d, 1.0e6, cap=4096)) % 2) >= 2]
+
+
+def op_roblox_fit_cage(params):
+    """Move a Roblox layered-clothing outer cage out over a garment, keeping its vertex count, order and UVs.
+
+    THE GAP (FOUND 2026-12-10, a cloak made layered clothing): nothing typed moved a cage out over a garment. Shrinkwrap
+    PROJECT snapped to the garment's inner wall and folded faces; pushing along normals until enclosed ran away (one
+    vertex moved 3.9 studs) where the template's A-pose arm crosses the garment. What worked, done here: each cage vertex
+    moves along its normal far enough to cover the garment points inside a cone (default 60 degrees) round that normal
+    within reach (default 1.7 studs = metres), plus margin (default 0.035); the moves are smoothed (smoothIterations,
+    default 3: each move becomes at least its neighbours' mean, never less than its own need); vertices in hold (a
+    region: box | sphere | vertexGroup, the head) and, with holdFacingSelf (default true), vertices whose normal meets
+    the cage itself within reach (a leg facing the other leg) stay put; a vertex that saw no garment point moves at
+    most capUnseen (default 0.15; uncapped, the feet sank 0.38 below the template).
+
+    Reply: moved, maxMove, held, sawGarment, garmentOutside before and after (garment vertices outside the closed cage,
+    by winding), garmentInsideBody (inside innerCage, when given), foldedFaces (cage faces whose normal turned over),
+    counts (unchanged). dryRun measures and writes nothing. Refused: cage = garment or innerCage, cone outside 1-89,
+    reach not above 0, margin or capUnseen below 0, smoothIterations outside 0-50, a cage with shape keys.
+    """
+    tail = "NOTHING was changed."
+    reject_unknown(params, _FITCAGE_KEYS, "roblox_fit_cage")
+    garment = get_object(take(params, "garment", required=True, kind=str), want_mesh=True)
+    cage = get_object(take(params, "cage", required=True, kind=str), want_mesh=True)
+    inner_name = take(params, "innerCage", default=None, kind=str)
+    inner = get_object(inner_name, want_mesh=True) if inner_name is not None else None
+    if cage is garment or cage is inner:
+        raise MifOpError("cage is the %s itself; name the outer cage to move. %s"
+                         % ("garment" if cage is garment else "inner cage", tail))
+    try:
+        cone = take_float(params, "cone", default=60.0)
+        reach = take_float(params, "reach", default=1.7)
+        margin = take_float(params, "margin", default=0.035)
+        cap = take_float(params, "capUnseen", default=0.15)
+        iters = take_int(params, "smoothIterations", default=3)
+        limit = take_int(params, "limit", default=200)
+    except MifOpError as exc:
+        raise MifOpError("%s %s" % (str(exc).rstrip("."), tail))
+    if not (math.isfinite(cone) and 1 <= cone <= 89):
+        raise MifOpError("cone must be 1-89 degrees round the vertex normal, got %r. %s" % (cone, tail))
+    if not (math.isfinite(reach) and reach > 0):
+        raise MifOpError("reach must be above 0, got %r. %s" % (reach, tail))
+    for k, v in (("margin", margin), ("capUnseen", cap)):
+        if not (math.isfinite(v) and v >= 0):
+            raise MifOpError("%s must be 0 or more, got %r. %s" % (k, v, tail))
+    if not 0 <= iters <= 50:
+        raise MifOpError("smoothIterations must be 0-50, got %r. %s" % (iters, tail))
+    if not 0 <= limit <= 100000:
+        raise MifOpError("limit must be 0-100000, got %d. %s" % (limit, tail))
+    face_self = take_bool(params, "holdFacingSelf", default=True)
+    dry = take_bool(params, "dryRun", default=False)
+    region, region_desc = parse_region(params, key="hold", tail=tail)
+    from mathutils.bvhtree import BVHTree   # noqa: PLC0415
+    from mathutils.kdtree import KDTree   # noqa: PLC0415
+    gb = evaluated_world(garment, True)
+    try:
+        gpts = [v.co.copy() for v in gb.verts]
+    finally:
+        gb.free()
+    if not gpts:
+        raise MifOpError("'%s' has no vertices to cover. %s" % (garment.name, tail))
+    kd = KDTree(len(gpts))
+    for i, g in enumerate(gpts):
+        kd.insert(g, i)
+    kd.balance()
+    inner_tree = _world_tree(inner, tail) if inner is not None else None
+    cos_cone = math.cos(math.radians(cone))
+    bm, shift = _world_edit(cage, "roblox_fit_cage", writes=not dry)
+    try:
+        bm.verts.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        if not len(bm.faces):
+            raise MifOpError("'%s' has no faces to enclose the garment. %s" % (cage.name, tail))
+        verts = list(bm.verts)
+        pts = [v.co + shift for v in verts]
+        nrm = [v.normal.copy() for v in verts]
+        faces = [[v.index for v in f.verts] for f in bm.faces]
+        fn0 = [f.normal.copy() for f in bm.faces]
+        tree0 = BVHTree.FromPolygons(pts, faces)
+        outside0 = len(gpts) - len(_inside_count(tree0, gpts))
+        held = set()
+        if region is not None:
+            held |= {i for i, p in enumerate(pts) if region(p, i, cage)}
+        if face_self:
+            for i, (p, n) in enumerate(zip(pts, nrm)):
+                if i in held or n.length < 1e-12:
+                    continue
+                loc = tree0.ray_cast(p + n * 1e-4, n, reach)[0]
+                if loc is not None:
+                    held.add(i)
+        need, seen = [0.0] * len(pts), [False] * len(pts)
+        for i, (p, n) in enumerate(zip(pts, nrm)):
+            if i in held or n.length < 1e-12:
+                continue
+            for g, _gi, d in kd.find_range(p, reach):
+                if d < 1e-12:
+                    continue
+                along = (g - p).dot(n)
+                if along / d >= cos_cone:
+                    seen[i] = True
+                    need[i] = max(need[i], along + margin)
+        move = list(need)
+        nbrs = [[e.other_vert(v).index for e in v.link_edges] for v in verts]
+        for _k in range(iters):
+            new = list(move)
+            for i, nb in enumerate(nbrs):
+                if i in held or not nb:
+                    continue
+                new[i] = max(need[i], sum(move[j] for j in nb) / len(nb))
+            move = new
+        for i in range(len(move)):
+            if i in held:
+                move[i] = 0.0
+            elif not seen[i]:
+                move[i] = min(move[i], cap)
+        new_pts = [p + n * m for p, n, m in zip(pts, nrm, move)]
+        for v, q in zip(verts, new_pts):
+            v.co = q - shift
+        bm.normal_update()
+        folded = [k for k, f in enumerate(bm.faces) if f.normal.dot(fn0[k]) < 0]
+        tree1 = BVHTree.FromPolygons(new_pts, faces)
+        inside1 = set(_inside_count(tree1, gpts))
+        out_idx = [i for i in range(len(gpts)) if i not in inside1]
+        in_body = _inside_count(inner_tree, gpts) if inner_tree is not None else None
+        if not dry:
+            _write_world(bm, cage, shift)
+    finally:
+        bm.free()
+    moved = [m for m in move if m > 1e-9]
+    out = {"garment": garment.name, "cage": cage.name, "innerCage": inner_name, "dryRun": dry, "cone": cone,
+           "reach": reach, "margin": margin, "capUnseen": cap, "smoothIterations": iters, "hold": region_desc,
+           "holdFacingSelf": face_self, "held": len(held), "sawGarment": sum(seen), "moved": len(moved),
+           "maxMove": round(max(move), 6) if move else 0.0,
+           "meanMove": round(sum(moved) / len(moved), 6) if moved else 0.0,
+           "garmentPoints": len(gpts), "garmentOutside": {"before": outside0, "after": len(out_idx)},
+           "garmentOutsideVertices": out_idx[:limit], "foldedFaces": len(folded), "foldedFaceIndices": folded[:limit],
+           "counts": mesh_counts(cage)}
+    if in_body is not None:
+        out["garmentInsideBody"] = len(in_body)
+        out["garmentInsideBodyVertices"] = in_body[:limit]
+    if not dry:
+        # the cage's vertices read again in world space, against where each was sent
+        off = max((((cage.matrix_world @ v.co) - q).length for v, q in zip(cage.data.vertices, new_pts)), default=0.0)
+        size = max((abs(c) for q in new_pts for c in q), default=0.0)
+        out["readBack"] = {"vertices": len(cage.data.vertices), "maxError": round(off, 6),
+                           "matches": len(cage.data.vertices) == len(new_pts) and off <= 1e-5 * max(1.0, size)}
+        out.update(shared_data_note(cage))
+    return out
+
+
+# --------------------------------------------------------------------------------------------- build_armor_plate
+
+_ARMOR_KEYS = ("ridge", "edge", "center", "depth", "arch", "thickness", "columns", "rows", "clearanceTarget",
+               "clearance", "name", "collection", "takeOverName")
+
+
+def _poly_at(poly, x):
+    """z of a front-view polyline [[x, z], ...] (x rising) at x, linear; None outside it."""
+    if x < poly[0][0] - 1e-12 or x > poly[-1][0] + 1e-12:
+        return None
+    for a, b in zip(poly, poly[1:]):
+        if a[0] - 1e-12 <= x <= b[0] + 1e-12:
+            f = (x - a[0]) / (b[0] - a[0]) if b[0] != a[0] else 0.0
+            return a[1] + (b[1] - a[1]) * min(max(f, 0.0), 1.0)
+    return poly[-1][1]
+
+
+def _ap_grid(ridge, edge, center, depth, arch, columns, rows):
+    """The plate's outer surface grid[c][r] = [x, y, z] - pure arithmetic, checked offline.
+
+    Columns: every x of ridge and of edge (so a pointed edge keeps its points) plus columns - 1 equal steps across the
+    span both share. Across each column, rows + 1 points run from the front edge (y = center y - depth / 2) over the
+    ridge (y = center y) to the back edge: z = edge + (ridge - edge) x (1 - |u|^arch), u from -1 to 1. Seen from the front
+    (along Y) the top is the ridge and the bottom the edge, exactly."""
+    x0 = max(ridge[0][0], edge[0][0])
+    x1 = min(ridge[-1][0], edge[-1][0])
+    xs = {round(x0 + (x1 - x0) * i / (columns - 1), 12) for i in range(columns)}
+    xs |= {round(p[0], 12) for p in ridge + edge if x0 - 1e-12 <= p[0] <= x1 + 1e-12}
+    yc = center[1]
+    grid = []
+    for x in sorted(xs):
+        zt, zb = _poly_at(ridge, x), _poly_at(edge, x)
+        col = []
+        for r in range(rows + 1):
+            u = -1.0 + 2.0 * r / rows
+            col.append([x, yc + u * depth / 2.0, zb + (zt - zb) * (1.0 - abs(u) ** arch)])
+        grid.append(col)
+    return grid
+
+
+def _ap_trim(co, ridge, edge):
+    """Keep the solidified wall inside the requested front silhouette, leaving its depth alone."""
+    x = min(max(co[0], ridge[0][0], edge[0][0]), ridge[-1][0], edge[-1][0])
+    z = min(max(co[2], _poly_at(edge, x)), _poly_at(ridge, x))
+    return x, co[1], z
+
+
+def op_build_armor_plate(params):
+    """A thin curved plate over a limb - a layered shoulder plate - from a ridge curve, a front-view edge curve and an
+    arch across the limb.
+
+    THE GAP (FOUND 2026-12-10): layered shoulder plates (two per shoulder, each a curved shell with pointed edges) were
+    built in run_python. Flat extruded outlines read as fins and dome shells as cushions; what worked was a ridge curve
+    at the top, a front-view bottom edge, and an arch across the limb steep enough to clear the limb's box.
+
+    ridge [[x, z], ...] and edge [[x, z], ...] (x rising, world metres) are the plate's top and bottom seen from the
+    front (along +Y); center [x, y, z] gives the depth y of the ridge (x and z are not read); depth (metres) is the
+    plate's width across the limb, front edge to back edge; arch (default 2; higher is steeper at the sides, flatter on
+    top) shapes the cross-section z = edge + (ridge - edge)(1 - |u|^arch). Every ridge and edge point is a column, so a
+    pointed edge keeps its points; columns (default 16) more fill the span, rows (default 12) cross it. thickness
+    (default 0.005) solidifies it inward, trimming the rim to the front outline. clearanceTarget names the limb
+    (a mesh); the reply gives the smallest distance
+    from the plate to it (negative when the plate cuts into it) and, with clearance asked, clearancePass. UVs: the
+    front-view projection. Refused: a curve with fewer than two points or x not rising, curves that share no x span, the
+    ridge not above the edge somewhere in the span, depth or thickness not above 0, arch not above 0, columns 2-512,
+    rows 2-512.
+    """
+    reject_unknown(params, _ARMOR_KEYS, "build_armor_plate")
+    tail = "NOTHING was created."
+
+    def curve(key):
+        raw = params.get(key)
+        if not isinstance(raw, (list, tuple)) or len(raw) < 2 or any(
+                not isinstance(q, (list, tuple)) or len(q) != 2 for q in raw):
+            raise MifOpError("%s is 2 or more front-view points [x, z] (x rising), got %r. %s" % (key, raw, tail))
+        pts = [finite_floats(list(q), key) for q in raw]
+        if any(b[0] <= a[0] for a, b in zip(pts, pts[1:])):
+            raise MifOpError("%s's x must rise point by point. %s" % (key, tail))
+        return pts
+    ridge, edge = curve("ridge"), curve("edge")
+    if max(ridge[0][0], edge[0][0]) >= min(ridge[-1][0], edge[-1][0]):
+        raise MifOpError("ridge and edge share no x span. %s" % tail)
+    rc = params.get("center")
+    if not isinstance(rc, (list, tuple)) or len(rc) != 3:
+        raise MifOpError("center is [x, y, z] (world; y is the ridge's depth), got %r. %s" % (rc, tail))
+    center = finite_floats(list(rc), "center")
+    try:
+        depth = take_float(params, "depth", required=True)
+        arch = take_float(params, "arch", default=2.0)
+        thickness = take_float(params, "thickness", default=0.005)
+        columns = take_int(params, "columns", default=16)
+        rows = take_int(params, "rows", default=12)
+        clearance = take_float(params, "clearance", default=None)
+    except MifOpError as exc:
+        raise MifOpError("%s %s" % (str(exc).rstrip("."), tail))
+    for k, v in (("depth", depth), ("arch", arch), ("thickness", thickness)):
+        if not (math.isfinite(v) and v > 0):
+            raise MifOpError("%s must be above 0, got %r. %s" % (k, v, tail))
+    if not (2 <= columns <= 512 and 2 <= rows <= 512):
+        raise MifOpError("columns and rows are 2-512, got %r and %r. %s" % (columns, rows, tail))
+    if clearance is not None and not math.isfinite(clearance):
+        raise MifOpError("clearance must be finite. %s" % tail)
+    tgt_name = take(params, "clearanceTarget", default=None, kind=str)
+    if clearance is not None and tgt_name is None:
+        raise MifOpError("clearance is checked against clearanceTarget - name the limb. %s" % tail)
+    tgt = get_object(tgt_name, want_mesh=True) if tgt_name is not None else None
+    grid = _ap_grid(ridge, edge, center, depth, arch, columns, rows)
+    low = [c[0][0] for c in grid if c[rows // 2][2] <= c[0][2] + 1e-9]
+    if low:
+        raise MifOpError("the ridge is not above the edge at x %s. %s" % ([round(x, 4) for x in low[:5]], tail))
+    ncol = len(grid)
+    verts = [p for col in grid for p in col]
+    xs, zs = [p[0] for p in verts], [p[2] for p in verts]
+    bx0, bx1, bz0, bz1 = min(xs), max(xs), min(zs), max(zs)
+
+    def uv(p):
+        return [(p[0] - bx0) / max(1e-9, bx1 - bx0), (p[2] - bz0) / max(1e-9, bz1 - bz0)]
+    faces, uvs = [], []
+    for c in range(ncol - 1):
+        for r in range(rows):
+            a, b = c * (rows + 1) + r, (c + 1) * (rows + 1) + r
+            f = [a, b, b + 1, a + 1]     # +X then +Y: faces up over the arch
+            faces.append(f)
+            uvs.append([uv(verts[i]) for i in f])
+    from .ops_create import op_create_mesh   # noqa: PLC0415
+    sub = {"name": params.get("name") or "ArmorPlate", "vertices": verts, "faces": faces, "uvs": {"UVMap": uvs}}
+    for kk in _PLACE_KEYS[1:]:
+        if params.get(kk) is not None:
+            sub[kk] = params[kk]
+    made = op_create_mesh(sub)
+    obj = bpy.data.objects[made.get("name")]
+    shell = _lg_finish_shell(obj, thickness, 0.0, [], tail, orient=False)
+    # Inward along a sloped normal also moves the inner lip down, past the requested edge.
+    # Trim before both the mesh readback and the clearance measurement.
+    for v in obj.data.vertices:
+        v.co = _ap_trim(v.co, ridge, edge)
+    obj.data.update()
+    out = {"ok": True, "op": "build_armor_plate", "name": obj.name, "columns": ncol, "rows": rows, "arch": arch,
+           "depth": depth, "thickness": thickness, "shell": shell, "counts": mesh_counts(obj),
+           "outline": {"ridge": ridge, "edge": edge,
+                       "note": "seen from the front the plate's top is the ridge and its bottom the edge, every point "
+                               "of both a column"}}
+    # read off the finished mesh: a closed shell whose front view spans the ridge and edge asked
+    co = [obj.matrix_world @ v.co for v in obj.data.vertices]
+    uses = {}
+    for p in obj.data.polygons:
+        for k in p.edge_keys:
+            uses[k] = uses.get(k, 0) + 1
+    span = [round(min(c[0] for c in co), 6), round(max(c[0] for c in co), 6)]
+    out["readBack"] = {"vertices": len(co), "openEdges": sum(1 for n in uses.values() if n == 1), "spanX": span}
+    out["readBack"]["matches"] = (out["readBack"]["openEdges"] == 0
+                                  and abs(span[0] - bx0) <= thickness + 1e-4 and abs(span[1] - bx1) <= thickness + 1e-4)
+    if tgt is not None:
+        tree = _world_tree(tgt, tail)
+        pb = evaluated_world(obj, True)
+        try:
+            pts = [v.co.copy() for v in pb.verts]
+        finally:
+            pb.free()
+        inside = set(_inside_count(tree, pts))
+        worst = None
+        for i, q in enumerate(pts):
+            h = tree.find_nearest(q)
+            if h[0] is None:
+                continue
+            d = -h[3] if i in inside else h[3]
+            worst = d if worst is None else min(worst, d)
+        out["clearanceTarget"] = tgt.name
+        out["minClearance"] = round(worst, 6) if worst is not None else None
+        if clearance is not None:
+            out["clearanceAsked"] = clearance
+            out["clearancePass"] = worst is not None and worst >= clearance
+            if not out["clearancePass"]:
+                out["warning"] = ("the plate comes within %s of '%s', under the %g asked: raise the ridge, steepen "
+                                  "the arch or widen depth" % (out["minClearance"], tgt.name, clearance))
     return out
 
 
@@ -5440,7 +5902,8 @@ def op_transfer_by_uv(params):
 
 _LOFT_KEYS = ("body", "armature", "rings", "segments", "ease", "offset", "edgeLength", "evaluated", "name",
               "collection", "takeOverName", "garment", "easeTable", "axis", "center", "limb", "maxWidthRatio",
-              "limbClip", "targets", "cast", "hull", "profile", "opening", "thickness", "creaseHem", "hem", "mode", "last")
+              "limbClip", "targets", "cast", "hull", "profile", "opening", "thickness", "creaseHem", "hem", "mode", "last",
+              "outline", "curl", "rows", "facing", "weld")   # the last five are mode OUTLINE's
 _RIM_KEYS = {"roll", "flare", "thickness"}
 
 # MEASURED EASE TABLES, by garment and body region: a ring's ease (garment perimeter / body perimeter - 1 in the plane
@@ -6252,9 +6715,168 @@ def _loft_last(params):
             "collar": collar}
 
 
-def _lg_finish_shell(obj, thickness, crease, hem_verts, tail):
-    """Solidify the made garment inward by thickness (bmesh solidify, normals made to face out first) and crease the hem
-    loop's edges on both walls (crease, 0-1). Reply {thickness, facesAdded, creasedEdges}."""
+_OUTLINE_KEYS = ("mode", "outline", "hem", "curl", "rows", "facing", "thickness", "weld", "name", "collection",
+                 "takeOverName")
+
+
+def _ol_at(table, z, k):
+    """Column k of an outline table [[z, xLeft, xRight, y], ...] (z falling) at height z, linear, held past the ends."""
+    if z >= table[0][0]:
+        return table[0][k]
+    if z <= table[-1][0]:
+        return table[-1][k]
+    for a, b in zip(table, table[1:]):
+        if b[0] <= z <= a[0]:
+            f = (a[0] - z) / (a[0] - b[0]) if a[0] != b[0] else 0.0
+            return a[k] + (b[k] - a[k]) * f
+    return table[-1][k]
+
+
+def _ol_grid(table, hem, rows, curl):
+    """The panel's vertices grid[r][k] = [x, y, z] (rows + 1 rows, one column per hem point) - pure arithmetic, so it is
+    checked offline. Column k sits at t = (x_k - x_0) / (x_last - x_0) across the outline's width and runs from the top
+    z down to its hem point in equal steps, drifting from the share-of-width x to the hem's x; the last row is the hem
+    exactly as given."""
+    ztop = table[0][0]
+    x0, x1 = hem[0][0], hem[-1][0]
+    grid = []
+    for r in range(rows + 1):
+        s = r / rows
+        line = []
+        for hx, hz in hem:
+            t = (hx - x0) / (x1 - x0)
+            z = ztop + (hz - ztop) * s
+            xl, xr = _ol_at(table, z, 1), _ol_at(table, z, 2)
+            x_share = xl + t * (xr - xl)
+            x_hem_share = _ol_at(table, hz, 1) + t * (_ol_at(table, hz, 2) - _ol_at(table, hz, 1))
+            line.append([x_share + s * (hx - x_hem_share), _ol_at(table, z, 3) + curl * (2.0 * t - 1.0) ** 2, z])
+        grid.append(line)
+    for k, (hx, hz) in enumerate(hem):   # the hem points exactly as given
+        grid[rows][k][0], grid[rows][k][2] = hx, hz
+    return grid
+
+
+def _loft_outline(params):
+    """mode OUTLINE: a hanging panel - a cape's front panel, an A-line back panel - from front-view edge curves, with no
+    body rings or rig.
+
+    THE GAP (FOUND 2026-12-10): a stylised cape (narrow front panels, an A-line back panel, closed sides below the hands,
+    a hem of long points) was lofted in run_python from tables of (z, inner x, outer x, depth) plus a hem polyline.
+    outline [[z, xLeft, xRight, y], ...] (2 or more rows, z falling, world metres) gives the left and right edges in the
+    front view (X across, Z up) and the panel's depth y at each height; between rows they are linear. hem [[x, z], ...]
+    (2 or more, x rising) is the bottom edge: each hem vertex is the foot of one column, so a point stays one sharp
+    vertex; column k sits at the share t = (x_k - x_0) / (x_last - x_0) across the panel, and its vertices run from the
+    outline's top to (x_k, z_k) in `rows` steps (default the outline's row count), drifting from the share-of-width x to
+    the hem's x on the way down. curl (metres, default 0) moves the sides in depth by curl x (2t - 1)^2, so they wrap
+    toward the body. facing -Y (the front, default) or +Y (a back panel) is the way the faces point. thickness gives the
+    panel a back wall that far behind (bmesh solidify). weld {object, edge: left | right, tolerance (default 0.005)} snaps
+    that edge's vertices onto the nearest vertices of a neighbouring panel within tolerance. UVs: the front-view
+    projection over the panel's box. Reply: the made object, columns, rows, the hem's vertices with their positions
+    (each one vertex), welded. Refused: a malformed outline or hem, z not falling, x not rising, rows outside 1-1000.
+    """
+    reject_unknown(params, _OUTLINE_KEYS, "loft_garment mode OUTLINE")
+    tail = "NOTHING was created."
+    raw = params.get("outline")
+    if not isinstance(raw, (list, tuple)) or len(raw) < 2 or any(
+            not isinstance(r, (list, tuple)) or len(r) != 4 for r in raw):
+        raise MifOpError("outline is 2 or more rows [z, xLeft, xRight, y] (world metres, z falling), got %r. %s"
+                         % (raw, tail))
+    table = [finite_floats(list(r), "outline") for r in raw]
+    if any(b[0] >= a[0] for a, b in zip(table, table[1:])):
+        raise MifOpError("outline's z must fall row by row (top first). %s" % tail)
+    if any(r[2] <= r[1] for r in table):
+        raise MifOpError("each outline row needs xRight above xLeft. %s" % tail)
+    hraw = params.get("hem")
+    if not isinstance(hraw, (list, tuple)) or len(hraw) < 2 or any(
+            not isinstance(h, (list, tuple)) or len(h) != 2 for h in hraw):
+        raise MifOpError("hem is 2 or more points [x, z] (front view, x rising), got %r. %s" % (hraw, tail))
+    hem = [finite_floats(list(h), "hem") for h in hraw]
+    if any(b[0] <= a[0] for a, b in zip(hem, hem[1:])):
+        raise MifOpError("hem's x must rise point by point (left to right). %s" % tail)
+    ztop = table[0][0]
+    if any(h[1] >= ztop for h in hem):
+        raise MifOpError("every hem point must sit below the outline's top z %g. %s" % (ztop, tail))
+    try:
+        curl = take_float(params, "curl", default=0.0)
+        rows = take_int(params, "rows", default=len(table))
+        thickness = take_float(params, "thickness", default=0.0)
+    except MifOpError as exc:
+        raise MifOpError("%s %s" % (str(exc).rstrip("."), tail))
+    if not 1 <= rows <= 1000:
+        raise MifOpError("rows is 1-1000, got %r. %s" % (rows, tail))
+    if not (math.isfinite(curl) and math.isfinite(thickness) and thickness >= 0):
+        raise MifOpError("curl must be finite and thickness 0 or more. %s" % tail)
+    facing = str(params.get("facing") or "-Y").upper()
+    if facing not in ("-Y", "+Y"):
+        raise MifOpError("facing is -Y (a front panel) or +Y (a back panel), got %r. %s" % (params.get("facing"), tail))
+    weld = params.get("weld")
+    if weld is not None:
+        if not isinstance(weld, dict) or "object" not in weld or set(weld) - {"object", "edge", "tolerance"}:
+            raise MifOpError("weld is {object, edge: left | right, tolerance}, got %r. %s" % (weld, tail))
+        w_obj = get_object(str(weld["object"]), want_mesh=True)
+        w_edge = str(weld.get("edge", "left")).lower()
+        if w_edge not in ("left", "right"):
+            raise MifOpError("weld.edge is left or right, got %r. %s" % (weld.get("edge"), tail))
+        w_tol = finite_float(weld.get("tolerance", 0.005), "weld.tolerance")
+        if not w_tol > 0:
+            raise MifOpError("weld.tolerance must be above 0. %s" % tail)
+    cols = len(hem)
+    grid = _ol_grid(table, hem, rows, curl)
+    welded, max_snap = 0, 0.0
+    if weld is not None:
+        from mathutils.kdtree import KDTree   # noqa: PLC0415
+        wb = evaluated_world(w_obj, True)
+        try:
+            wpts = [v.co.copy() for v in wb.verts]
+        finally:
+            wb.free()
+        kd = KDTree(len(wpts))
+        for i, q in enumerate(wpts):
+            kd.insert(q, i)
+        kd.balance()
+        k = 0 if w_edge == "left" else cols - 1
+        for r in range(rows + 1):
+            co, _i, d = kd.find(Vector(grid[r][k]))
+            if co is not None and d <= w_tol:
+                grid[r][k] = list(co)
+                welded += 1
+                max_snap = max(max_snap, d)
+    verts = [p for line in grid for p in line]
+    xs, zs = [p[0] for p in verts], [p[2] for p in verts]
+    bx0, bx1, bz0, bz1 = min(xs), max(xs), min(zs), max(zs)
+
+    def uv(p):
+        return [(p[0] - bx0) / max(1e-9, bx1 - bx0), (p[2] - bz0) / max(1e-9, bz1 - bz0)]
+    faces, uvs = [], []
+    for r in range(rows):
+        for k in range(cols - 1):
+            a, b, c, d = r * cols + k, r * cols + k + 1, (r + 1) * cols + k + 1, (r + 1) * cols + k
+            f = [a, b, c, d] if facing == "+Y" else [d, c, b, a]   # x right, z down: a b c d faces +Y
+            faces.append(f)
+            uvs.append([uv(verts[i]) for i in f])
+    from .ops_create import op_create_mesh   # noqa: PLC0415
+    name = params.get("name") or "OutlinePanel"
+    sub = {"name": name, "vertices": verts, "faces": faces, "uvs": {"UVMap": uvs}}
+    for kk in _PLACE_KEYS[1:]:
+        if params.get(kk) is not None:
+            sub[kk] = params[kk]
+    made = op_create_mesh(sub)
+    shell = None
+    if thickness > 0:
+        obj = bpy.data.objects[made.get("name")]
+        shell = _lg_finish_shell(obj, thickness, 0.0, [], tail, orient=False)
+    hem_rows = [{"vertex": rows * cols + k, "at": [round(c, 6) for c in grid[rows][k]]} for k in range(cols)]
+    return {"ok": True, "op": "loft_garment", "mode": "OUTLINE", "name": made.get("name"), "columns": cols,
+            "rows": rows, "facing": facing, "curl": curl, "hem": hem_rows, "shell": shell,
+            "welded": {"edge": w_edge, "object": w_obj.name, "vertices": welded, "maxSnap": round(max_snap, 6)}
+            if weld is not None else None,
+            "counts": mesh_counts(bpy.data.objects[made.get("name")])}
+
+
+def _lg_finish_shell(obj, thickness, crease, hem_verts, tail, orient=True):
+    """Solidify the made garment inward by thickness (bmesh solidify, normals made to face out first unless orient is
+    false - a flat panel already faces the way it was built) and crease the hem loop's edges on both walls (crease,
+    0-1). Reply {thickness, facesAdded, creasedEdges}."""
     from .ops_mesh import _edge_mark   # noqa: PLC0415 - the cross-version crease layer
     me = obj.data
     bm = bmesh.new()
@@ -6273,7 +6895,7 @@ def _lg_finish_shell(obj, thickness, crease, hem_verts, tail):
         if thickness:
             bm.normal_update()
             cen = sum((v.co for v in bm.verts), Vector()) / max(1, len(bm.verts))
-            out = sum(1 if f.normal.dot(f.calc_center_median() - cen) > 0 else -1 for f in bm.faces)
+            out = sum(1 if f.normal.dot(f.calc_center_median() - cen) > 0 else -1 for f in bm.faces) if orient else 1
             if out < 0:
                 bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
                 bm.normal_update()
@@ -6660,11 +7282,18 @@ def op_loft_garment(params):
     mode = str(params.get("mode") or "TUBE").upper()
     if mode == "LAST":
         return _loft_last(params)
+    if mode == "OUTLINE":
+        return _loft_outline(params)
     if mode != "TUBE":
-        raise MifOpError("mode is TUBE (rings round the body, the default) or LAST (a boot's last along foot {from, to}), "
-                         "got %r. NOTHING was created." % params.get("mode"))
+        raise MifOpError("mode is TUBE (rings round the body, the default), LAST (a boot's last along foot {from, to}) "
+                         "or OUTLINE (a hanging panel from front-view edge curves), got %r. NOTHING was created."
+                         % params.get("mode"))
     reject_unknown(params, _LOFT_KEYS, "loft_garment")
     tail = "NOTHING was created."
+    stray = [k for k in ("outline", "curl", "rows", "facing", "weld") if params.get(k) is not None]
+    if stray:
+        raise MifOpError("%s belong to mode OUTLINE (a hanging panel from edge curves); mode TUBE does not read them. %s"
+                         % (", ".join(stray), tail))
     body = get_object(take(params, "body", required=True, kind=str), want_mesh=True)
     arm = None if _rigfree_mode(params, tail) else get_object(take(params, "armature", required=True, kind=str))
     if arm is not None and arm.type != "ARMATURE":
@@ -10917,6 +11546,7 @@ OPS = {
     "deformation_stretch": op_deformation_stretch,
     "blend_weights": op_blend_weights,
     "pose_coverage": op_pose_coverage,
+    "top_coverage": op_top_coverage,
     "push_out_for_poses": op_push_out_for_poses,
     "garment_reshape": op_garment_reshape,
     "build_rib": op_build_rib,
@@ -10931,6 +11561,8 @@ OPS = {
     "quilt_surface": op_quilt_surface,
     "add_accessory_physics": op_add_accessory_physics,
     "wrap_to_target": op_wrap_to_target,
+    "roblox_fit_cage": op_roblox_fit_cage,
+    "build_armor_plate": op_build_armor_plate,
     "retopo_panels": op_retopo_panels,
     "transfer_by_uv": op_transfer_by_uv,
     "loft_garment": op_loft_garment,

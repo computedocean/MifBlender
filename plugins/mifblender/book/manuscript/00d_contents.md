@@ -67,6 +67,7 @@
 *Chapter 5. Modeling*
 
 - What an agent models well
+- Hard-surface props: the default path
 - Three meshes in one object
 - Building blocks: primitives and modifiers
 - Booleans
@@ -87,6 +88,7 @@
 
 *Chapter 6. Materials, UVs and baking*
 
+- Worn and painted metal: the default path
 - How a material is put together
 - Procedural textures and their three defaults
 - UVs

@@ -51,7 +51,7 @@ Every chapter has the same parts:
 
 ## What you need
 
-- Blender. The book's tests ran on five builds, listed in Chapter 15.
+- Blender. The book's tests ran on the builds listed in Chapter 15.
 - MifBlender, installed (Chapter 2).
 - An agent app that can use tools. The book names Claude Code and Codex where their file names differ. The method doesn't depend on either.
 - For one section of Chapter 13 and parts of Chapter 14: MifBridge and Unreal Editor. For the Studio clip tool in Chapter 13: MifBridge and Roblox Studio.

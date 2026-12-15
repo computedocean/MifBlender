@@ -78,6 +78,15 @@ PLUGIN_LUA = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(DAEMON
 _built = {}
 
 
+def _other_engines_plugin():
+    """Where the Studio plugin is when this package does not carry it (the Unreal packages: mif_connector)."""
+    try:
+        import mif_connector as _MC  # noqa: PLC0415 - beside this package, in tools/mcp-server
+        return "MifBridge.server.lua from %s" % _MC.other_engines_zip()
+    except ImportError:                     # pragma: no cover - only a stripped copy
+        return PLUGIN_LUA
+
+
 def built_plugin_version():
     """The plugin version this MCP side was built with: PLUGIN_VERSION read from the plugin source that ships beside it
     (tools/roblox-plugin/MifBridge.server.lua), so the two cannot drift apart by hand. None when unreadable."""
@@ -112,8 +121,9 @@ def plugin_mismatch(have, built=None):
     if a is None or b is None or a == b:
         return None
     older = "plugin" if a < b else "mcp"
+    where = PLUGIN_LUA if os.path.isfile(PLUGIN_LUA) else _other_engines_plugin()
     step = ("install the plugin built from this MifBridge (copy %s into Studio's "
-            "plugins folder) and restart Studio: a running Studio keeps the plugin it loaded" % PLUGIN_LUA
+            "plugins folder) and restart Studio: a running Studio keeps the plugin it loaded" % where
             if older == "plugin" else
             "update this MifBridge (its MCP server and daemon) to the one the plugin came with, or install the older "
             "plugin; restart the daemon after updating")

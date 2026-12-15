@@ -784,7 +784,101 @@ def op_symmetrize_mesh(params):
 
 # --------------------------------------------------------------------------------------------------- smooth_vertices
 _SMV_KEYS = {"object", "vertices", "vertexGroup", "minWeight", "iterations", "factor", "axes", "keepBoundary",
-             "laplacian", "preserveVolume"}
+             "laplacian", "preserveVolume", "weighted", "implicit"}
+
+
+# PER-VERTEX WEIGHTS AND ONE IMPLICIT SOLVE (2026-12-11, found 2026-12-06): the vertex group was only a mask, and bmesh's
+# smooth moved ~0.04 mm per 30 iterations on a 1.6 mm-edge mesh, so centimetre ripples on a 247k-vertex mass needed an
+# outside solve of (I + t W L) V' = V. Here W is the per-vertex weight (1 without weighted), L the graph Laplacian with
+# 1/|e|^2 edge weights, so t = strength^2 diffuses over about `strength` in the mesh's own units. A weight-0, unchosen
+# or kept-boundary vertex is fixed. Rows with w > 0 are divided by w, giving the symmetric positive definite system
+# (diag(1/w) + t L) V' = diag(1/w) V with the fixed vertices on the right - solved by Jacobi-preconditioned conjugate
+# gradients in numpy (Blender bundles numpy, not scipy).
+_IMPLICIT_MAX_ITERS = 2000
+_IMPLICIT_TOL = 1e-9
+
+
+def implicit_smooth(co, edges, w, t, axes=(0, 1, 2)):
+    """co (n,3), edges (m,2) int, w (n,) weights in [0,1] (0 = fixed), t > 0 -> (new co (n,3), {iterations, residual}).
+    Pure numpy so it is checked against a dense solve offline."""
+    import numpy as np                                        # noqa: PLC0415 - bundled on every build
+    co = np.asarray(co, dtype=np.float64)
+    n = len(co)
+    e = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
+    if not len(e):
+        return co.copy(), {"iterations": 0, "residual": 0.0}
+    d = co[e[:, 0]] - co[e[:, 1]]
+    ln2 = np.maximum((d * d).sum(1), 1e-24)
+    c = 1.0 / ln2
+    free = w > 0.0
+    deg = np.bincount(e[:, 0], c, n) + np.bincount(e[:, 1], c, n)
+    out = co.copy()
+    if not free.any():
+        return out, {"iterations": 0, "residual": 0.0}
+    inv_w = np.where(free, 1.0 / np.where(free, w, 1.0), 0.0)
+    diag = inv_w + t * deg
+
+    def lap(x):                                               # (L x)_i = sum_j c_ij (x_i - x_j), x (n,k)
+        dx = (x[e[:, 0]] - x[e[:, 1]]) * c[:, None]
+        r = np.zeros_like(x)
+        np.add.at(r, e[:, 0], dx)
+        np.subtract.at(r, e[:, 1], dx)
+        return r
+
+    fixed_x = np.where(free[:, None], 0.0, co)
+    b = inv_w[:, None] * co - t * lap(fixed_x)               # move the fixed vertices to the right-hand side
+    b[~free] = 0.0
+    x = np.where(free[:, None], co, 0.0)
+
+    def apply(v):
+        r = inv_w[:, None] * v + t * lap(v)
+        r[~free] = 0.0
+        return r
+    m_inv = np.where(free, 1.0 / diag, 0.0)[:, None]
+    r = b - apply(x)
+    z = m_inv * r
+    p = z.copy()
+    rz = (r * z).sum(0)
+    bnorm = max(float(np.sqrt((b * b).sum())), 1e-30)
+    its = 0
+    for its in range(1, _IMPLICIT_MAX_ITERS + 1):
+        ap = apply(p)
+        alpha = rz / np.maximum((p * ap).sum(0), 1e-300)
+        x += alpha * p
+        r -= alpha * ap
+        if float(np.sqrt((r * r).sum())) / bnorm < _IMPLICIT_TOL:
+            break
+        z = m_inv * r
+        rz_new = (r * z).sum(0)
+        p = z + (rz_new / np.maximum(rz, 1e-300)) * p
+        rz = rz_new
+    keep = [a for a in range(3) if a not in axes]
+    out[free] = x[free]
+    for a in keep:
+        out[:, a] = co[:, a]
+    return out, {"iterations": its, "residual": float(np.sqrt((r * r).sum())) / bnorm}
+
+
+def displacement_stats(before, after, normals, m3=None):
+    """p50 / p90 / max of each vertex's displacement and the mean inward shrink (displacement against the vertex normal,
+    positive when the surface moved in), over the vertices that moved; world units when m3 (the 3x3 world matrix)."""
+    import numpy as np                                        # noqa: PLC0415
+    d = np.asarray(after, dtype=np.float64) - np.asarray(before, dtype=np.float64)
+    nrm = np.asarray(normals, dtype=np.float64)
+    if m3 is not None:
+        m = np.asarray(m3, dtype=np.float64)
+        d = d @ m.T
+        nrm = nrm @ np.linalg.inv(m)                          # normals by the inverse transpose
+        nrm /= np.maximum(np.linalg.norm(nrm, axis=1), 1e-30)[:, None]
+    mag = np.linalg.norm(d, axis=1)
+    moved = mag > 1e-12
+    if not moved.any():
+        return {"p50": 0.0, "p90": 0.0, "max": 0.0, "meanInwardShrink": 0.0, "verticesMoved": 0}
+    m_ = mag[moved]
+    shrink = -(d[moved] * nrm[moved]).sum(1)
+    return {"p50": round(float(np.percentile(m_, 50)), 9), "p90": round(float(np.percentile(m_, 90)), 9),
+            "max": round(float(m_.max()), 9), "meanInwardShrink": round(float(shrink.mean()), 9),
+            "verticesMoved": int(moved.sum())}
 
 
 def _laplacian_pass(bm, verts, factor, axes, hc):
@@ -833,10 +927,32 @@ def op_smooth_vertices(params):
       axes                  'XYZ' (default) or any of its letters - the axes the smoothing moves along
       keepBoundary (bool)   default true: open-boundary vertices stay put
       laplacian (bool)      default false: a Laplacian pass (own code since 1.5.4), with preserveVolume (default true: HC correction)
-    Reply: verticesMoved, maxDisplacement (world units), boundaryKept.
+      weighted (bool)       with vertexGroup: each vertex's step is scaled by its weight (a weight 0.05 moves a twentieth
+                            as far); without it the group is a mask (minWeight in or out), as before
+      implicit {strength}   one implicit solve of (I + t W L) V' = V instead of iterations: strength is the length scale
+                            smoothed out, in the mesh's own units (t = strength^2, L weighted by 1/edge length^2); W the
+                            weights with weighted, else 1 on the chosen vertices. Excludes iterations, factor, laplacian.
+    Reply: verticesMoved, maxDisplacement (world units), boundaryKept, displacement {p50, p90, max, meanInwardShrink}
+    (world units; shrink is the mean move against the vertex normals), and with implicit its solve {iterations,
+    residual}.
     """
     reject_unknown(params, _SMV_KEYS, "smooth_vertices")
     tail = "NOTHING was changed."
+    weighted = take_bool(params, "weighted", default=False)
+    if weighted and params.get("vertexGroup") is None:
+        raise MifOpError("weighted scales each vertex's step by its weight in vertexGroup - pass vertexGroup. %s" % tail)
+    imp = params.get("implicit")
+    strength = None
+    if imp is not None:
+        if not isinstance(imp, dict) or set(imp) != {"strength"}:
+            raise MifOpError("implicit is {strength: the length scale to smooth out, in the mesh's units}, got %r. %s"
+                             % (imp, tail))
+        strength = finite_float(imp["strength"], "implicit.strength")
+        if not strength > 0.0:
+            raise MifOpError("implicit.strength is a length above 0, got %g. %s" % (strength, tail))
+        clash = [k for k in ("iterations", "factor", "laplacian", "preserveVolume") if params.get(k) is not None]
+        if clash:
+            raise MifOpError("implicit is one solve; %s belong to the iterative smooth. %s" % (", ".join(clash), tail))
     its = take_int(params, "iterations", default=1)
     factor = take_float(params, "factor", default=0.5)
     axes = str(take(params, "axes", default="XYZ", kind=str)).upper()
@@ -869,7 +985,8 @@ def op_smooth_vertices(params):
         if g is None:
             raise MifOpError("'%s' has no vertex group %r. %s" % (obj.name, gname, tail))
         low = take_float(params, "minWeight", default=0.0)
-        pick = {v.index for v in me.vertices for x in v.groups if x.group == g.index and x.weight > low}
+        wmap = {v.index: x.weight for v in me.vertices for x in v.groups if x.group == g.index and x.weight > low}
+        pick = set(wmap)
         if not pick:
             raise MifOpError("vertex group %r holds no vertex above %g. %s" % (gname, low, tail))
     bm = bmesh.new()
@@ -885,13 +1002,35 @@ def op_smooth_vertices(params):
             kept = before - len(verts)
         if not verts:
             raise MifOpError("no vertex is left to smooth (all on the open boundary, and keepBoundary is on). %s" % tail)
-        for _ in range(its):
-            if lap:
-                _laplacian_pass(bm, verts, factor, axes, take_bool(params, "preserveVolume", default=True))
-            else:
-                bmesh.ops.smooth_vert(bm, verts=verts, factor=factor, use_axis_x="X" in axes, use_axis_y="Y" in axes,
-                                      use_axis_z="Z" in axes)
+        wts = {v.index: (wmap[v.index] if weighted else 1.0) for v in verts}
+        bm.normal_update()
+        normals = [tuple(v.normal) for v in bm.verts]
+        solve = None
+        if strength is not None:
+            import numpy as np                                # noqa: PLC0415
+            w = np.zeros(len(bm.verts))
+            for i, x in wts.items():
+                w[i] = x
+            co = np.array([tuple(v.co) for v in bm.verts], dtype=np.float64)
+            edges = np.array([(e.verts[0].index, e.verts[1].index) for e in bm.edges], dtype=np.int64)
+            new, solve = implicit_smooth(co, edges, w, strength * strength, ["XYZ".index(a) for a in axes])
+            for v in verts:
+                v.co = Vector(new[v.index])
+        else:
+            for _ in range(its):
+                prev = {v.index: v.co.copy() for v in verts} if weighted else None
+                if lap:
+                    _laplacian_pass(bm, verts, factor, axes, take_bool(params, "preserveVolume", default=True))
+                else:
+                    bmesh.ops.smooth_vert(bm, verts=verts, factor=factor, use_axis_x="X" in axes,
+                                          use_axis_y="Y" in axes, use_axis_z="Z" in axes)
+                if weighted:                                  # each vertex goes its weight's share of the step
+                    for v in verts:
+                        a = prev[v.index]
+                        v.co = a + (v.co - a) * wts[v.index]
         m3 = obj.matrix_world.to_3x3()
+        stats = displacement_stats([tuple(c) for c in start], [tuple(v.co) for v in bm.verts], normals,
+                                   [tuple(r) for r in m3])
         moved = [v.index for v in bm.verts if (v.co - start[v.index]).length > 1e-9]
         worst = max(((m3 @ (bm.verts[i].co - start[i])).length for i in moved), default=0.0)
         with _ObjectMode(obj):
@@ -899,9 +1038,12 @@ def op_smooth_vertices(params):
             me.update()
     finally:
         bm.free()
-    out = {"object": obj.name, "iterations": its, "factor": factor, "axes": axes, "laplacian": lap,
+    out = {"object": obj.name, "iterations": its if strength is None else None, "factor": factor if strength is None
+           else None, "axes": axes, "laplacian": lap, "weighted": weighted,
            "verticesChosen": len(pick) if pick is not None else n, "verticesMoved": len(moved),
-           "maxDisplacement": round(worst, 6), "boundaryKept": kept}
+           "maxDisplacement": round(worst, 6), "boundaryKept": kept, "displacement": stats}
+    if strength is not None:
+        out["implicit"] = {"strength": strength, "t": strength * strength, **solve}
     if not moved:
         out["warning"] = "no vertex moved - the region is already flat for this smoothing"
     out.update(shared_data_note(obj))

@@ -36,6 +36,10 @@ if os.path.dirname(HERE) not in sys.path:
 from mif_roblox import catalog as C  # noqa: E402
 from mif_roblox import daemon as D  # noqa: E402
 from mif_roblox import values as V  # noqa: E402
+try:
+    import mif_connector as _MC        # beside this package: where the connector is when this package lacks it
+except ImportError:                         # pragma: no cover - only a stripped copy
+    _MC = None
 
 PORT = int(os.environ.get("MIF_ROBLOX_PORT", D.DEFAULT_PORT))
 # Whether the port was chosen. Unset means the default port, which every Studio without a MifBridgePort marker polls:
@@ -63,7 +67,10 @@ _STATE = {"daemon": None, "studio": None, "warned": False}   # studio: the Studi
 def setup_steps():
     return [
         "Install Roblox Studio and sign in.",
-        "Copy %s into Studio's local plugins folder (Studio: Plugins tab > Plugins Folder), then restart Studio." % PLUGIN_FILE,
+        ("Copy %s into Studio's local plugins folder (Studio: Plugins tab > Plugins Folder), then restart Studio." % PLUGIN_FILE
+         if os.path.isfile(PLUGIN_FILE) or not _MC else
+         "The Studio plugin (MifBridge.server.lua) is in %s: copy it from there into Studio's local plugins folder "
+         "(Studio: Plugins tab > Plugins Folder), then restart Studio." % _MC.other_engines_zip()),
         "Open a place (a new Baseplate is fine for a first run).",
         "Press MifBridge > Connect in the Plugins tab. When Studio asks whether the plugin may reach 127.0.0.1, allow it.",
         "Port %d and token are the plugin's settings; they must match MIF_ROBLOX_PORT and MIF_ROBLOX_TOKEN here." % PORT,
@@ -381,6 +388,14 @@ def _rbx(op, timeout=None, **args):
     if not ready.get("ok"):
         return ready
     timeout = TIMEOUT if timeout is None else timeout
+    if op == "batch":
+        # Luau has one number type. Preserve values.same's exact comparison for integer properties.
+        args["ops"] = list(args.get("ops") or [])
+        for i, step in enumerate(args["ops"]):
+            props = _obj(_obj(_obj(step).get("args")).get("props"))
+            exact = {k: True for k, v in props.items() if type(v) is int}
+            if exact:
+                args["ops"][i] = dict(step, exact=exact)
     body = {"op": op, "args": args, "timeout": timeout}
     if _OPEN_GROUPS and _OPEN_GROUPS[-1][1]:
         # this process holds the plugin's undo group: its calls carry the owner token, so they join it, and the plugin's
@@ -1210,8 +1225,13 @@ def rbx_undo_group(action: str, name: str = None) -> dict:
         if r.get("ok") or r.get("outcomeUnknown"):
             _OPEN_GROUPS.append((name, r.get("owner") or owner))
         return r
-    owner = _OPEN_GROUPS.pop()[1] if _OPEN_GROUPS else None
-    return _rbx("undo_end", operation=action, owner=owner)
+    group = _OPEN_GROUPS[-1] if _OPEN_GROUPS else None
+    r = _rbx("undo_end", operation=action, owner=group[1] if group else None)
+    # Only Studio can settle a lost end. Retrying with this unique owner cannot end a different recording.
+    if group and _OPEN_GROUPS and _OPEN_GROUPS[-1] is group and (
+            r.get("ok") or r.get("refusedRule") in ("undo-owner", "recording-busy")):
+        _OPEN_GROUPS.pop()
+    return r
 
 
 # Undo groups this process began and has not ended, newest last, as (name, owner token). The plugin keeps one open group
@@ -1241,7 +1261,10 @@ def ends_group_on_raise(fn):
             return fn(*a, **k)
         except BaseException:
             while len(_OPEN_GROUPS) > depth:
+                pending = len(_OPEN_GROUPS)
                 rbx_undo_group("cancel")
+                if len(_OPEN_GROUPS) >= pending:
+                    break  # keep the owner for a retry without hiding the original exception
             raise
     return run
 
@@ -1329,6 +1352,18 @@ def _package_refusal(parts):
     return out
 
 
+def _script_guard(cur, expected, args):
+    if expected is None:
+        return None
+    before = _sha(cur.get("source"))
+    if expected != before:
+        return {"ok": False, "ran": False, "refusedRule": "sha-mismatch", "sha256": before, "expected": expected,
+                "error": "the script changed since it was read: nothing written. Read it again"}
+    # Compare these exact bytes again on every UpdateSourceAsync callback, including Studio retries.
+    args["expectSource"] = cur["source"]
+    return None
+
+
 @_reports
 def rbx_script_write(target: Any, source: str, expect_sha256: str = None, allow_syntax_errors: bool = False) -> dict:
     "Roblox Studio: replace a script's whole source through the script editor so an open tab is not overwritten later. Studio's undo does not reach this write (measured on 0.748: it leaves no waypoint), so rbx_undo right after refuses script-write-not-undoable rather than undo the step before it; keep the earlier source (rbx_script_read) to put it back. Read back by sha256. With expect_sha256, refused unsent when the script changed since it was read. A script inside a package (a PackageLink on it or an ancestor) is refused read-only-document, its tab open or not. Source that does not compile is refused syntax before anything is sent, naming the line, column and Luau's message (checkedBy: the Luau analyzer on this machine, else MifBridge's lexer pass, which catches a line break inside a string and an unfinished long string or comment); allow_syntax_errors true writes a deliberately broken script."
@@ -1354,13 +1389,11 @@ def rbx_script_write(target: Any, source: str, expect_sha256: str = None, allow_
     if not cat.is_a(cls, SCRIPT_BASE):
         return {"ok": False, "ran": False, "refusedRule": "type", "error": "%s is a %s, not a script" % (V.join_path(parts), cls)}
     before = _sha(cur.get("source"))
-    if expect_sha256 is not None and expect_sha256 != before:
-        return {"ok": False, "ran": False, "refusedRule": "sha-mismatch", "sha256": before, "expected": expect_sha256,
-                "error": "the script changed since it was read: nothing written. Read it again"}
-    bad = _package_refusal(parts)
+    args = {"target": parts, "source": source}
+    bad = _script_guard(cur, expect_sha256, args) or _package_refusal(parts)
     if bad:
         return bad
-    r = _rbx("script_write", target=parts, source=source)
+    r = _rbx("script_write", **args)
     if not r.get("ok"):
         return r
     want, got = _sha(source), _sha(r.get("source"))
@@ -1518,18 +1551,24 @@ def _wait_plugin(seconds, since=None):
         time.sleep(0.5)
 
 
-def _open_place_held(L, place_file, port, plugin):
+def _open_place_held(L, place_file, port, plugin, open_original=False, fresh=False):
     """None when the Studio connected to this daemon has place_file open (or the lane's marked copy of it), read from
     its command line's -localPlaceFile. Else the refusal: other-place-open naming what it has open, or place-unverified
     when that cannot be read. Nothing is launched or opened either way."""
     pid = plugin.get("studioPid")
     args = L.CMD_ARGS(pid) if pid else None
     have = L._place_arg(args) if args else None
-    norm = lambda p: os.path.normcase(os.path.abspath(p))  # noqa: E731
-    want = {norm(place_file), norm(os.path.join(D.home(), "places", str(int(port)), "copies",
-                                               os.path.basename(place_file)))}
-    if have is not None and norm(have) in want:
-        return None
+    norm = lambda p: os.path.normcase(os.path.realpath(p))  # noqa: E731
+    if have is not None:
+        if norm(have) == norm(place_file) and (open_original or L.in_places_folder(place_file)):
+            return None
+        # A copy slot is shared by every source of that name. Only the live launch record ties it to this file.
+        dest = os.path.join(D.home(), "places", str(int(port)), "copies", os.path.basename(place_file))
+        if not fresh and not open_original and norm(have) == norm(dest):
+            for row in L.ours(port):
+                if (row.get("pid") == pid and row.get("place") and norm(row["place"]) == norm(have)
+                        and row.get("copySource") == norm(place_file)):
+                    return None
     base = {"ok": False, "ran": False, "launched": False, "studioPid": pid, "placeFile": place_file,
             "placeName": plugin.get("placeName")}
     if have is None:
@@ -1663,7 +1702,7 @@ def rbx_launch(place_file: str = None, wait_seconds: int = 120, baseplate: bool 
     if studios and connected and place_file:
         # found 2026-11-22: with place_file, a connected Studio was used whatever it had open, so a session that asked
         # for one place wrote into another. The connected Studio's place is read from its command line and compared.
-        held = _open_place_held(L, place_file, port, (ready.get("status") or {}).get("plugin") or {})
+        held = _open_place_held(L, place_file, port, ready["status"]["plugin"], open_original, fresh)
         if held:
             return dict(out, **held)
     if studios and not connected:
@@ -1687,7 +1726,7 @@ def rbx_launch(place_file: str = None, wait_seconds: int = 120, baseplate: bool 
             connected = True
             ready = dict(ready, status=st)
             if place_file:
-                held = _open_place_held(L, place_file, port, st.get("plugin") or {})
+                held = _open_place_held(L, place_file, port, st.get("plugin") or {}, open_original, fresh)
                 if held:
                     return dict(out, **held)
     if studios and connected:
@@ -1708,17 +1747,20 @@ def rbx_launch(place_file: str = None, wait_seconds: int = 120, baseplate: bool 
         except (OSError, ValueError):
             prior = None
         place = None if place_file else L.scratch_place(port)
+        copy_source = None
         if place_file:
             mk = L.marked_place(place_file, port, open_original=open_original is True, fresh=fresh)
             if mk.get("ran") is False:
                 return dict(out, **mk)
             place = mk["place"]
             out["portMarker"] = mk
+            if mk["copied"]:
+                copy_source = os.path.normcase(os.path.realpath(place_file))
         # Studio's Auto Recovery dialog comes up for any MifScratch_AutoRecovery_* file, a crashed or killed bridge
         # Studio's or a live lane's (RB2720): the bridge's own are moved the way Studio's Ignore moves them, first.
         out["recovery"] = {"archivedBeforeLaunch": L.archive_recovery(L.SCRATCH_STEM)}
         try:
-            rec = L.launch(exe, place, port=port, hidden=bool(hidden))
+            rec = L.launch(exe, place, port=port, hidden=bool(hidden), copy_source=copy_source)
         except L.RecordsBusy:
             raise                       # answered records-busy by _records_busy, saying whether Studio was started
         except OSError as exc:
@@ -1740,6 +1782,10 @@ def rbx_launch(place_file: str = None, wait_seconds: int = 120, baseplate: bool 
         return dict(out, ok=False, editorState="noPlugin", setup=setup_steps(),
                     error="no MifBridge plugin connected within %ds: Studio may still be loading, the plugin may not be "
                           "installed, or Connect automatically is off in its panel" % wait_seconds)
+    if place_file and not out["launched"]:
+        held = _open_place_held(L, place_file, port, plugin, open_original, fresh)
+        if held:
+            return dict(out, **held)
     # The Studio's PID, measured (spec "Extend rbx_launch: return the launched Studio's PID"): the daemon's TCP peer of
     # the plugin's hello, the launch record and the spawned process, each taken only when it is a running Studio whose
     # command line holds this place file. A Studio found only now is recorded, so rbx_close knows it.
@@ -1754,7 +1800,7 @@ def rbx_launch(place_file: str = None, wait_seconds: int = 120, baseplate: bool 
         out["pidReason"] = ("no candidate is a running Studio whose command line holds %s" % place_now if checks
                             else "no candidate pid: neither the plugin's connection nor the process table named one")
     elif out.get("launched") and pid not in (out.get("studioPids") or []):
-        out["adopted"] = L.adopt(pid, start, out.get("exe"), out.get("args"), place_now, port)
+        out["adopted"] = L.adopt(pid, start, out.get("exe"), out.get("args"), place_now, port, copy_source)
     if clearer is not None:
         clearer.join(L.RECOVERY_CLEAR_SECONDS + 5)
         out["recovery"]["archivedWhileStarting"] = clear.get("moved", [])
@@ -3012,7 +3058,9 @@ def rbx_batch(ops: list) -> dict:
                 if err:
                     return dict(err, failedAt=i)
                 got = _rbx("get_props", target=parts, props=list(wire))
-                before.append(("props", parts, _obj(got.get("values"))))
+                values = _obj(got.get("values"))
+                covered = got.get("ok") and wire and wire.keys() <= values.keys()
+                before.append(("props" if covered else "unknown", parts, values))
                 plan.append({"op": op, "args": {"target": parts, "props": wire}})
                 judge.append(("set_props", wire))
             elif op == "create":
@@ -3032,8 +3080,7 @@ def rbx_batch(ops: list) -> dict:
                     return {"ok": False, "ran": False, "failedAt": i, "error": "tags is a list of strings"}
                 plan.append({"op": op, "args": {"className": a["class_name"], "parent": pparts, "name": a.get("name"),
                                                 "props": wire, "tags": tags}})
-                if a.get("name"):
-                    before.append(("absent", pparts + [a["name"]], None))
+                before.append(("created", pparts, a.get("name") if "Name" not in wire else None))
                 judge.append(("create", wire))
             elif op in ("destroy", "reparent", "clone", "script_write"):
                 parts, err = _target(a.get("target"))
@@ -3044,8 +3091,10 @@ def rbx_batch(ops: list) -> dict:
                     args["parent"], err = _target(a["parent"], "parent")
                     if err:
                         return dict(err, failedAt=i)
-                if op == "clone" and a.get("name") is not None:
-                    args["name"] = a["name"]
+                if op == "clone":
+                    before.append(("created", args.get("parent", parts[:-1]), None))
+                    if a.get("name") is not None:
+                        args["name"] = a["name"]
                 if op == "script_write":
                     if not isinstance(a.get("source"), str):
                         return {"ok": False, "ran": False, "failedAt": i, "error": "script_write needs source"}
@@ -3058,10 +3107,20 @@ def rbx_batch(ops: list) -> dict:
                     if bad:
                         return dict(bad, failedAt=i)
                     args["source"] = a["source"]
+                    cur = _rbx("script_read", target=parts)
+                    digest = _sha(cur.get("source")) if cur.get("ok") else None
+                    before.append(("script" if digest else "unknown", parts, digest))
+                    if a.get("expect_sha256") is not None:
+                        if not cur.get("ok"):
+                            return dict(cur, failedAt=i)
+                        bad = _script_guard(cur, a["expect_sha256"], args)
+                        if bad:
+                            return dict(bad, failedAt=i)
                 if op in ("destroy", "reparent"):
                     # What the cancel must put back is what was there: a target that never existed stays absent.
-                    exists = _rbx("resolve", target=parts).get("ok")
-                    before.append(("present" if exists else "absent", parts, None))
+                    seen = _rbx("resolve", target=parts)
+                    kind = "present" if seen.get("ok") else "absent" if seen.get("refusedRule") == "not-found" else "unknown"
+                    before.append((kind, parts, None))
                 plan.append({"op": op, "args": args})
                 judge.append((op, a.get("source")))
         except (TypeError, KeyError) as exc:
@@ -3073,22 +3132,39 @@ def rbx_batch(ops: list) -> dict:
         # PROVE the cancel: every target read again against what it was before the batch.
         problems = []
         for kind, parts, vals in before:
-            if kind == "props":
+            if kind == "created":
+                if r.get("creationsRemoved") is True:
+                    continue
+                if r.get("creationsRemoved") is False or not isinstance(vals, str) or not vals:
+                    problems.append("creation removal unverified under %s" % V.join_path(parts))
+                    continue
+                # Older plugins only expose paths for named creates.
+                kind, parts = "absent", parts + [vals]
+            if kind == "unknown":
+                problems.append("no baseline for %s" % V.join_path(parts))
+            elif kind == "script":
+                now = _rbx("script_read", target=parts)
+                if not now.get("ok") or _sha(now.get("source")) != vals:
+                    problems.append("%s source differs or could not be read" % V.join_path(parts))
+            elif kind == "props":
                 now = _rbx("get_props", target=parts, props=list(vals))
+                if not now.get("ok"):
+                    problems.append("cannot read %s after cancel" % V.join_path(parts))
+                    continue
                 for k, v in vals.items():
                     if not V.same(v, _obj(now.get("values")).get(k, {"$t": "missing"})):
                         problems.append("%s.%s is %s, was %s" % (V.join_path(parts), k,
                                                                   V.decode(_obj(now.get("values")).get(k)), V.decode(v)))
             elif kind == "absent":
-                if _rbx("resolve", target=parts).get("ok"):
-                    problems.append("%s exists after the cancel" % V.join_path(parts))
+                if _rbx("resolve", target=parts).get("refusedRule") != "not-found":
+                    problems.append("%s not confirmed absent after cancel" % V.join_path(parts))
             elif kind == "present":
                 if not _rbx("resolve", target=parts).get("ok"):
                     problems.append("%s is gone after the cancel" % V.join_path(parts))
         return dict(r, ok=False, restored=not problems, restoreProblems=problems,
                     error="op %s failed (%s); Studio cancelled the batch: %s" % (
                         r.get("failedAt"), r.get("error"),
-                        "the place reads as it was" if not problems else "NOT restored: " + "; ".join(problems)))
+                        "the place reads as it was" if not problems else "restoration unverified: " + "; ".join(problems)))
     results, bad = r.get("results") or [], []
     for i, ((kind, data), res) in enumerate(zip(judge, results)):
         res = _obj(res)
@@ -3387,8 +3463,7 @@ def rbx_play_probe(kind: str, target: Any = None, property: str = None, axis: st
             # an earlier probe's client script or remote is still in the edit place: a save keeps it, and a publish
             # would ship a client script and a RemoteEvent nobody guards (found 2026-11-22)
             return {"ok": False, "ran": False, "refusedRule": "probe-left", "probeLeft": stale,
-                    "error": "an earlier play probe left %s in the place: nothing was started. Remove them first "
-                             "(rbx_destroy, full mode: they are outside Workspace.MifScratch)" % ", ".join(stale)}
+                    "error": "probe staging paths occupied: %s" % ", ".join(stale)}
         if save is not None:
             bad = _save_place_set_ids(save)
             if bad:
@@ -3569,15 +3644,13 @@ def _probe_leftovers(server=True):
 
 def _probe_left_after(r):
     """A probe's answer, failed probe-left when what it staged is still in the edit place after the run."""
-    if not isinstance(r, dict):
+    if not isinstance(r, dict) or r.get("refusedRule") == "probe-collision":
         return r
     left = _probe_leftovers()
     if not left and r.get("probeRemoved") is not False:
         return r
     left = left or ["Workspace.MifScratch.MifPlayProbe"]
-    note = ("the probe's own objects are still in the place after the run: %s (Studio had another recording open, so "
-            "the removal did not run). A save keeps them and a publish ships them: remove them (rbx_destroy, full mode "
-            "for those outside Workspace.MifScratch)" % ", ".join(left))
+    note = "probe staging paths still occupied: %s" % ", ".join(left)
     return dict(r, ok=False, refusedRule=r.get("refusedRule") or "probe-left", probeLeft=left,
                 error="%s; %s" % (r["error"], note) if r.get("error") else note)
 
@@ -5284,7 +5357,7 @@ def rbx_asset_upload(file: str, display_name: str, confirm: bool = False, descri
                      moderation_wait: float = 0, reuse: bool = True, privacy_on_since: str = None,
                      reupload: bool = False, accept_shrink: bool = False, emissive_masks: Any = False,
                      repair_log: bool = False) -> dict:
-    "Roblox: upload one file as a new asset through Open Cloud (POST /assets/v1/assets) with the person's own API key, read from their key file and never shown, then poll the operation to its end: asset id, moderation state and how long it took. An upload is permanent and moderated, so confirm must be true, and the panel must be in full mode. The creator is the signed-in Studio user (StudioService:GetUserId) unless user_id is given. Types by extension (Roblox's usage page): .fbx/.glb/.gltf as Model; .rbxm/.rbxmx as Model or, with asset_type Animation, an Animation; .png/.jpg/.bmp/.tga as Decal (or Image); .mp3/.ogg/.wav/.flac as Audio; .mp4/.mov as Video. 20 MB a call (Video 3.75 GB, streamed from disk). A Decal keeps its full resolution (a 4096 upload rendered at 4096 texels, measured). An upload Roblox charges Robux for (Video: 2000, measured) is refused by Roblox at the price 0 the bridge offers, and answered refusedRule costs-robux: MifBridge never pays. A Decal upload also answers imageId, the image asset inside it (InsertService:LoadAsset of the Decal): image Content properties draw that id, not the Decal's. Audio comes back moderation Reviewing and turns Approved minutes later: moderation_wait (0-900 s) re-reads GET /assets/v1/assets/{id} until it is no longer Reviewing. An operation that ends with no response is read again, then looked up by name in the creator's inventory (inventory.roblox.com, newest first, created after the upload began; a public read, the key is never sent there): found answers made yes with the id, listed twice without it answers made no; if the list cannot be read the outcome is unknown (made \"unknown\"), recorded in the MifBridge home's uploads.jsonl, and the same file and name are refused maybe-made until retry_unknown is true (after the person checked Creator Hub), so a retry never makes a silent duplicate; a log line that is not a record (a torn write) refuses every upload log-damaged naming the line, because these guards read that log; when every such line is NUL bytes in front of a whole record (an interrupted write) the refusal says repairable, and repair_log true strips only those NULs after a byte-identical timestamped .bak, re-reads the whole log and then goes on. With probe true, the asset made is then loaded into Workspace.MifScratch by rbx_asset_probe, which reports each MeshPart's Size, MeshSize, PivotOffset and, for an .fbx, which file axis became each Roblox axis, and removes it (under probe; the upload's own ok stands either way). reuse (default true) answers, for a Model, every mesh and image id inside it as created by this upload or reused (made before the upload began, Open Cloud's creation time; an identical file re-uploaded gets a new Model over the OLD mesh, RB1030), and for a Decal its imageId the same way; a reused id keeps the privacy it had when made (Open Use if before the creator's Asset Privacy opt-in, RB1033): privacy_on_since, the ISO time they turned it on, names those as Open Use with the fix (an altered file, RB1032). The Model is loaded into Workspace.MifScratch for that read and removed; the upload's ok stands either way. The same content is not uploaded twice: an earlier upload logged as made, of the same file sha256 or - for an .fbx - the same mesh data (fbx_mesh.mesh_hash: every mesh's transform, positions, polygons, UVs, normals, materials and skin, and embedded images, so a re-export of an unchanged scene matches although Blender rewrote the bytes, RB1475) and the same asset type, by the same creator (a row logged before rows named the creator still matches, said in creatorUnknown), answers unchanged true with that asset id and sends nothing; reupload true sends it anyway. The earlier asset's moderation is read again first (GET /assets/v1/assets/{id}): one moderation has since rejected answers ok false, refusedRule prior-rejected, still unchanged and unsent, and a read that fails leaves the answer unchanged with moderationUnread saying why. An .fbx is read first, and one the reader cannot read (an ASCII FBX, a damaged file) is refused fbx-unread with the reason and sent nowhere - never uploaded unverified, the batch's rule too: a skinned file whose largest mesh is over 2048 studs at the import's scale (1 stud per file unit after node transforms, RB1700) is refused skinned-shrink, because the import shrinks the model to 2048 and leaves the bones at full size (RB1023, RB1472) - accept_shrink true sends it anyway; an unskinned one over 2048 is sent with a shrink warning. rbx_rig_check reads the bone frames after the import. An .fbx whose materials feed a texture into an emissive property (Blender's EmissiveColor) is named before anything is sent - in every answer, the needs-confirm refusal included, under emissive with a warning - because the upload brings each back with EmissiveMaskContent rbxassetid://6, an asset that does not exist, and play clients draw those meshes grey (RB2766). emissive_masks true writes each such material's mask as a JPG beside the FBX (<stem>_<material>_emissive_mask.jpg, grey RGB at quality 97, needs Pillow) from the FBX's own emissive texture (embedded, or the file it names); emissive_masks {material: image file} uses the mask the person's bake wrote for that material instead - better when the FBX's emissive texture is a colour image rather than the mask (measured: one lit 83% of its pixels where the baked mask lit 21%, RB2823) - and refuses a material that feeds no emissive texture. Then, after the Model upload, uploads each as its own Decal under the same confirm: the answer's emissiveMasks gives each material's imageId and the value to set as SurfaceAppearance.EmissiveMaskContent (rbxassetid://<imageId>, RB2768); without confirm it writes the JPGs and lists what it would send."
+    "Roblox: upload one file as a new asset through Open Cloud (POST /assets/v1/assets) with the person's own API key, read from their key file and never shown, then poll the operation to its end: asset id, moderation state and how long it took. An upload is permanent and moderated, so confirm must be true, and the panel must be in full mode. The creator is the signed-in Studio user (StudioService:GetUserId) unless user_id is given. Types by extension (Roblox's usage page): .fbx/.glb/.gltf as Model; .rbxm/.rbxmx as Model or, with asset_type Animation, an Animation; .png/.jpg/.bmp/.tga as Decal (or Image); .mp3/.ogg/.wav/.flac as Audio; .mp4/.mov as Video. 20 MB a call (Video 3.75 GB, streamed from disk). A Decal keeps its full resolution (a 4096 upload rendered at 4096 texels, measured). An upload Roblox charges Robux for (Video: 2000, measured) is refused by Roblox at the price 0 the bridge offers, and answered refusedRule costs-robux: MifBridge never pays. A Decal upload also answers imageId, the image asset inside it (InsertService:LoadAsset of the Decal): image Content properties draw that id, not the Decal's. Audio comes back moderation Reviewing and turns Approved minutes later: moderation_wait (0-900 s) re-reads GET /assets/v1/assets/{id} until it is no longer Reviewing. An operation that ends with no response is read again, then looked up by name in the creator's inventory (inventory.roblox.com, newest first, created after the upload began; a public read, the key is never sent there): found answers made yes with the id, listed twice without it answers made no; if the list cannot be read the outcome is unknown (made \"unknown\"), recorded in the MifBridge home's uploads.jsonl, and the same file and name are refused maybe-made until retry_unknown is true (after the person checked Creator Hub), so a retry never makes a silent duplicate; a log line that is not a record (a torn write) refuses every upload log-damaged naming the line, because these guards read that log; when every such line is NUL bytes in front of a whole record (an interrupted write) the refusal says repairable, and repair_log true strips only those NULs after a byte-identical timestamped .bak, re-reads the whole log and then goes on. With probe true, the asset made is then loaded into Workspace.MifScratch by rbx_asset_probe, which reports each MeshPart's Size, MeshSize, PivotOffset and, for an .fbx, which file axis became each Roblox axis, and removes it (under probe; the upload's own ok stands either way). reuse (default true) answers, for a Model, every mesh and image id inside it as created by this upload or reused (made before the upload began, Open Cloud's creation time; an identical file re-uploaded gets a new Model over the OLD mesh, RB1030), and for a Decal its imageId the same way; a reused id keeps the privacy it had when made (Open Use if before the creator's Asset Privacy opt-in, RB1033): privacy_on_since, the ISO time they turned it on, names those as Open Use with the fix (an altered file, RB1032). The Model is loaded into Workspace.MifScratch for that read and removed; the upload's ok stands either way. The same content is not uploaded twice: an earlier upload logged as made, of the same file sha256 or - for an .fbx - the same mesh data (fbx_mesh.mesh_hash: every mesh's transform, positions, polygons, UVs, normals, materials and skin, embedded images, which image feeds which material property and each material's colours and factors, so a re-export of an unchanged scene matches although Blender rewrote the bytes, RB1475) and the same asset type, by the same creator (a row logged before rows named the creator still matches, said in creatorUnknown), answers unchanged true with that asset id and sends nothing; reupload true sends it anyway. The earlier asset's moderation is read again first (GET /assets/v1/assets/{id}): one moderation has since rejected answers ok false, refusedRule prior-rejected, still unchanged and unsent, and a read that fails leaves the answer unchanged with moderationUnread saying why. An .fbx is read first, and one the reader cannot read (an ASCII FBX, a damaged file) is refused fbx-unread with the reason and sent nowhere - never uploaded unverified, the batch's rule too: a skinned file whose largest mesh is over 2048 studs at the import's scale (1 stud per file unit after node transforms, RB1700) is refused skinned-shrink, because the import shrinks the model to 2048 and leaves the bones at full size (RB1023, RB1472) - accept_shrink true sends it anyway; an unskinned one over 2048 is sent with a shrink warning. rbx_rig_check reads the bone frames after the import. An .fbx whose materials feed a texture into an emissive property (Blender's EmissiveColor) is named before anything is sent - in every answer, the needs-confirm refusal included, under emissive with a warning - because the upload brings each back with EmissiveMaskContent rbxassetid://6, an asset that does not exist, and play clients draw those meshes grey (RB2766). emissive_masks true writes each such material's mask as a JPG beside the FBX (<stem>_<material>_emissive_mask.jpg, grey RGB at quality 97, needs Pillow) from the FBX's own emissive texture (embedded, or the file it names); emissive_masks {material: image file} uses the mask the person's bake wrote for that material instead - better when the FBX's emissive texture is a colour image rather than the mask (measured: one lit 83% of its pixels where the baked mask lit 21%, RB2823) - and refuses a material that feeds no emissive texture. Then, after the Model upload, uploads each as its own Decal under the same confirm: the answer's emissiveMasks gives each material's imageId and the value to set as SurfaceAppearance.EmissiveMaskContent (rbxassetid://<imageId>, RB2768); without confirm it writes the JPGs and lists what it would send."
     if repair_log:
         # NUL bytes an interrupted write left in front of whole records (FOUND 2026-11-27): repaired here, losslessly, before
         # any other step; damage of any other shape still refuses log-damaged, unchanged.
@@ -5354,6 +5427,8 @@ def rbx_asset_upload(file: str, display_name: str, confirm: bool = False, descri
             img = int(got[len("rbxassetid://"):]) if not ierr and isinstance(got, str) and (rep or {}).get("image") else None
         row = dict(p, sent=up.get("ran") is not False, decalId=up.get("assetId"), imageId=img,
                    moderationState=up.get("moderationState"), unchanged=bool(up.get("unchanged")))
+        if up.get("logWriteFailed"):
+            row["logWriteFailed"] = out["logWriteFailed"] = True
         if img:
             row["set"] = {"EmissiveMaskContent": "rbxassetid://%d" % img}
         else:
@@ -5362,6 +5437,7 @@ def rbx_asset_upload(file: str, display_name: str, confirm: bool = False, descri
         masks.append(row)
     out = dict(out, emissiveMasks=masks)
     if failed:
+        out["partial"] = True  # the Model already exists, even if a requested mask is missing
         out["emissiveMasksError"] = "; ".join(failed)
     return out
 
@@ -6200,13 +6276,23 @@ def rbx_listing_report(item_type: str, checks: dict, emissive: bool = False, nam
 
 @_reports
 def rbx_surface_appearance(target: Any, color: Any = None, normal: Any = None, roughness: Any = None, metalness: Any = None,
-                           alpha_mode: str = None, name: str = "MifLook", ready_wait: float = 45) -> dict:
-    "Roblox Studio: PBR maps on a MeshPart - a SurfaceAppearance under target with ColorMap, NormalMap, RoughnessMap and MetalnessMap, each an rbxassetid (an uploaded image) or a PNG on this machine shown through an EditableImage without uploading; alpha_mode Overlay, Transparency or TintMask. An rbxassetid that names a Decal (what an image upload answers) is swapped for the image inside it. A new image draws plain grey until Studio has made its copy: each map's fetch status is waited for up to ready_wait seconds (default 45; measured ready in about 30 s, seen once over 20 minutes), and a map still loading, or Output saying a map is 'being generated', is reported under notReady; Output saying Studio was unable to generate the appearance turns ok false. Read back: every map held, and ContentProvider:GetAssetFetchStatus for each asset id."
-    maps = {"Color": color, "Normal": normal, "Roughness": roughness, "Metalness": metalness}
+                           alpha_mode: str = None, name: str = "MifLook", ready_wait: float = 45,
+                           emissive_mask: Any = None, emissive_strength: float = None,
+                           emissive_tint: list = None) -> dict:
+    "Roblox Studio: PBR maps on a MeshPart - a SurfaceAppearance under target with ColorMap, NormalMap, RoughnessMap and MetalnessMap, each an rbxassetid (an uploaded image) or a PNG on this machine shown through an EditableImage without uploading; alpha_mode Overlay, Transparency or TintMask. emissive_mask (an rbxassetid or a local PNG, greyscale taken) sets EmissiveMaskContent, the glow being the colour map times the mask; emissive_strength (0 or more) and emissive_tint ([r, g, b] 0-1) set EmissiveStrength and EmissiveTint, all read back. An rbxassetid that names a Decal (what an image upload answers) is swapped for the image inside it. A new image draws plain grey until Studio has made its copy: each map's fetch status is waited for up to ready_wait seconds (default 45; measured ready in about 30 s, seen once over 20 minutes), and a map still loading, or Output saying a map is 'being generated', is reported under notReady; Output saying Studio was unable to generate the appearance turns ok false. Read back: every map held, and ContentProvider:GetAssetFetchStatus for each asset id."
+    maps = {"Color": color, "Normal": normal, "Roughness": roughness, "Metalness": metalness, "EmissiveMask": emissive_mask}
+    prop_of = {k: k + ("Content" if k == "EmissiveMask" else "MapContent") for k in maps}
     if not isinstance(ready_wait, (int, float)) or isinstance(ready_wait, bool) or not 0 <= ready_wait <= 600:
         return {"ok": False, "ran": False, "error": "ready_wait is 0-600 seconds"}
     if not any(v is not None for v in maps.values()):
-        return {"ok": False, "ran": False, "error": "give at least one of color, normal, roughness, metalness"}
+        return {"ok": False, "ran": False, "error": "give at least one of color, normal, roughness, metalness, emissive_mask"}
+    # FOUND 2026-12-10: a glowing item's mask and strength went in by hand (rbx_image_preview, then rbx_set_props)
+    if emissive_strength is not None and (not isinstance(emissive_strength, (int, float))
+                                          or isinstance(emissive_strength, bool) or not emissive_strength >= 0):
+        return {"ok": False, "ran": False, "error": "emissive_strength is a number, 0 or more"}
+    if emissive_tint is not None and not (isinstance(emissive_tint, list) and len(emissive_tint) == 3 and all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= 1 for x in emissive_tint)):
+        return {"ok": False, "ran": False, "error": "emissive_tint is [r, g, b], each 0-1"}
     parts, err = _target(target)
     if err:
         return err
@@ -6217,12 +6303,16 @@ def rbx_surface_appearance(target: Any, color: Any = None, normal: Any = None, r
         content, img, cerr = _content_arg(v)
         if cerr:
             return {"ok": False, "ran": False, "error": "%s map: %s" % (k, cerr)}
-        props[k + "MapContent"] = content
+        props[prop_of[k]] = content
         report[k] = {"source": v if isinstance(v, str) else "handle", "image": img}
         if isinstance(content, str) and content != v:
             report[k]["content"] = content
     if alpha_mode is not None:
         props["AlphaMode"] = alpha_mode
+    if emissive_strength is not None:
+        props["EmissiveStrength"] = float(emissive_strength)
+    if emissive_tint is not None:
+        props["EmissiveTint"] = [float(x) for x in emissive_tint]
     sa = rbx_create("SurfaceAppearance", parts, name=_unique_name(parts, name), props=props)
     if not sa.get("ok"):
         return sa
@@ -6231,7 +6321,7 @@ def rbx_surface_appearance(target: Any, color: Any = None, normal: Any = None, r
     t0 = time.time()
     pending = {}
     for k, v in maps.items():
-        v = props.get(k + "MapContent", v)  # the image a Decal id was swapped for
+        v = props.get(prop_of[k], v)  # the image a Decal id was swapped for
         if isinstance(v, str) and v.startswith("rbxassetid://"):
             pending[k] = v
     # A new image draws plain grey on a mesh until Studio has its SurfaceAppearance copy: measured 2026-11-20, fetch
@@ -6255,6 +6345,10 @@ def rbx_surface_appearance(target: Any, color: Any = None, normal: Any = None, r
         problems.append("Studio dropped the appearance: %s" % "; ".join(said)[:300])
     out = {"ok": not problems, "verified": sa.get("verified") and not problems, "path": sa.get("path"), "maps": report,
            "readyWaitSeconds": round(time.time() - t0, 1)}
+    if emissive_strength is not None or emissive_tint is not None:
+        # rbx_create read every property sent back (verified); its after block is the read-back value
+        after = sa.get("after") if isinstance(sa.get("after"), dict) else {}
+        out["emissive"] = {k: after.get(k, props.get(k)) for k in ("EmissiveStrength", "EmissiveTint") if k in props}
     if not_ready or said:
         out["notReady"] = {"maps": not_ready, "studioSays": said,
                            "note": "the appearance is held but may draw plain grey until Studio has made the map's copy; "

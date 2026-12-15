@@ -342,6 +342,34 @@ def clean_agent(value):
     return text or None
 
 
+PYTHON_OPS = ("run_python",)           # the ops a typed-vs-Python count calls Python; every other op is typed
+
+
+def summarize_calls(calls, sessions, pid):
+    """call_log's summary (1.5.6, spec L12879): one Blender session's typed calls against its run_python calls.
+
+    FOUND 2026-12-05/06: an end-of-build count of typed vs run_python calls (shown at the end of a build, a rule some
+    users' agents follow) took run_python over this file filtered by pid, or was guessed by hand, because the ring holds
+    64 calls. `calls` and `sessions` are read_disk's. The session is the newest header with that pid - Windows hands
+    pids out again, so an older session with the same pid is another Blender and is not counted. Every op a batch ran
+    counts on its own (inBatch says how many of them did): each is an op Blender ran through the bridge. A call still
+    running here (this call_log) is already left out by read_disk."""
+    session = next((s for s in sessions if s.get("pid") == pid), None)
+    if session is None:
+        return None
+    mine = [c for c in calls if c.get("pid") == pid and c.get("session") == session.get("t")]
+    by_op = {}
+    for c in mine:
+        by_op[c.get("op")] = by_op.get(c.get("op"), 0) + 1
+    python = sum(n for op, n in by_op.items() if op in PYTHON_OPS)
+    return {"pid": pid, "sessionStarted": session.get("t"), "blender": session.get("blender"),
+            "port": session.get("port"), "calls": len(mine), "typed": len(mine) - python, "runPython": python,
+            "failed": sum(1 for c in mine if c.get("ended") and c.get("ok") is False),
+            "unfinished": sum(1 for c in mine if not c.get("ended")),
+            "inBatch": sum(1 for c in mine if c.get("batch") is not None),
+            "byOp": dict(sorted(by_op.items(), key=lambda kv: (-kv[1], str(kv[0]))))}
+
+
 def call_start(ep, params, batch=None, index=None, agent=None):
     """Record a call BEFORE it runs, and return its seq. Never raises. An op inside a batch takes the batch's agent."""
     try:
@@ -475,8 +503,9 @@ def _on_exit():
         _close("Blender exited", "exit")
 
 
-def read_disk():
-    """(calls newest first, sessions newest first, info) from the last TAIL_BYTES of the file.
+def read_disk(tail_bytes=TAIL_BYTES):
+    """(calls newest first, sessions newest first, info) from the last tail_bytes of the file (None: all of it - the
+    file is renamed past 16 MB, so all of it is bounded; call_log's summary reads it whole).
 
     EACH RECORD BELONGS TO THE LATEST SESSION HEADER WITH ITS PID, because a Blender writes its header before its first
     call and two live processes never share a pid. Starts pair with ends inside one session, by seq - never across a
@@ -501,7 +530,7 @@ def read_disk():
     try:
         size = os.path.getsize(file_path)
         with open(file_path, "rb") as fh:
-            begin = max(0, size - TAIL_BYTES)
+            begin = 0 if tail_bytes is None else max(0, size - int(tail_bytes))
             fh.seek(begin)
             data = fh.read()
     except OSError as exc:

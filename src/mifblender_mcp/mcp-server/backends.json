@@ -40,9 +40,10 @@
     },
     {
       "id": "godot", "name": "Godot", "toolPrefix": "gd_", "packBackend": "godot", "findWords": ["godot"],
-      "module": "mcp-server/mif_godot", "status": "preview", "since": "1.5", "held": true,
+      "module": "mcp-server/mif_godot", "status": "live", "since": "1.5", "held": true,
       "docs": "/docs", "logo": "godot",
-      "liveRecord": null
+      "liveRecord": null,
+      "liveNote": "tools/godot_suite_results.json holds a clean full live run, hand-off rows included, for every version in mif_godot.backend.TESTED_GODOT (4.3, 4.7.2, 3.6.3); test_godot_offline GOD107 checks it. Left preview in 1.5.3."
     },
     {
       "id": "houdini", "name": "Houdini", "toolPrefix": "hou_", "packBackend": "houdini", "findWords": ["houdini"],

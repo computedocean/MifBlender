@@ -91,13 +91,16 @@ def _prune(now):
                     break
 
 
-def begin(rid, endpoint, params, agent=None):
-    """Before the request runs. None = run it (the id is now recorded as running); a dict = the whole answer."""
+def begin(rid, endpoint, params, agent=None, *, running_only=False):
+    """Return an existing answer or register a new call. The background sentry uses running_only
+    to inspect in-flight ids under the same lock, leaving every other frame for the main loop."""
     now = time.monotonic()
     key = digest(endpoint, params)
     with _LOCK:
         _prune(now)
         rec = _RECORDS.get(rid)
+        if running_only and (rec is None or rec["done"]):
+            return None
         if rec is None:
             _RECORDS[rid] = {"endpoint": endpoint, "agent": agent, "digest": key, "startedAt": now,
                              "startedUtc": time.time(), "done": False}

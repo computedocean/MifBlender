@@ -35,6 +35,7 @@ from .ops_common import MifOpError, reject_unknown, take_int
 # images it loads. Everything NOT listed here pushes a step: a redundant step costs one slot of 32, a missing one
 # loses a write on the next undo.
 READ_ONLY_OPS = frozenset({
+    "material_users", "objects_in_box",  # L12912 (ops_lookup.py)
     "audit_placement", "book", "call_log", "pick_pixel", "set_game_ready_on_build", "retopo_ring_report", "closest_point_on_mesh", "compare_to_reference", "compositor_info", "curve_measure",
     "audit_placement", "call_log", "closest_point_on_mesh", "compare_to_reference", "compositor_info", "curve_bend_check", "curve_measure",
     "describe_material", "describe_op", "evaluate_at_frame", "face_info", "file_info", "gen_status", "image_stats",
@@ -49,7 +50,7 @@ READ_ONLY_OPS = frozenset({
     "light_power_budget", "world_ambient_probe", "material_pbr_check",
     "material_texture_audit", "mesh_quality", "mesh_stats", "object_info", "objects_overlap", "physics_info",
     "ping", "print_overhangs", "print_wall_thickness", "ray_cast", "render_info", "render_status", "scene_info", "uv_info", "vertex_info", "world_info",
-    "uv_overlap_report", "hem_fold_report",
+    "uv_overlap_report", "hem_fold_report", "top_coverage",
     "select_boundary_loop", "select_by_attribute", "select_by_vertex_group", "select_grow_shrink", "select_linked", "select_mirror",
     "select_random", "select_shortest_path", "select_similar",
     "mesh_diff", "modifier_cost", "node_graph_cost", "diff_node_graphs",
@@ -66,11 +67,15 @@ READ_ONLY_OPS = frozenset({
     "file_recover", "gltf_validate", "unity_humanoid_check", "usd_stage_report",
     "addon_conflict_check", "file_diff",
     "list_exr_layers",
-    "scene_keyframe_summary",
+    "scene_keyframe_summary", "anim_style_report",
     "modifier_order_audit", "lod_chain_report", "collision_hull_check",
-    "mesh_crossing_report",
+    "mesh_crossing_report", "join_step", "camera_clearance",
     # a timed-out call's record, read (2026-11-29): answered on the socket thread, and through describe_op or a batch here
     "request_status",
+    # READS THAT WERE COUNTED AS WRITES (FOUND 2026-12-11, audit): list_libraries counted one, so render_animation and
+    # open_file then refused for unsaved work that did not exist, and each spent an undo slot. list_library_assets links
+    # an asset file's assets only for the call and removes them again (its finally); list_asset_libraries reads Preferences.
+    "list_libraries", "list_library_assets", "list_asset_libraries",
 })
 # STATUS POLLS OF AN OP THAT ALSO WRITES (FOUND 2026-11-29 from use: every bake status poll pushed an undo step, so
 # polling a bake filled Blender's 32 steps with nothing). bake_texture_set and recipe_detail_bake START a job and, called
@@ -97,14 +102,14 @@ FILE_ONLY_OPS = frozenset({"render_farm_job", "vse_export_edl", "vse_export_subt
 FILE_ONLY_ACTIONS = {"pose_json": "EXPORT", "action_json": "EXPORT", "layout_json": "EXPORT"}
 _CALL = {"endpoint": None, "fileOnly": False}
 # A FILE LOAD REPLACES THE STACK. After it the next write pushes a fresh base.
-RESETS_STACK = frozenset({"open_file"})
+RESETS_STACK = frozenset({"open_file", "new_file"})
 # WHAT UNDO CANNOT TAKE BACK: files written to disk and renders. Named in the response when one is in the range undone.
 EXTERNAL_EFFECTS = frozenset({"export_mesh", "export_scene", "save_file", "render_still", "render_animation", "render_batch",
                               "bake_texture", "gen_image", "gen_texture", "gen_mesh", "gen_asset", "mixdown_audio",
                               "extract_audio", "asset_bundle", "asset_catalog", "io_roundtrip_check",
                               "uefn_marker_manifest", "render_farm_job", "vse_export_edl",
                               "pose_json", "action_json", "layout_json",
-                              "vse_export_subtitles"})
+                              "vse_export_subtitles", "reference_sheet", "clay_gate_sheet"})
 
 _STATE = {"based": False, "journal": [], "cursor": 0, "skipped": None, "writes": 0, "dropped": 0, "unrecorded": 0,
           # Beside "journal", index for index: the journal.py seq of the call each step holds (None for the base step).
@@ -302,6 +307,12 @@ def after_write(endpoint, label=None, result=None, refused=False):
 
     Returns (pushed, why not): whether an undo step now holds this call, and the reason when none does - what a batch's
     atomicNote says, since whether undo can take a batch back depends on it."""
+    # AN UNDO OR REDO THAT MOVED CHANGED THE SCENE (FOUND 2026-12-11, audit): after a save, undo put the scene back
+    # behind the file on disk and the count stayed 0, so a background Blender (whose own dirty flag is not kept) read
+    # clean and open_file would have discarded the difference unasked. Counted as a change: an extra save at worst.
+    if endpoint in ("undo", "redo") and isinstance(result, dict) and (result.get("steps") or 0) > 0:
+        _STATE["writes"] += 1
+        return False, "%s moved the scene through its undo steps" % endpoint
     if endpoint in UNDO_OPS or endpoint in READ_ONLY_OPS or _extension_read(endpoint):
         return False, "%s changes nothing an undo step would hold" % endpoint
     if file_only(endpoint):
@@ -314,17 +325,21 @@ def after_write(endpoint, label=None, result=None, refused=False):
     # only when it saved the SESSION'S OWN file. save_file copies by default: the session keeps pointing at its old path,
     # whose contents did not change, so the unsaved work is still unsaved there.
     if endpoint == "save_file":
-        if (isinstance(result, dict) and result.get("filepath")
-                and os.path.normcase(str(result.get("sessionFilepath") or ""))
-                == os.path.normcase(str(result["filepath"]))):
-            _STATE["writes"] = 0
+        note_save(result)
         return False, "a save changes nothing in the scene"
+    # A BATCH WHOSE LAST SCENE CHANGE CAME BEFORE A SAVE OF THE SESSION'S OWN FILE (FOUND 2026-12-10): [set_render_settings,
+    # set_frame_range, set_camera, save_file repointSession] answered dirtyAfter false, and render_animation then refused
+    # for "90 bridge call(s) ... since it was saved". The save inside the batch now clears the count (server._run_batch
+    # calls note_save), and the batch itself counts no write when nothing after that save could change the scene. Its
+    # undo step is still pushed.
+    count = not (endpoint == "batch" and isinstance(result, dict) and result.get("savedAfterLastWrite") is True)
     # A REFUSED FILE WRITE CHANGED NOTHING (FOUND 2026-11-09): a factory scene after only reads and one refused export
     # counted one write, and open_file then refused for unsaved work that did not exist. An op whose effect is a file
     # on disk that refused wrote neither the file nor the scene.
     if refused and endpoint in EXTERNAL_EFFECTS:
         return False, "%s refused and changed nothing" % endpoint
-    _STATE["writes"] += 1
+    if count:
+        _STATE["writes"] += 1
     from . import journal
     owner = journal.active_call()
     journal.mark(owner, write=True)
@@ -341,6 +356,24 @@ def after_write(endpoint, label=None, result=None, refused=False):
         _STATE["unrecorded"] += 1
         _STATE["skipped"] = "the undo step for %s could not be pushed: %s" % (endpoint, exc)
         return False, _STATE["skipped"]
+
+
+def note_save(result):
+    """A save_file's reply: when it saved the SESSION'S OWN file, nothing in memory is unsaved, so the write count is
+    zeroed. Returns whether it was. Called by after_write for a save call, and by a batch for a save op inside it."""
+    if (isinstance(result, dict) and result.get("filepath")
+            and os.path.normcase(str(result.get("sessionFilepath") or ""))
+            == os.path.normcase(str(result["filepath"]))):
+        _STATE["writes"] = 0
+        return True
+    return False
+
+
+def changes_scene(endpoint, params=None):
+    """Whether a call to endpoint can change the scene, as after_write counts it: not a read, an undo op, a file-only op
+    or an extension's read."""
+    return not (endpoint in READ_ONLY_OPS or endpoint in UNDO_OPS or file_only(endpoint, params)
+                or _extension_read(endpoint) or endpoint == "save_file")
 
 
 def reset(*_args):

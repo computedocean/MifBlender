@@ -600,6 +600,85 @@ def _trace_to_texture(tree, socket, seen=None, depth=0, types=("TEX_ENVIRONMENT"
     return None
 
 
+# THE WORLD VOLUME, READ (1.5.6, L12898, FOUND 2026-12-05): world_fog_volume writes a Principled Volume on the world
+# output's Volume socket and nothing typed read it back - fog density, colour, anisotropy, and what drives the density.
+_VOLUME_SOCKETS = (("density", "Density"), ("color", "Color"), ("anisotropy", "Anisotropy"),
+                   ("absorptionColor", "Absorption Color"), ("emissionStrength", "Emission Strength"))
+# The nodes world_fog_volume's densityField makes, by name: (key, node name). Read back by the same names.
+FOG_FIELD_NODES = {"height": "MifFog Height", "stretch": "MifFog Stretch", "noise": "MifFog Noise",
+                   "strength": "MifFog Noise Strength"}
+
+
+def _link_into(tree, socket):
+    return next((lk for lk in tree.links if lk.to_socket == socket), None)
+
+
+def _upstream(tree, node, depth=0, seen=None):
+    """Every node feeding `node`, nearest first (at most _MAX_TRACE)."""
+    seen = [] if seen is None else seen
+    for lk in tree.links:
+        if lk.to_node == node and lk.from_node.name not in seen and len(seen) < _MAX_TRACE:
+            seen.append(lk.from_node.name)
+            _upstream(tree, lk.from_node, depth + 1, seen)
+    return seen
+
+
+def fog_field_state(tree):
+    """The densityField world_fog_volume built, read off its named nodes - None when it built none."""
+    nodes = {k: tree.nodes.get(v) for k, v in FOG_FIELD_NODES.items()}
+    if not any(nodes.values()):
+        return None
+    out = {}
+    h = nodes["height"]
+    if h is not None:
+        out["heightFalloff"] = {"from": round(float(h.inputs["From Min"].default_value), 6),
+                                "to": round(float(h.inputs["From Max"].default_value), 6)}
+    n, st, sp = nodes["noise"], nodes["strength"], nodes["stretch"]
+    if n is not None:
+        noise = {"scale": round(float(n.inputs["Scale"].default_value), 6)}
+        if sp is not None:
+            noise["stretch"] = [round(1.0 / float(v), 6) if float(v) else None
+                                for v in sp.inputs["Scale"].default_value]
+        if st is not None:
+            noise["strength"] = round(float(st.inputs["To Max"].default_value) - 1.0, 6)
+        out["noise"] = noise
+    return out
+
+
+def world_volume_state(world):
+    """The world output's Volume, read: None when nothing is linked into it (or the tree is off), else the node, each
+    of its volume inputs' values or the node linked into it, and what drives the density."""
+    if world is None or not world.use_nodes or world.node_tree is None:
+        return None
+    tree = world.node_tree
+    out_node = _output_node(world)
+    sock = out_node.inputs.get("Volume") if out_node is not None else None
+    lk = _link_into(tree, sock) if sock is not None else None
+    if lk is None:
+        return None
+    n = lk.from_node
+    block = {"node": n.name, "type": n.type, "madeBy": "world_fog_volume" if n.label == "MifFog" else None}
+    for key, name in _VOLUME_SOCKETS:
+        s = n.inputs.get(name)
+        if s is None:
+            continue
+        drv = _link_into(tree, s)
+        if drv is not None:
+            block[key + "DrivenBy"] = {"node": drv.from_node.name, "type": drv.from_node.type,
+                                       "upstream": _upstream(tree, drv.from_node)}
+        v = s.default_value
+        block[key] = (round(float(v), 6) if isinstance(v, (int, float)) else rnd(list(v)[:3]))
+    block["densityDriven"] = "densityDrivenBy" in block
+    field = fog_field_state(tree)
+    if field is not None:
+        block["densityField"] = field
+    ev = getattr(bpy.context.scene, "eevee", None)
+    if ev is not None and hasattr(ev, "volumetric_start"):
+        block["eeveeVolumeStart"] = round(float(ev.volumetric_start), 6)
+        block["eeveeVolumeEnd"] = round(float(ev.volumetric_end), 6)
+    return block
+
+
 def op_world_info(params):
     """What the world IS - the read half of set_world, which had none, for the op that decides black.
 
@@ -622,6 +701,10 @@ def op_world_info(params):
         renders its flat `world.color` instead. Every node in it reads perfectly and none applies.
 
     `contributesLight` is the diagnosis rather than the inputs to it, matching render_info.
+
+    `volume` (1.5.6) is the world output's Volume: null when nothing drives it, else the node, its density, colour,
+    anisotropy, absorption (each a value or `<key>DrivenBy` {node, type, upstream}), densityDriven, the densityField
+    world_fog_volume built, and EEVEE's volume start and end.
 
     params:
       name (str)   a specific world by name. Default the scene's world.
@@ -738,6 +821,8 @@ def op_world_info(params):
                         "useAsLight:false), so the world is visible in the background but lights "
                         "nothing.")
 
+    # THE VOLUME (1.5.6, L12898): null when nothing drives the world output's Volume socket.
+    out["volume"] = world_volume_state(world)
     out["blockers"] = blockers
     out["contributesLight"] = not blockers
     return out

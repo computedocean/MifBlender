@@ -32,16 +32,17 @@ Extrude at an end), curve_make_segment (Make Segment between two splines' ends),
 Radius, Smooth Curve Tilt), curve_resample (points evenly spaced along the length), curve_fit_bezier (few Bezier points
 within a tolerance), curve_bend_check (the tightest bend radius against a limit, read-only) and edit_nurbs (weights,
 orders, knot flags of a CURVE's NURBS splines or a SURFACE). They read and write the same collections in object mode.
-The shape-reading ones (subdivide, resample, fit, bend check) refuse NURBS splines for the reason LENGTH gives: there
-is no NURBS evaluator in Python. Every distance a caller gives or reads is world metres.
+Resample, fit and bend check read a NURBS spline through this module's own evaluator (Cox-de Boor on Blender's knot
+rules), checked against Blender's evaluation of a copy before it is used (2026-12-11); subdivide refuses NURBS, because
+a point added re-spaces every knot and moves the shape. Every distance a caller gives or reads is world metres.
 """
 import math
 
 import bpy
 from mathutils import Vector
 
-from .ops_common import (MifOpError, finite_floats, get_object, reject_unknown, require_editable, rnd, take, take_bool,
-                         take_float, take_int)
+from .ops_common import (MifOpError, finite_floats, get_object, reject_unknown, remove_objects, require_editable,
+                         rnd, take, take_bool, take_float, take_int)
 
 _CHANGED = "NOTHING was changed."
 _MEASURED = "NOTHING was measured."
@@ -459,8 +460,9 @@ def _snaps_read_back(obj, snaps, idx):
             "maxTiltError": round(worst["tilt"], 9), "matches": max(worst.values()) <= 1e-5 * size}
 
 
-def _lengths(obj, idx):
-    """World metres of the chosen splines at _MEASURE_RES, or None for a NURBS one under a non-uniform scale."""
+def _lengths(obj, idx, nurbs=False):
+    """World metres of the chosen splines at _MEASURE_RES, or None for a NURBS one under a non-uniform scale - unless
+    nurbs (the caller checked the evaluator on them with _nurbs_verified)."""
     mw = obj.matrix_world
     s = _uniform_scale(mw)
     mpu = _mpu()
@@ -471,6 +473,8 @@ def _lengths(obj, idx):
             out.append(round(float(sp.calc_length(resolution=_MEASURE_RES)) * s * mpu, 6))
         elif sp.type in ("POLY", "BEZIER"):
             out.append(round(_polyline_length(_sampled_world(sp, mw, _MEASURE_RES)) * mpu, 6))
+        elif nurbs:
+            out.append(round(_polyline_length([r[0] for r in _nurbs_world(sp, mw, _MEASURE_RES)]) * mpu, 6))
         else:
             out.append(None)
     return out
@@ -483,10 +487,242 @@ def _mpu():
 def _no_nurbs(obj, idx, op, tail):
     bad = [i for i in idx if obj.data.splines[i].type == "NURBS"]
     if bad:
-        raise MifOpError("spline(s) %s of '%s' are NURBS, and %s needs the curve's shape, which Blender gives Python no "
-                         "evaluator for. Convert them with edit_curve_splines splineType BEZIER or POLY first (that "
-                         "keeps the control points, not the shape), or choose the other splines. %s"
+        # NOT A MISSING EVALUATOR ANY MORE (2026-12-11): a NURBS spline's knots are rebuilt from its flags and point
+        # count, so a point inserted re-spaces every knot and moves the shape - there is no exact subdivision to write.
+        raise MifOpError("spline(s) %s of '%s' are NURBS: Blender rebuilds a NURBS spline's knots from its point count, "
+                         "so a point added moves the whole shape and %s cannot keep it. curve_resample reads the NURBS "
+                         "shape and writes a POLY or BEZIER spline with the points you ask for. %s"
                          % (bad, obj.name, op, tail))
+
+
+# A NURBS EVALUATOR (2026-12-11, spec L10703): Blender gives Python no NURBS evaluator, so resample, fit_bezier and
+# bend_check refused NURBS splines by name. This is Cox-de Boor over the spline's own knot rules - Blender's calcknots:
+# uniform, endpoint, Bezier, cyclic - and rational (each point's weight). It is never trusted on its own word: before a
+# spline is read, _nurbs_verified evaluates a copy of it with Blender and compares the two shapes, and a disagreement is
+# a refusal, not a silent wrong shape.
+_NURBS_CHECK_RES = 12          # Blender's samples a span for the comparison copy
+_NURBS_TOL = 1e-4              # of the spline's size: further apart than this and the evaluator is not used
+
+
+def _nurbs_knots(pnts, order, cyclic, endpoint, bezier):
+    """Blender's knot vector for a NURBS spline (curve.cc calcknots): pnts + order knots, pnts + 2 order - 1 cyclic."""
+    repeat_inner = order - 1 if bezier else 1
+    head = (order - (1 if cyclic else 0)) if endpoint else (min(2, repeat_inner) if bezier else 1)
+    tail = 2 * order - 1 if cyclic else (order if endpoint else 0)
+    count = pnts + order + (order - 1 if cyclic else 0)
+    knots = [0.0] * count
+    r, cur = head, 0.0
+    offset = 1 if (endpoint and cyclic) else 0
+    if offset:
+        knots[0] = cur
+        cur += 1.0
+    for i in range(offset, count - tail):
+        knots[i] = cur
+        r -= 1
+        if r == 0:
+            cur += 1.0
+            r = repeat_inner
+    start = count - tail
+    for i in range(tail):
+        knots[start + i] = cur + (knots[i] - knots[0])
+    return knots
+
+
+def _nurbs_basis(knots, order, n, u):
+    """The non-zero basis functions at u: (first index, [N_first .. N_first+order-1])."""
+    p = order - 1
+    lo, hi = knots[p], knots[n]
+    u = min(max(u, lo), hi)
+    s = p
+    while s < n - 1 and not (knots[s] <= u < knots[s + 1]):
+        s += 1
+    while s > p and knots[s] == knots[s + 1]:          # u at the range's end: the last span with length
+        s -= 1
+    left, right = [0.0] * order, [0.0] * order
+    nb = [1.0] + [0.0] * p
+    for j in range(1, order):
+        left[j] = u - knots[s + 1 - j]
+        right[j] = knots[s + j] - u
+        saved = 0.0
+        for r in range(j):
+            den = right[r + 1] + left[j - r]
+            tmp = nb[r] / den if den != 0.0 else 0.0
+            nb[r] = saved + right[r + 1] * tmp
+            saved = left[j - r] * tmp
+        nb[j] = saved
+    return s - p, nb
+
+
+def _nurbs_eval(rows, order, cyclic, endpoint, bezier, res=None, *, check_count=None):
+    """Samples of a NURBS spline from its points rows [(x, y, z, w, radius, tilt)]: [(u, (x, y, z), radius, tilt)],
+    `res` a knot span, the end included (for a cyclic spline, the start repeated). The order is read at most the point
+    count, as Blender's order setter clamps it; fewer than 2 points give nothing."""
+    pnts = len(rows)
+    order = max(2, min(order, pnts))
+    if pnts < 2:
+        return []
+    ext = list(rows) + (list(rows[:order - 1]) if cyclic else [])
+    n = len(ext)
+    knots = _nurbs_knots(pnts, order, cyclic, endpoint, bezier)
+    lo, hi = knots[order - 1], knots[n]
+    if hi <= lo:
+        return []
+    if check_count is not None:
+        # Blender samples uniformly across the whole knot range. A cyclic mesh omits the duplicate endpoint.
+        # A fixed grid per span missed valid points by 0.00611 on CH112's weighted quadratic.
+        if check_count < 2:
+            return []
+        intervals = check_count if cyclic else check_count - 1
+        us = [lo + (hi - lo) * j / intervals for j in range(check_count)]
+    else:
+        spans = sorted({k for k in knots if lo <= k <= hi})
+        us = []
+        for a, b in zip(spans, spans[1:]):
+            us.extend(a + (b - a) * j / float(res) for j in range(res))
+        us.append(hi)
+    out = []
+    for u in us:
+        first, nb = _nurbs_basis(knots, order, n, u)
+        acc, wsum, rad, tilt = [0.0, 0.0, 0.0], 0.0, 0.0, 0.0
+        for j, b in enumerate(nb):
+            x, y, z, w, ra, ti = ext[first + j]
+            bw = b * w
+            acc[0] += x * bw
+            acc[1] += y * bw
+            acc[2] += z * bw
+            wsum += bw
+            rad += b * ra
+            tilt += b * ti
+        if wsum <= 0.0:
+            continue
+        out.append((u, (acc[0] / wsum, acc[1] / wsum, acc[2] / wsum), rad, tilt))
+    return out
+
+
+def _nurbs_rows(sp):
+    return [(p.co[0], p.co[1], p.co[2], p.co[3] if len(p.co) > 3 else 1.0, float(p.radius), float(p.tilt))
+            for p in sp.points]
+
+
+def _nurbs_local(sp, res=None, *, check_count=None):
+    return _nurbs_eval(_nurbs_rows(sp), int(sp.order_u), bool(sp.use_cyclic_u), bool(sp.use_endpoint_u),
+                       bool(sp.use_bezier_u), res, check_count=check_count)
+
+
+def _nurbs_world(sp, mw, res):
+    """[(world point, radius, tilt)] of a NURBS spline, `res` a knot span - _dense_world's rows."""
+    return [(mw @ Vector(p), r, t) for _u, p, r, t in _nurbs_local(sp, res)]
+
+
+def _nurbs_compare(blender_pts, ours, size):
+    """The largest distance from a point Blender evaluated to our sampled curve: (distance, within)."""
+    if not ours:
+        return math.inf, False
+    try:
+        from mathutils.kdtree import KDTree        # noqa: PLC0415 - the offline stub has no submodules
+        tree = KDTree(len(ours))
+        for k, p in enumerate(ours):
+            tree.insert(p, k)
+        tree.balance()
+
+        def near(q):
+            return tree.find(q)[2]
+    except ImportError:
+        def near(q):
+            return min(math.dist(q, p) for p in ours)
+    worst = max((near(q) for q in blender_pts), default=0.0)
+    return worst, worst <= max(_NURBS_TOL * size, 1e-7)
+
+
+def _nurbs_verified(obj, idx, op, tail):
+    """Check the evaluator against Blender on each chosen NURBS spline: a copy of the spline alone, no bevel or extrude,
+    in a scratch object that is removed again. A spline it cannot match is refused by name."""
+    nurbs = [i for i in idx if obj.data.splines[i].type == "NURBS"]
+    if not nurbs:
+        return {}
+    dg_coll = bpy.context.scene.collection
+    rows, bad = {}, []
+    for i in nurbs:
+        sp = obj.data.splines[i]
+        cu = obj.data.copy()
+        tmp = None
+        try:
+            for k in range(len(cu.splines) - 1, -1, -1):
+                if k != i:
+                    cu.splines.remove(cu.splines[k])
+            for attr, val in (("bevel_depth", 0.0), ("extrude", 0.0), ("offset", 1.0), ("bevel_object", None),
+                              ("taper_object", None)):
+                if hasattr(cu, attr):
+                    setattr(cu, attr, val)
+            cu.splines[0].resolution_u = _NURBS_CHECK_RES
+            tmp = bpy.data.objects.new("_mif_nurbs_check", cu)
+            dg_coll.objects.link(tmp)
+            bpy.context.view_layer.update()
+            ev = tmp.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            me = ev.to_mesh()
+            try:
+                theirs = [tuple(v.co) for v in me.vertices]
+            finally:
+                ev.to_mesh_clear()
+        finally:
+            if tmp is not None:
+                remove_objects([tmp])
+            bpy.data.curves.remove(cu)
+        pts = [p[:3] for p in _nurbs_rows(sp)]
+        size = max((math.dist(a, b) for a in pts for b in pts), default=0.0) or 1.0
+        ours = [p for _u, p, _r, _t in _nurbs_local(sp, check_count=len(theirs))]
+        dev, ok = _nurbs_compare(theirs, ours, size)
+        rows[i] = {"spline": i, "checkedPoints": len(theirs), "maxDeviation": round(dev, 9)}
+        if not theirs or not ok:
+            bad.append((i, dev, len(theirs)))
+    if bad:
+        raise MifOpError("%s reads NURBS spline(s) through its own evaluator, checked against Blender's, and they "
+                         "disagree on %s - the shape is not read rather than read wrong. Convert them with "
+                         "edit_curve_splines splineType BEZIER or POLY first. %s"
+                         % (op, ", ".join("spline %d (%s)" % (i, "Blender drew no points" if not n else
+                                                              "%.3g apart" % d) for i, d, n in bad), tail))
+    return rows
+
+
+def _circum_radius(p0, p1, p2):
+    """The radius of the circle through three points; inf when they are in line."""
+    a, b, c = p1 - p0, p2 - p1, p2 - p0
+    cr = a.cross(b).length
+    if cr < 1e-15:
+        return math.inf
+    return a.length * b.length * c.length / (2.0 * cr)
+
+
+def _nurbs_bends(sp, mw, res, tube, scale_max, given, mpu, corner):
+    """bend_check's reading of a NURBS spline: the radius through each three neighbouring samples (`res` a knot span,
+    world space), and for an order-2 spline - its control polygon - the corners at its points.
+    Returns (samples, best (radius, at) or None, under [(radius, at)], corners)."""
+    samples = [(u, mw @ Vector(p), r) for u, p, r, _t in _nurbs_local(sp, res)]
+    best, under = None, []
+    for k in range(1, len(samples) - 1):
+        u, p, r = samples[k]
+        radius = _circum_radius(samples[k - 1][1], p, samples[k + 1][1])
+        lim = given / mpu if given is not None else (tube * r * scale_max if tube is not None else None)
+        at = {"u": round(u, 4), "sample": k, "world": rnd(p, 6),
+              "radiusM": round(radius * mpu, 6) if math.isfinite(radius) else None}
+        if best is None or radius < best[0]:
+            best = (radius, at)
+        if lim is not None and radius < lim:
+            under.append((radius, dict(at, limitM=round(lim * mpu, 6))))
+    corners = []
+    if int(sp.order_u) == 2:
+        pts = [mw @ Vector(q.co[:3]) for q in sp.points]
+        n = len(pts)
+        for k in range(n):
+            if not sp.use_cyclic_u and k in (0, n - 1):
+                continue
+            a_in, a_out = pts[k] - pts[k - 1], pts[(k + 1) % n] - pts[k]
+            if a_in.length < 1e-9 or a_out.length < 1e-9:
+                continue
+            ang = math.degrees(a_in.angle(a_out))
+            if ang > corner:
+                corners.append({"point": k, "turnDeg": round(ang, 3), "world": rnd(pts[k], 6)})
+    return max(0, len(samples) - 2), best, under, corners
 
 
 def _cubic(p0, p1, p2, p3, t):
@@ -515,7 +751,10 @@ def _bez_segments(sp, mw):
 
 def _dense_world(sp, mw, res):
     """The spline's evaluated shape in world space as [(point, radius, tilt)], `res` steps a Bezier segment; a POLY
-    spline is its own points. The closing segment is included for a cyclic spline (the first point repeated last)."""
+    spline is its own points; a NURBS one is `res` samples a knot span through _nurbs_world. The closing segment is
+    included for a cyclic spline (the first point repeated last)."""
+    if sp.type == "NURBS":
+        return _nurbs_world(sp, mw, res)
     if sp.type == "POLY":
         rows = [(mw @ Vector(p.co[:3]), float(p.radius), float(p.tilt)) for p in sp.points]
         if sp.use_cyclic_u and len(rows) > 1:
@@ -949,7 +1188,8 @@ def op_curve_resample(params):
 
     params:
       object (str)        required, a CURVE object in object mode, without shape keys
-      splines [int]       the splines (default every one); NURBS ones are refused
+      splines [int]       the splines (default every one); a NURBS one is read through the evaluator checked against
+                          Blender's (nurbsChecked), `resolution` samples a knot span
       count (int)         2-10000 points a spline (a cyclic spline's points go round it), or
       spacing (m)         the distance along the curve between points; the count is the nearest that fits it evenly
       splineType (str)    POLY (default) or BEZIER (AUTO handles through the new points)
@@ -962,7 +1202,6 @@ def op_curve_resample(params):
     tail = _CHANGED
     obj = _writable_curve(take(params, "object", "name", required=True, kind=str), tail, "resample")
     idx = _indices(params.get("splines"), "splines", len(obj.data.splines), "spline", tail)
-    _no_nurbs(obj, idx, "curve_resample", tail)
     has_c, has_s = params.get("count") is not None, params.get("spacing") is not None
     if has_c == has_s:
         raise MifOpError("give count or spacing (one of them). %s" % tail)
@@ -980,6 +1219,7 @@ def op_curve_resample(params):
         raise MifOpError("resolution is 1-1024, not %d. %s" % (res, tail))
     mw, inv = _inverse(obj, tail)
     mpu = _mpu()
+    checked = _nurbs_verified(obj, idx, "curve_resample", tail)
     plans = []
     for i in idx:
         sp = obj.data.splines[i]
@@ -1003,7 +1243,7 @@ def op_curve_resample(params):
         step = total / (n if cyc else n - 1)
         plans.append((i, [_at_arc(rows, acc, step * k) for k in range(n)], step, cyc))
     before_pts = [_point_count(obj, i) for i in idx]
-    len_before = _lengths(obj, idx)
+    len_before = _lengths(obj, idx, nurbs=True)
     snaps = [_snap_spline(sp) for sp in obj.data.splines]
     gaps = {}
     for i, world_rows, step, cyc in plans:
@@ -1027,6 +1267,7 @@ def op_curve_resample(params):
                      "chordMinM": round(lo * mpu, 6), "chordMaxM": round(hi * mpu, 6),
                      "lengthBeforeM": len_before[k], "lengthAfterM": len_after[k]})
     return {"object": obj.name, "splineType": stype, "resolution": res, "splines": rows,
+            "nurbsChecked": list(checked.values()) or None,
             "lengthResolution": _MEASURE_RES,
             "note": ("a POLY resample is the curve's chords between the new points, so its length is a little shorter "
                      "on a bend" if stype == "POLY" else "AUTO handles through the new points; Blender places them")}
@@ -1136,7 +1377,8 @@ def op_curve_fit_bezier(params):
 
     params:
       object (str)          required, a CURVE object in object mode, without shape keys
-      splines [int]         the splines (default every one); NURBS ones are refused
+      splines [int]         the splines (default every one); a NURBS one is read through the evaluator checked against
+                            Blender's (nurbsChecked), `resolution` samples a knot span
       tolerance (m)         how far the fitted curve may stray from the input points (default 0.01, a design choice;
                             1e-6 or more)
       cornerAngle (deg)     an input point where the path turns more than this stays a corner with FREE handles
@@ -1151,7 +1393,6 @@ def op_curve_fit_bezier(params):
     tail = _CHANGED
     obj = _writable_curve(take(params, "object", "name", required=True, kind=str), tail, "fit")
     idx = _indices(params.get("splines"), "splines", len(obj.data.splines), "spline", tail)
-    _no_nurbs(obj, idx, "curve_fit_bezier", tail)
     tol_m = take_float(params, "tolerance", default=0.01)
     if not tol_m >= 1e-6:
         raise MifOpError("tolerance is 1e-6 metres or more, not %s. %s" % (tol_m, tail))
@@ -1165,6 +1406,7 @@ def op_curve_fit_bezier(params):
     mw, inv = _inverse(obj, tail)
     mpu = _mpu()
     tol = tol_m / mpu
+    checked = _nurbs_verified(obj, idx, "curve_fit_bezier", tail)
     plans = []
     for i in idx:
         sp = obj.data.splines[i]
@@ -1209,7 +1451,7 @@ def op_curve_fit_bezier(params):
         acc = _arc(keep)
         plans.append((i, segs, corner_pts, cyc, dev, keep, acc))
     before_pts = [_point_count(obj, i) for i in idx]
-    len_before = _lengths(obj, idx)
+    len_before = _lengths(obj, idx, nurbs=True)
     snaps = [_snap_spline(sp) for sp in obj.data.splines]
     out_rows = []
     for i, segs, corner_pts, cyc, dev, keep, acc in plans:
@@ -1247,7 +1489,8 @@ def op_curve_fit_bezier(params):
                      "type": obj.data.splines[i].type})
     return {"object": obj.name, "toleranceM": tol_m, "cornerAngle": corner, "inputResolution": res, "splines": rows,
             "lengthResolution": _MEASURE_RES,
-            "deviationSource": "each input point to the fitted curve sampled at 64 steps a segment"}
+            "deviationSource": "each input point to the fitted curve sampled at 64 steps a segment",
+            "nurbsChecked": list(checked.values()) or None}
 
 
 # ----------------------------------------------------------------------------------------------- curve_bend_check
@@ -1261,7 +1504,8 @@ def op_curve_bend_check(params):
 
     params:
       object (str)          required, a CURVE object
-      splines [int]         the splines (default every one); NURBS ones are refused
+      splines [int]         the splines (default every one); a NURBS one is read through the evaluator checked against
+                            Blender's (nurbsChecked), `resolution` samples a knot span
       minRadius (m)         the tightest bend allowed (a cable's or pipe's bend radius). Default: the tube's radius
                             where the curve has a round bevel (bevel_depth x the larger point radius of the segment x
                             the world scale) - a bend tighter than that folds the bevel inside out; none, and no limit
@@ -1279,7 +1523,6 @@ def op_curve_bend_check(params):
     obj = _curve_object(take(params, "object", "name", required=True, kind=str), tail)
     cu = obj.data
     idx = _indices(params.get("splines"), "splines", len(cu.splines), "spline", tail)
-    _no_nurbs(obj, idx, "curve_bend_check", tail)
     given = take_float(params, "minRadius")
     if given is not None and not given > 0:
         raise MifOpError("minRadius is above 0 metres. %s" % tail)
@@ -1292,6 +1535,7 @@ def op_curve_bend_check(params):
     limit = take_int(params, "listLimit", default=20)
     if not 1 <= limit <= 10000:
         raise MifOpError("listLimit is 1-10000, not %d. %s" % (limit, tail))
+    checked = _nurbs_verified(obj, idx, "curve_bend_check", tail)
     bpy.context.view_layer.update()
     mw = obj.matrix_world.copy()
     mpu = _mpu()
@@ -1344,6 +1588,8 @@ def op_curve_bend_check(params):
                 ang = math.degrees(a_in.angle(a_out))
                 if ang > corner:
                     corners.append({"point": k, "turnDeg": round(ang, 3), "world": rnd(mw @ bp.co, 6)})
+        elif sp.type == "NURBS":
+            n_samples, best, under, corners = _nurbs_bends(sp, mw, res, tube, scale_max, given, mpu, corner)
         else:
             pts = [mw @ Vector(p.co[:3]) for p in sp.points]
             n = len(pts)
@@ -1366,6 +1612,8 @@ def op_curve_bend_check(params):
                      "cornerCount": len(corners), "pass": ok})
     out = {"object": obj.name, "resolution": res, "cornerAngle": corner, "limitSource": source,
            "minRadiusM": given, "splines": rows, "pass": all_pass, "metresPerUnit": mpu}
+    if checked:
+        out["nurbsChecked"] = list(checked.values())
     if source is None:
         out["note"] = ("no minRadius and no round bevel, so nothing was judged against a limit - the radii and corners "
                        "are measured")

@@ -817,7 +817,7 @@ RecordLock = _RecordLock    # public: the coverage record (domain_release) holds
 PENDING_SECONDS = 60.0  # a launch's provisional record holds this long, or until its Studio pid is found
 
 
-def launch(exe, place, settle=8.0, port=None, hidden=False):
+def launch(exe, place, settle=8.0, port=None, hidden=False, copy_source=None):
     """Start Studio on place and record every Studio process that started after the call (Studio may hand off to a
     second process; the record holds what the table shows). A provisional record is written BEFORE the spawn, so from
     the first instant every lane's play-probe cleanup knows a Studio is starting here and leaves it alone. hidden: on
@@ -862,7 +862,8 @@ def launch(exe, place, settle=8.0, port=None, hidden=False):
         time.sleep(0.25)
     unread -= {p for p, _s in found} | set(skipped)
     rows = [{"pid": pid, "start": start, "spawnedPid": getattr(proc, "pid", None), "exe": exe, "args": args[1:],
-             "place": place, "port": port, "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "hidden": bool(hidden)}
+             "place": place, "copySource": copy_source, "port": port, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+             "hidden": bool(hidden)}
             for pid, start in found]
     try:
         with _RecordLock():
@@ -934,7 +935,7 @@ def confirm_pid(candidates, place):
     return None, None, checks
 
 
-def adopt(pid, start, exe, args, place, port):
+def adopt(pid, start, exe, args, place, port, copy_source=None):
     """Record a Studio found after launch()'s settle window (its provisional record would expire): rbx_close and every
     lane's play-probe cleanup then know it as launched. Never records a pid twice."""
     with _RecordLock():
@@ -942,7 +943,8 @@ def adopt(pid, start, exe, args, place, port):
         if any(r.get("pid") == pid for r in rows):
             return False
         rows.append({"pid": pid, "start": start, "spawnedPid": None, "exe": exe, "args": args, "place": place,
-                     "port": int(port), "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "adopted": True})
+                     "copySource": copy_source, "port": int(port), "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                     "adopted": True})
         _write_records(rows)
     return True
 

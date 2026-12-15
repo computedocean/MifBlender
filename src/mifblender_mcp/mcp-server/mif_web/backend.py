@@ -22,6 +22,10 @@ if os.path.dirname(HERE) not in sys.path:
 
 from mif_web import relay as R        # noqa: E402
 from mif_roblox import daemon as _D   # noqa: E402 - PortInUse, listener_pid, process_image
+try:
+    import mif_connector as _MC        # beside this package: where the connector is when this package lacks it
+except ImportError:                         # pragma: no cover - only a stripped copy
+    _MC = None
 
 BRIDGE_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "web-bridge"))
 CALL_TIMEOUT = float(os.environ.get("MIF_WEB_TIMEOUT", "60"))
@@ -122,6 +126,10 @@ def status(program):
                editorState="ready" if host.get("connected") else "noPlugin")
     if not host.get("connected"):
         out["toConnect"] = R.PROGRAMS[program]["start"]
+        gone = _MC.missing(R.PROGRAMS[program].get("title") or program, os.path.join(BRIDGE_DIR, program)) if _MC else None
+        if gone:   # no connector in this package: say where it is, not a folder it lacks
+            out["toConnect"] = gone["error"]
+            out["connectorMissing"] = gone["connectorMissing"]
     note = R.port_note(program)
     if note:
         out["portNote"] = note
@@ -139,6 +147,10 @@ def _clean(params, row=None):
 def call(program, endpoint, _timeout=None, **params):
     """Send one endpoint call to the program's host through its relay and return the host's answer, with requestId.
     Never raises."""
+    gone = (_MC.missing((R.PROGRAMS.get(program) or {}).get("title") or program, os.path.join(BRIDGE_DIR, program))
+            if _MC else None)
+    if gone:   # the Unreal packages carry no connector (mif_connector)
+        return gone
     rows = TABLES.get(program) or {}
     builtin = endpoint in ("describe_endpoint", "self_audit", "request_status", "ping")
     if not builtin and endpoint not in rows:

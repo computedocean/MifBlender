@@ -34,7 +34,7 @@ _INTERMEDIATE = frozenset((
     "export_uv_layout",
     "mixdown_audio", "extract_audio", "render_still", "render_viewport", "compose_atlas", "preview_garment",
     "bake_texture", "bake_texture_set", "bake_vertex_animation", "bake_hidden_face_map", "build_lod_chain",
-    "uefn_check"))
+    "uefn_check", "reference_sheet", "clay_gate_sheet"))
 _SOURCE = frozenset(("save_file", "save_image", "set_asset_library", "create_udim_image", "material_from_maps"))
 
 _PENDING = []

@@ -15,7 +15,8 @@ import math
 
 import bpy
 
-from .ops_common import (MifOpError, file_before, finite_floats, finite_int, get_object, reject_unknown,
+from .ops_common import (MifOpError, abs_output_path, check_output_path, file_before, finite_floats, finite_int,
+                         assign_id_name, get_object, move_modifier_first, reject_unknown,
                          remove_objects, replaced_fields, require_editable, shared_data_note, take, take_bool,
                          take_float, take_int)
 
@@ -66,7 +67,8 @@ def _vgroup_weights(obj, name, tail):
 
 # --------------------------------------------------------------------------------------------- set_custom_normals
 
-_CN_KEYS = ("object", "source", "proxy", "center", "direction", "vertexGroup", "mix", "live", "keepProxy")
+_CN_KEYS = ("object", "source", "proxy", "center", "direction", "vertexGroup", "mix", "live", "keepProxy",
+            "objects", "tolerance")
 _CN_BUILD_KEYS = {"smoothIterations", "smoothFactor", "weightGroup", "flattenToward", "name"}
 
 
@@ -159,7 +161,182 @@ def _cn_build_proxy(obj, spec, tail):
     prox.hide_render = True
     prox.hide_set(True)
     return prox, reply
-_CN_SOURCES = ("PROXY", "SPHERE", "DIRECTION", "FROM_FACES", "SMOOTH", "CLEAR")
+
+
+_CN_SOURCES = ("PROXY", "SPHERE", "DIRECTION", "FROM_FACES", "SMOOTH", "CLEAR", "WELDED")
+_WELD_TOL = 1e-4
+
+
+# WELDED (2026-12-11, FOUND 2026-12-06): a body split into hide-group meshes (torso, sleeves, neck) shares its border
+# points by position, and each mesh shaded smooth on its own breaks the shading along every join. PROXY from a voxel
+# remesh of a joined copy drew a light/dark line along a 28 degree join (the nearest point on the voxel shell flips
+# sides at the crease); PROXY from an exact welded copy picked up faces hidden under the other mesh. WELDED reads the
+# listed meshes' own faces only: points within tolerance of each other (world space) are one point, its normal the
+# corner-angle-weighted mean of every face that meets there, whichever mesh it belongs to - Blender's own smooth
+# vertex normal, taken across the join - written to each mesh in its own object space.
+def _xf(m, p):
+    """World position of object-space p under a 4x4 matrix (Blender's Matrix, or rows of four numbers)."""
+    return tuple(m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3] for r in range(3))
+
+
+def _sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _weld_clusters(points, tol):
+    """Cluster ids for world points: two points within tol of each other share one (chained through neighbours).
+    Grid cells of size tol and the 27 around each, so the cost stays near linear."""
+    parent = list(range(len(points)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    cells = {}
+    tol2 = tol * tol
+    for i, p in enumerate(points):
+        key = (int(math.floor(p[0] / tol)), int(math.floor(p[1] / tol)), int(math.floor(p[2] / tol)))
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for j in cells.get((key[0] + dx, key[1] + dy, key[2] + dz), ()):
+                        q = points[j]
+                        if (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2 <= tol2:
+                            a, b = find(i), find(j)
+                            if a != b:
+                                parent[a] = b
+        cells.setdefault(key, []).append(i)
+    return [find(i) for i in range(len(points))]
+
+
+def _welded_targets(objs, tol):
+    """Per object, one world-space target normal per corner (None where the point's faces cancel), and the welding
+    counts: points shared by two meshes or more, and the vertices that sit on them."""
+    points, owner, sums, corner_point = [], [], None, []
+    base = []
+    for k, ob in enumerate(objs):
+        base.append(len(points))
+        mw = ob.matrix_world
+        for v in ob.data.vertices:
+            points.append(_xf(mw, v.co))
+            owner.append(k)
+    cl = _weld_clusters(points, tol)
+    sums = {}
+    for k, ob in enumerate(objs):
+        me, off = ob.data, base[k]
+        loops_v = [lp.vertex_index for lp in me.loops]
+        cp = [None] * len(me.loops)
+        for poly in me.polygons:
+            ids = [loops_v[li] for li in range(poly.loop_start, poly.loop_start + poly.loop_total)]
+            pts = [points[off + i] for i in ids]
+            n = len(pts)
+            nx = ny = nz = 0.0                                  # Newell's normal: right for any n-gon
+            for a in range(n):
+                p, q = pts[a], pts[(a + 1) % n]
+                nx += (p[1] - q[1]) * (p[2] + q[2])
+                ny += (p[2] - q[2]) * (p[0] + q[0])
+                nz += (p[0] - q[0]) * (p[1] + q[1])
+            fn = _norm((nx, ny, nz))
+            for a, li in enumerate(range(poly.loop_start, poly.loop_start + poly.loop_total)):
+                c = cl[off + ids[a]]
+                cp[li] = c
+                if fn is None:
+                    continue
+                e1 = _norm(_sub(pts[(a + 1) % n], pts[a]))
+                e2 = _norm(_sub(pts[a - 1], pts[a]))
+                ang = 0.0 if e1 is None or e2 is None else math.acos(
+                    max(-1.0, min(1.0, e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2])))
+                s = sums.setdefault(c, [0.0, 0.0, 0.0])
+                s[0] += fn[0] * ang
+                s[1] += fn[1] * ang
+                s[2] += fn[2] * ang
+        corner_point.append(cp)
+    meshes_at = {}
+    for i, c in enumerate(cl):
+        meshes_at.setdefault(c, set()).add(owner[i])
+    shared = {c for c, ks in meshes_at.items() if len(ks) > 1}
+    per_obj_shared = [0] * len(objs)
+    for i, c in enumerate(cl):
+        if c in shared:
+            per_obj_shared[owner[i]] += 1
+    unit = {c: _norm(s) for c, s in sums.items()}
+    targets = [[unit.get(c) if c is not None else None for c in cp] for cp in corner_point]
+    return targets, len(shared), per_obj_shared
+
+
+def _cn_welded(obj, params, mix, tail):
+    """source WELDED: object and objects, one averaged normal per shared point across all of them. Every check runs
+    before the first write."""
+    raw = params.get("objects")
+    if not isinstance(raw, (list, tuple)) or not raw or not all(isinstance(n, str) for n in raw):
+        raise MifOpError("WELDED reads objects: the other meshes' names (a list), whose border points meet "
+                         "'%s''s. %s" % (obj.name, tail))
+    if params.get("vertexGroup") is not None:
+        raise MifOpError("vertexGroup is not read by WELDED - it writes every listed mesh; mix sets how far. %s" % tail)
+    tol = take_float(params, "tolerance", default=_WELD_TOL)
+    if not 0.0 < tol <= 0.1:
+        raise MifOpError("tolerance is above 0 up to 0.1 (metres, world space), got %g. %s" % (tol, tail))
+    objs, seen_data = [obj], {obj.data.name: obj.name}
+    for name in raw:
+        ob = get_object(name, want_mesh=True)
+        if ob in objs:
+            raise MifOpError("'%s' is listed twice (object is one of the welded meshes too). %s" % (ob.name, tail))
+        require_editable(ob, "changed")
+        if not ob.data.polygons:
+            raise MifOpError("'%s' has no faces - nothing to shade. %s" % (ob.name, tail))
+        if ob.data.name in seen_data:
+            raise MifOpError("'%s' shares its mesh '%s' with '%s' - one mesh holds one set of normals. %s"
+                             % (ob.name, ob.data.name, seen_data[ob.data.name], tail))
+        seen_data[ob.data.name] = ob.name
+        objs.append(ob)
+    targets, shared, per_obj_shared = _welded_targets(objs, tol)
+    if shared == 0:
+        raise MifOpError("no point of the %d meshes lies within %g m of a point on another of them - nothing is "
+                         "welded (raise tolerance, or the meshes do not meet). %s" % (len(objs), tol, tail))
+    rows = []
+    for k, ob in enumerate(objs):
+        me = ob.data
+        auto = False
+        if "use_auto_smooth" in me.bl_rna.properties and not me.use_auto_smooth:
+            me.use_auto_smooth = True
+            auto = True
+        before = _corner_normals(me)
+        m3 = ob.matrix_world
+        out_n = []
+        for i, cur in enumerate(before):
+            t = targets[k][i]
+            if t is None:
+                out_n.append(cur)
+                continue
+            # world normal -> object normal is the transpose of the 3x3 (the inverse-transpose's inverse)
+            o = _norm(tuple(m3[0][c] * t[0] + m3[1][c] * t[1] + m3[2][c] * t[2] for c in range(3)))
+            if o is None:
+                out_n.append(cur)
+                continue
+            out_n.append(_norm(tuple(cur[c] * (1.0 - mix) + o[c] * mix for c in range(3))) or cur)
+        me.normals_split_custom_set(out_n)
+        me.update()
+        after = _corner_normals(me)
+        moved = [_angle_deg(a, b) for a, b in zip(before, after)]
+        err = [_angle_deg(a, b) for a, b in zip(out_n, after)]
+        rows.append({"object": ob.name, "corners": len(after), "sharedVertices": per_obj_shared[k],
+                     "cornersChanged": sum(1 for m in moved if m > 0.01),
+                     "angleMovedDeg": {"min": round(min(moved), 4), "mean": round(sum(moved) / len(moved), 4),
+                                       "max": round(max(moved), 4)},
+                     "readBackErrorDeg": round(max(err), 4), "autoSmoothSet": auto})
+    out = {"object": obj.name, "source": "WELDED", "mix": mix, "tolerance": tol, "meshes": len(objs),
+           "sharedPoints": shared, "objects": rows}
+    worst = max(r["readBackErrorDeg"] for r in rows)
+    if worst > 1.0:
+        out["warning"] = ("the normals read back differ from the ones written by up to %.2f degrees - Blender keeps "
+                          "custom normals per smooth fan, so a sharp edge in one mesh still splits its corners" % worst)
+    return out
 
 
 def op_set_custom_normals(params):
@@ -171,7 +348,12 @@ def op_set_custom_normals(params):
       source (str)          PROXY (the nearest point of another mesh's smooth surface - a hemisphere over a canopy, a
                             smooth proxy round a hard-surface part) | SPHERE (away from center) | DIRECTION (one vector)
                             | FROM_FACES (each corner its face's normal - flat) | SMOOTH (each corner its vertex's
-                            normal, averaged across sharp edges) | CLEAR (remove custom normals)
+                            normal, averaged across sharp edges) | CLEAR (remove custom normals) | WELDED (object
+                            and objects: points within tolerance of each other across the meshes are one point, its
+                            normal the corner-angle-weighted mean of every face of every listed mesh that meets there,
+                            written to each mesh - one smooth shade across a body split into separate meshes)
+      objects (list)        WELDED: the other meshes, by name
+      tolerance (float)     WELDED: world-space distance that makes two points one, metres (default 0.0001)
       proxy (str | dict)    PROXY: the mesh read, or {build: {smoothIterations (30), smoothFactor (0.5), weightGroup,
                             flattenToward NONE | PLANE_FROM_RING, name}} to make one (2026-12-02): a hidden copy of
                             the object, its weightGroup's well (weight above 0.25) pulled up to the plane fitted to the
@@ -189,6 +371,8 @@ def op_set_custom_normals(params):
     have no such switch). FBX carries custom normals; Unreal's importer reads them with Normal Import Method Import
     Normals.
     Reply: corners, corners changed, the angle moved (min / mean / max degrees); proxyBuilt when one was made.
+    WELDED replies sharedPoints (points met by two meshes or more) and one row per mesh: corners, sharedVertices,
+    cornersChanged, angleMovedDeg, readBackErrorDeg; a tolerance that welds nothing is refused.
     Normals change shading only: a dent seen at an angle or in silhouette needs geometry (bl_fill_eye_well).
     """
     reject_unknown(params, _CN_KEYS, "set_custom_normals")
@@ -202,7 +386,7 @@ def op_set_custom_normals(params):
     if src not in _CN_SOURCES:
         raise MifOpError("source must be one of %s, got %r. %s" % (", ".join(_CN_SOURCES), params.get("source"), tail))
     for key, owner in (("proxy", "PROXY"), ("center", "SPHERE"), ("direction", "DIRECTION"), ("live", "PROXY"),
-                       ("keepProxy", "PROXY")):
+                       ("keepProxy", "PROXY"), ("objects", "WELDED"), ("tolerance", "WELDED")):
         if params.get(key) is not None and src != owner:
             raise MifOpError("%s is %s's; this is %s. %s" % (key, owner, src, tail))
     built = None
@@ -217,6 +401,8 @@ def op_set_custom_normals(params):
     mix = take_float(params, "mix", default=1.0)
     if not 0.0 <= mix <= 1.0:
         raise MifOpError("mix is 0-1, got %g. %s" % (mix, tail))
+    if src == "WELDED":
+        return _cn_welded(obj, params, mix, tail)
     weights = _vgroup_weights(obj, take(params, "vertexGroup", default=None, kind=str), tail)
     # every caller value is read and checked here, BEFORE a built proxy exists, so a refusal below cannot leave one
     keep_proxy = take_bool(params, "keepProxy", default=False)
@@ -435,9 +621,44 @@ def _flag_counts(mesh):
     return out
 
 
-def _native_attribute_transfer(src, tgt, name, tail):
+_DISCRETE_ATTR = ("INT", "BOOLEAN", "INT8", "STRING", "INT32_2D", "INT16_2D")
+
+
+def element_factors(domain, vweights, mix, mesh):
+    """Per target element of `domain`, mix x the vertex group's weight carried to that domain (POINT its vertex, CORNER
+    its vertex, EDGE the mean of its two, FACE the mean of its corners' vertices); mix alone with no group."""
+    if vweights is None:
+        n = {"POINT": len(mesh.vertices), "EDGE": len(mesh.edges), "FACE": len(mesh.polygons)}.get(domain, len(mesh.loops))
+        return [mix] * n
+    if domain == "POINT":
+        return [mix * w for w in vweights]
+    if domain == "EDGE":
+        return [mix * 0.5 * (vweights[e.vertices[0]] + vweights[e.vertices[1]]) for e in mesh.edges]
+    if domain == "FACE":
+        return [mix * sum(vweights[i] for i in p.vertices) / max(1, len(p.vertices)) for p in mesh.polygons]
+    return [mix * vweights[lp.vertex_index] for lp in mesh.loops]
+
+
+def mixed_value(old, new, f, discrete):
+    """The value an element takes at factor f: a continuous value blends old->new; a discrete one (int, bool, string,
+    a face set) cannot blend, so it takes the source's where f is over one half and keeps its own otherwise."""
+    if f >= 1.0:
+        return new
+    if discrete:
+        return new if f > 0.5 else old
+    if hasattr(new, "__len__") and not isinstance(new, str):
+        return tuple(a * (1.0 - f) + b * f for a, b in zip(old, new))
+    return old * (1.0 - f) + new * f
+
+
+def _native_attribute_transfer(src, tgt, name, tail, mix=1.0, vweights=None):
     """Copy one generic attribute by the nearest source element in world space (POINT: vertex, FACE: face center,
-    EDGE: edge middle, CORNER: the nearest corner of the nearest face). Returns (created, elements, maxDistance)."""
+    EDGE: edge middle, CORNER: the nearest corner of the nearest face). Returns (created, elements, maxDistance).
+
+    MIX AND THE VERTEX GROUP HOLD HERE TOO (2026-12-11, audit): this path wrote every target element at full strength,
+    while the Data Transfer route (UV, color, flags) honoured both and the reply echoed mix. Each element now takes
+    element_factors' share: blended for a continuous type, the source's above one half for a discrete one; an element
+    at factor 0 is left as it was. elements counts those written."""
     from mathutils.kdtree import KDTree                         # noqa: PLC0415
     sm, tm = src.data, tgt.data
     sa = sm.attributes.get(name)
@@ -469,17 +690,28 @@ def _native_attribute_transfer(src, tgt, name, tail):
         raise MifOpError("target '%s' has '%s' as %s %s and the source as %s %s - convert one with set_mesh_attribute "
                          "first. %s" % (tgt.name, name, ta.domain, ta.data_type, sa.domain, sa.data_type, tail))
     if created:
-        ta = tm.attributes.new(name, sa.data_type, sa.domain)
+        ta = _new_named_attribute(tm, name, sa.data_type, sa.domain)
     field = _ATTR_FIELD.get(sa.data_type, "value")
     vals = [getattr(d, field) for d in sa.data]
     tp = points(tm, tmw, sa.domain)
+    factors = element_factors(sa.domain, vweights, mix, tm)
+    discrete = sa.data_type in _DISCRETE_ATTR
     worst = 0.0
+    written = 0
     for i, p in enumerate(tp):
+        f = factors[i]
+        if f <= 0.0:
+            continue
         _co, j, dist = tree.find(p)
         worst = max(worst, dist)
         v = vals[j]
-        setattr(ta.data[i], field, tuple(v) if hasattr(v, "__len__") and not isinstance(v, str) else v)
-    return created, len(tp), worst
+        v = tuple(v) if hasattr(v, "__len__") and not isinstance(v, str) else v
+        if f < 1.0:
+            o = getattr(ta.data[i], field)
+            v = mixed_value(tuple(o) if hasattr(o, "__len__") and not isinstance(o, str) else o, v, f, discrete)
+        setattr(ta.data[i], field, v)
+        written += 1
+    return created, written, worst
 
 
 _ATTR_FIELD = {"FLOAT": "value", "INT": "value", "BOOLEAN": "value", "INT8": "value", "STRING": "value",
@@ -502,7 +734,8 @@ def op_transfer_mesh_data(params):
       vertexGroup (str)     a vertex group on each target limiting where data lands
       mix (float)           0-1 (default 1)
     Route: a Data Transfer modifier per target, object.datalayout_transfer to create the layers, applied; FACE_SETS and
-    ATTRIBUTE natively by nearest element. Weights have their own op (transfer_weights).
+    ATTRIBUTE natively by nearest element, with mix and vertexGroup applied per element (a discrete attribute or face
+    set takes the source's value where the factor is over one half). Weights have their own op (transfer_weights).
     Reply per target: the layers made, per UV / color layer the corners whose value changed, flag counts before and
     after, and the farthest any target vertex is from the source surface (how far the mapping reached).
     """
@@ -606,8 +839,7 @@ def op_transfer_mesh_data(params):
                                                selected_editable_objects=[t]):
                     # THE STEP THE HAND ROUTE MISSES: the modifier writes only into layers that exist on the target
                     bpy.ops.object.datalayout_transfer(modifier=mod.name)
-                    while t.modifiers[0] != mod:
-                        bpy.ops.object.modifier_move_up(modifier=mod.name)
+                    move_modifier_first(t, mod, "")   # the except below adds tail
                     bpy.ops.object.modifier_apply(modifier=mod.name)
             except Exception as exc:
                 if mod.name in t.modifiers:
@@ -615,10 +847,11 @@ def op_transfer_mesh_data(params):
                 raise MifOpError("the transfer onto '%s' failed: %s. %s" % (t.name, str(exc).strip(), tail))
         created_attrs = []
         if "FACE_SETS" in data:
-            made, n, _w = _native_attribute_transfer(src, t, ".sculpt_face_set", tail)
+            vw = _vgroup_weights(t, vgroup, tail)
+            made, n, _w = _native_attribute_transfer(src, t, ".sculpt_face_set", tail, mix, vw)
             row["faceSets"] = {"created": made, "faces": n}
         for a in attrs or []:
-            made, n, w = _native_attribute_transfer(src, t, a, tail)
+            made, n, w = _native_attribute_transfer(src, t, a, tail, mix, _vgroup_weights(t, vgroup, tail))
             created_attrs.append({"attribute": a, "created": made, "elements": n, "maxDistance": round(w, 6)})
         after = _layer_snapshot(tmesh)
         row["layersCreated"] = sorted(set(after) - layers_before)
@@ -844,9 +1077,23 @@ def _attr_types():
     return [i.identifier for i in bpy.types.Attribute.bl_rna.properties["data_type"].enum_items]
 
 
+def _is_hair(data):
+    kind = getattr(bpy.types, "Curves", None)
+    return kind is not None and isinstance(data, kind)
+
+
+def _hair_shape(data):
+    """A Curves datablock's curve count and points per curve, read off it."""
+    sizes = [c.points_length for c in data.curves]
+    return {"curves": len(sizes), "points": len(data.points),
+            "pointsPerCurve": {"min": min(sizes), "max": max(sizes)} if sizes else None}, sizes
+
+
 def _domain_len(mesh, domain):
     if isinstance(mesh, bpy.types.PointCloud):
         return len(mesh.points)
+    if _is_hair(mesh):
+        return {"POINT": len(mesh.points), "CURVE": len(mesh.curves)}[domain]
     return {"POINT": len(mesh.vertices), "EDGE": len(mesh.edges), "FACE": len(mesh.polygons),
             "CORNER": len(mesh.loops)}[domain]
 
@@ -890,12 +1137,119 @@ def _coerce(dtype, v, where, tail):
 
 
 def _data_update(data):
-    """A mesh's update(), or a point cloud's update_tag() (a PointCloud has no update())."""
-    if hasattr(data, "update") and not isinstance(data, bpy.types.PointCloud):
+    """A mesh's update(), or a point cloud's or hair Curves' update_tag() (neither has a mesh's update())."""
+    if hasattr(data, "update") and not isinstance(data, bpy.types.PointCloud) and not _is_hair(data):
         data.update()
     else:
         data.update_tag()
         bpy.context.view_layer.update()
+
+
+# THE KEYS EACH ACTION READS (2026-12-11, found 2026-12-06): READ with file returned ok and wrote nothing, twice, because
+# file was CREATE/WRITE input only - a key the action does not read was accepted in silence. Every other key is refused
+# by name. WRITE takes domain and dataType only as a check against the attribute it writes (UPSERT's rule).
+_MA_BASE = {"object", "action", "name"}
+_MA_ACTION_KEYS = {
+    "READ": _MA_BASE | {"sample", "indices", "file"},
+    "REMOVE": set(_MA_BASE),
+    "RENAME": _MA_BASE | {"newName", "sample"},
+    "CONVERT": _MA_BASE | {"domain", "dataType", "sample"},
+    "CREATE": _MA_BASE | {"domain", "dataType", "value", "values", "indices", "fromVertexGroup", "file", "sample"},
+    "WRITE": _MA_BASE | {"domain", "dataType", "value", "values", "indices", "fromVertexGroup", "file", "sample"},
+    "UPSERT": _MA_BASE | {"domain", "dataType", "value", "values", "indices", "fromVertexGroup", "file", "sample"},
+}
+_MA_READ_INLINE = 10000
+
+
+def _check_hair_sizes(data, raw, tail):
+    """A .npz's optional 'pointsPerCurve' against the CURVES object's own: a groom file made for another curve layout is
+    refused before a value is written, naming the first curve that differs."""
+    import numpy as np                                        # noqa: PLC0415
+    path = bpy.path.abspath(raw)
+    if not str(path).lower().endswith(".npz"):
+        return
+    with np.load(path, allow_pickle=False) as z:
+        if "pointsPerCurve" not in z.files:
+            return
+        want = [int(x) for x in np.asarray(z["pointsPerCurve"]).reshape(-1)]
+    shape, have = _hair_shape(data)
+    if want != have:
+        first = next((i for i, (a, b) in enumerate(zip(want, have)) if a != b), min(len(want), len(have)))
+        raise MifOpError("the file's pointsPerCurve does not match '%s': %d curves in the file and %d on the object; "
+                         "first difference at curve %d (%s in the file, %s on the object). %s"
+                         % (data.name, len(want), len(have), first, want[first] if first < len(want) else "none",
+                            have[first] if first < len(have) else "none", tail))
+
+
+def _attr_values_np(at):
+    """Every element of an attribute as a numpy array: (n,) for a one-wide type, (n, width) for the rest."""
+    import numpy as np                                        # noqa: PLC0415 - Blender bundles numpy on every build
+    width = _WIDTH.get(at.data_type)
+    if width is None:
+        raise MifOpError("reading %s values to a file is not supported here (STRING, FLOAT4X4). NOTHING was written."
+                         % at.data_type)
+    n = len(at.data)
+    kind = bool if at.data_type == "BOOLEAN" else ("int32" if at.data_type.startswith("INT") else "float32")
+    flat = np.empty(n * width, dtype=kind)
+    at.data.foreach_get(_ATTR_FIELD.get(at.data_type, "value"), flat)
+    return flat if width == 1 else flat.reshape(n, width)
+
+
+def _check_read_indices(at, indices):
+    n = len(at.data)
+    if not isinstance(indices, list) or not indices:
+        raise MifOpError("indices is a non-empty list of element indices. NOTHING was read.")
+    bad = [i for i in indices if isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < n]
+    if bad:
+        raise MifOpError("indices %s are not element indices of the %s domain (0-%d). NOTHING was read."
+                         % (bad[:10], at.domain, n - 1))
+
+
+def _attr_read_at(at, indices):
+    """The values at the given element indices, read off the attribute, in the order asked."""
+    _check_read_indices(at, indices)
+    if len(indices) > _MA_READ_INLINE:
+        raise MifOpError("%d indices is more than a reply carries (%d); READ with file writes them all to a .npz. "
+                         "NOTHING was read." % (len(indices), _MA_READ_INLINE))
+    field = _ATTR_FIELD.get(at.data_type, "value")
+    rows = []
+    for i in indices:
+        v = getattr(at.data[i], field)
+        rows.append(round(v, 6) if isinstance(v, float) else (list(round(float(x), 6) for x in v)
+                                                               if hasattr(v, "__len__") and not isinstance(v, str) else v))
+    return rows
+
+
+def _attr_read_file(at, raw, indices):
+    """READ with file: every element to a .npy (WRITE file reads it back unchanged), or with indices a .npz holding
+    'values' and 'indices' (WRITE file's other form). The file is read back and its shape reported."""
+    import os                                                 # noqa: PLC0415
+    import numpy as np                                        # noqa: PLC0415
+    if not isinstance(raw, str) or not raw.strip():
+        raise MifOpError("file is the path of the .npy (or, with indices, .npz) to write. NOTHING was written.")
+    path = abs_output_path(raw)
+    ext = os.path.splitext(path)[1].lower()
+    want = ".npz" if indices is not None else ".npy"
+    if ext != want:
+        raise MifOpError("READ writes %s here (%s); got %r. NOTHING was written."
+                         % (want, "values and indices, the form WRITE file takes with indices" if indices is not None
+                            else "every element, the form WRITE file takes", raw))
+    check_output_path(raw, path, "written")
+    vals = _attr_values_np(at)
+    before = file_before(path)
+    if indices is not None:
+        _check_read_indices(at, indices)
+        idx = np.asarray(indices, dtype="int64")
+        np.savez(path, values=vals[idx], indices=idx)
+        with np.load(path, allow_pickle=False) as z:
+            shape, back = list(z["values"].shape), int(len(z["indices"]))
+    else:
+        np.save(path, vals)
+        back_arr = np.load(path, allow_pickle=False)
+        shape, back = list(back_arr.shape), int(back_arr.shape[0])
+    out = {"file": path, "shape": shape, "elementsWritten": back, "bytes": os.path.getsize(path)}
+    out.update(replaced_fields(before))
+    return out
 
 
 def op_set_mesh_attribute(params):
@@ -912,9 +1266,14 @@ def op_set_mesh_attribute(params):
                               QUATERNION (4.2+; refused by name below) | ... the build's list (CREATE; CONVERT's type)
       value                   CREATE / WRITE: one value for every element
       values (list)           CREATE / WRITE: one value per element, or per index with indices
-      indices (list)          WRITE: the elements written
+      indices (list)          WRITE: the elements written; READ: the elements read back (values, in that order)
       file (str)              CREATE / WRITE / UPSERT: a .npy of the values (n, or n x width) or a .npz with 'values'
-                              and optional 'indices' - for hundreds of thousands of values, read in one pass
+                              and optional 'indices' - for hundreds of thousands of values, read in one pass.
+                              READ: writes every element to a .npy (with indices: a .npz of values and indices),
+                              the file WRITE reads back unchanged
+    CREATE, WRITE, UPSERT and READ return nameClash and a warning when a vertex group shares the attribute name.
+    READ returns the stored attribute values even when a node could resolve that name to the group.
+    A key the action does not read is refused by name (2026-12-11); WRITE takes domain and dataType only as a check.
       fromVertexGroup (str)   CREATE / WRITE on a FLOAT POINT attribute: the group's weights (0 where unweighted)
       newName (str)           RENAME
       sample (int)            elements read back (default 8)
@@ -927,11 +1286,26 @@ def op_set_mesh_attribute(params):
     reject_unknown(params, _MA_KEYS, "set_mesh_attribute")
     tail = "NOTHING was changed."
     obj = get_object(take(params, "object", required=True, kind=str))
-    if obj.type not in ("MESH", "POINTCLOUD"):
-        raise MifOpError("'%s' is a %s; set_mesh_attribute writes a MESH's or a POINTCLOUD's attributes. %s"
-                         % (obj.name, obj.type, tail))
+    if obj.type not in ("MESH", "POINTCLOUD", "CURVES"):
+        raise MifOpError("'%s' is a %s; set_mesh_attribute writes a MESH's, a POINTCLOUD's or a hair CURVES object's "
+                         "attributes. %s" % (obj.name, obj.type, tail))
     mesh = obj.data
     cloud = obj.type == "POINTCLOUD"
+    hair = obj.type == "CURVES"
+    # HAIR CURVES (2026-12-11, found 2026-12-01 by a grooming job): a groom computed point by point - strands that follow a
+    # surface and converge on a tip - had no typed way in: this refused a CURVES object, set_point_positions is for
+    # lattices and shape keys, and groom_stroke edits by strokes. A CURVES object's POINT attributes (position, radius,
+    # any other) and CURVE attributes are written here as a mesh's are; a .npz may carry 'pointsPerCurve', checked
+    # against the object's own curves before anything is written.
+    if hair:
+        if str(params.get("action") or "").upper() == "CONVERT":
+            raise MifOpError("CONVERT runs Blender's mesh attribute operator, which a CURVES object does not take - "
+                             "READ the values and CREATE them as the new type. %s" % tail)
+        if params.get("fromVertexGroup") is not None:
+            raise MifOpError("fromVertexGroup reads a mesh's vertex groups; a CURVES object's are not read here. %s"
+                             % tail)
+        if params.get("domain") is not None and str(params["domain"]).upper() not in ("POINT", "CURVE"):
+            raise MifOpError("a CURVES object has two domains, POINT and CURVE; got %r. %s" % (params["domain"], tail))
     if cloud:
         if str(params.get("action") or "").upper() == "CONVERT":
             raise MifOpError("CONVERT runs Blender's mesh attribute operator, which a POINTCLOUD does not take - "
@@ -943,6 +1317,11 @@ def op_set_mesh_attribute(params):
     action = str(take(params, "action", required=True, kind=str)).upper()
     if action not in _MA_ACTIONS:
         raise MifOpError("action must be one of %s, got %r. %s" % (", ".join(_MA_ACTIONS), params.get("action"), tail))
+    unused = sorted(k for k in params if params[k] is not None and k not in _MA_ACTION_KEYS[action])
+    if unused:
+        raise MifOpError("%s does not read %s - it takes %s. Refused rather than ignored. %s"
+                         % (action, ", ".join(unused), ", ".join(sorted(_MA_ACTION_KEYS[action] - _MA_BASE)) or
+                            "only object, action and name", tail))
     name = take(params, "name", required=True, kind=str)
     sample = take_int(params, "sample", default=8)
     at = mesh.attributes.get(name)
@@ -973,8 +1352,23 @@ def op_set_mesh_attribute(params):
         raise MifOpError("'%s' has no attribute '%s'. It has: %s. %s"
                          % (obj.name, name, ", ".join(a.name for a in mesh.attributes if not a.name.startswith("."))
                             or "(none)", tail))
+    # UPSERT has already resolved to CREATE or WRITE. READ returns before the write path below.
+    def clash(attribute):
+        return vertex_group_clash(name, (g.name for g in getattr(obj, "vertex_groups", None) or ()), attribute)
     if action == "READ":
-        return {"object": obj.name, "action": action, "attribute": _attr_read(at, sample)}
+        # indices and file (2026-12-11, found 2026-12-06 on a 247,024-vertex attribute): READ with indices returned the
+        # FIRST eight values, and READ with file wrote nothing - both ok, both silent.
+        out = {"object": obj.name, "action": action, "attribute": _attr_read(at, sample)}
+        out.update(clash(at))
+        ind = params.get("indices")
+        if params.get("file") is not None:
+            out["written"] = _attr_read_file(at, params["file"], ind)
+        elif ind is not None:
+            out["attribute"]["indices"] = ind
+            out["attribute"]["values"] = _attr_read_at(at, ind)
+        if hair:
+            out["curves"] = _hair_shape(mesh)[0]
+        return out
     if action != "READ":
         require_editable(obj, "changed")
     if action == "RENAME":
@@ -1010,8 +1404,9 @@ def op_set_mesh_attribute(params):
                              % (obj.name, name, at.domain, at.data_type, tail))
         domain = str(take(params, "domain", default="POINT", kind=str)).upper()
         dtype = str(take(params, "dataType", default="FLOAT", kind=str)).upper()
-        if domain not in _DOMAINS:
-            raise MifOpError("domain must be one of %s, got %r. %s" % (", ".join(_DOMAINS), domain, tail))
+        if domain not in (("POINT", "CURVE") if hair else _DOMAINS):
+            raise MifOpError("domain must be one of %s, got %r. %s"
+                             % (", ".join(("POINT", "CURVE") if hair else _DOMAINS), domain, tail))
         if dtype not in types:
             extra = " (QUATERNION arrived in 4.2's list)" if dtype == "QUATERNION" else ""
             raise MifOpError("dataType %r is not one of Blender %s's: %s%s. %s"
@@ -1019,6 +1414,12 @@ def op_set_mesh_attribute(params):
         if name.startswith(".") or name == "position":
             raise MifOpError("'%s' is a reserved name. %s" % (name, tail))
     else:
+        asked = [(k, str(params[k]).upper(), want) for k, want in (("domain", at.domain), ("dataType", at.data_type))
+                 if params.get(k) is not None and str(params[k]).upper() != want]
+        if asked:
+            raise MifOpError("'%s' is %s %s, and %s - WRITE writes the attribute as it is; CONVERT changes its domain "
+                             "or type. %s" % (name, at.domain, at.data_type,
+                                              ", ".join("%s %s was asked" % (k, v) for k, v, _w in asked), tail))
         domain, dtype = at.domain, at.data_type
     n = _domain_len(mesh, domain)
     plan = None
@@ -1036,6 +1437,8 @@ def op_set_mesh_attribute(params):
         if width is None:
             raise MifOpError("writing %s values is not supported here (STRING, FLOAT4X4). %s" % (dtype, tail))
         from_file = _ma_file(params["file"], n, width, dtype, tail)
+        if hair:
+            _check_hair_sizes(mesh, params["file"], tail)
     idx = params.get("indices")
     if idx is not None and (params.get("values") is None):
         raise MifOpError("indices go with values (one value per index). %s" % tail)
@@ -1063,7 +1466,7 @@ def op_set_mesh_attribute(params):
             raise MifOpError("indices %s are outside the %s domain's 0-%d. %s" % (bad[:10], domain, n - 1, tail))
         plan = [(i, _coerce(dtype, v, "values[%d]" % k, tail)) for k, (i, v) in enumerate(zip(idx, vals))]
     if action == "CREATE":
-        at = mesh.attributes.new(name, dtype, domain)
+        at = _new_named_attribute(mesh, name, dtype, domain)
     field = _ATTR_FIELD.get(dtype, "value")
     written = len(plan or [])
     if from_file is not None:
@@ -1091,9 +1494,47 @@ def op_set_mesh_attribute(params):
     _data_update(mesh)
     at = mesh.attributes[name]
     out = {"object": obj.name, "action": action, "written": written, "attribute": _attr_read(at, sample)}
+    out.update(clash(at))
+    if hair:
+        out["curves"] = _hair_shape(mesh)[0]
     if upsert:
         out.update(action="UPSERT", did="created" if action == "CREATE" else "wrote")
     return out
+
+
+def _new_named_attribute(mesh, name, dtype, domain):
+    """Called only for an absent name. On 5.2.1 new() suffixes a vertex group's name and on 5.0.1 it returns
+    None and adds nothing, but RNA rename accepts the name on both."""
+    attr = mesh.attributes.new(name, dtype, domain)
+    if attr is None:
+        attr = mesh.attributes.new("mif_new_attribute", dtype, domain)
+        if attr is None:
+            raise MifOpError("Blender could not create the attribute '%s' (%s %s)." % (name, domain, dtype))
+    if attr.name != name:
+        try:
+            attr.name = name
+            if attr.name != name:
+                raise MifOpError("Blender could not create the attribute '%s' under its exact name." % name)
+        except (MifOpError, TypeError, ValueError, RuntimeError):
+            mesh.attributes.remove(attr)
+            raise
+    return attr
+
+
+def vertex_group_clash(name, groups, attribute=None):
+    """Keep node lookup evidence specific to the build, sockets and attribute tested in B52M12706."""
+    if name not in groups:
+        return {}
+    app = getattr(bpy, "app", None)
+    build = (tuple(getattr(app, "version", ())), getattr(app, "build_hash", None))
+    readers = ("A shader Attribute node and a geometry nodes Named Attribute read one of the two by that name, "
+               "and which one is not measured on this build")
+    if (build == ((5, 2, 1), b"9e2066aef7ef") and attribute is not None
+            and (attribute.domain, attribute.data_type) == ("POINT", "FLOAT")):
+        readers = "Cycles Attribute (Fac) = vertex group, Geometry Nodes Named Attribute (Float) = vertex group"
+    return {"nameClash": {"attribute": name, "vertexGroup": name},
+            "warning": ("'%s' is also a vertex group on this object. %s - write the attribute under another name "
+                        "(or rename the group) so each is read for certain." % (name, readers))}
 
 
 def _resync_material_index(mesh):
@@ -1448,7 +1889,9 @@ def load_mesh_file(raw, tail):
         out = {"vertices": body["vertices"], "faces": body.get("faces") or [], "edges": body.get("edges") or [],
                "uvs": body.get("uvs") or {}, "materialIndices": body.get("materialIndices"),
                "space": str(body.get("space") or "LOCAL").upper(), "object": body.get("object"),
-               "format": body.get("format")}
+               "format": body.get("format"),
+               # an EMPTY faces list is topology (a wire mesh); a missing one is none given (deep audit blender#18)
+               "facesGiven": isinstance(body.get("faces"), list), "edgesGiven": isinstance(body.get("edges"), list)}
     elif ext == ".npz":
         import numpy as np                                   # noqa: PLC0415 - Blender bundles numpy on every build
         try:
@@ -1483,7 +1926,8 @@ def load_mesh_file(raw, tail):
                        "edges": z["edges"].tolist() if "edges" in names else [],
                        "uvs": uvs, "materialIndices": z["materialIndices"].tolist() if "materialIndices" in names
                        else None, "space": str(meta.get("space") or "LOCAL").upper(), "object": meta.get("object"),
-                       "format": meta.get("format")}
+                       "format": meta.get("format"),
+                       "facesGiven": "faceSizes" in names, "edgesGiven": "edges" in names}
         except MifOpError:
             raise
         except Exception as exc:                                    # noqa: BLE001 - a bad archive is a sentence
@@ -1866,7 +2310,12 @@ def _set_mesh_vertices_core(params):
     if not np.isfinite(new).all():
         bad = int(np.argwhere(~np.isfinite(new).all(axis=1))[0][0])
         raise MifOpError("vertices[%d] is not finite: %s. %s" % (bad, rows[bad], tail))
-    if from_file is not None and from_file["faces"]:
+    # A FILE WITH NO FACES IS STILL HELD TO THE MESH (deep audit blender#18, 2026-12-11): the check ran only when the
+    # file had faces, so a four-vertex wire mesh's file moved a four-vertex quad's points by index. A file that gives
+    # its faces - none included - is compared face for face, and its loose edges when it gives them; a file that gives
+    # no topology at all is applied by vertex count alone, and the answer says so.
+    topology_checked = None
+    if from_file is not None and (from_file["faces"] or from_file.get("facesGiven")):
         sizes = np.empty(len(mesh.polygons), dtype=np.int32)
         mesh.polygons.foreach_get("loop_total", sizes)
         same = len(from_file["faces"]) == len(mesh.polygons) and [len(f) for f in from_file["faces"]] == sizes.tolist()
@@ -1877,11 +2326,18 @@ def _set_mesh_vertices_core(params):
             mesh.polygons.foreach_get("loop_start", starts)
             mine = [flat[s:s + n].tolist() for s, n in zip(starts.tolist(), sizes.tolist())]
             same = mine == from_file["faces"]
+        if same and from_file.get("edgesGiven"):
+            theirs = sorted(tuple(sorted(int(v) for v in e)) for e in from_file["edges"] or [])
+            loose = sorted(tuple(sorted(e.vertices)) for e in mesh.edges if e.is_loose)
+            same = theirs == loose
         if not same:
-            raise MifOpError("file '%s' holds another topology than '%s' (%d faces against %d, or the corners differ) "
-                             "- its positions would land on the wrong vertices. create_mesh replaceData rebuilds the "
-                             "mesh from it instead. %s" % (from_file["path"], obj.name, len(from_file["faces"]),
-                                                          len(mesh.polygons), tail))
+            raise MifOpError("file '%s' holds another topology than '%s' (%d faces against %d, or the corners or loose "
+                             "edges differ) - its positions would land on the wrong vertices. create_mesh replaceData "
+                             "rebuilds the mesh from it instead. %s" % (from_file["path"], obj.name,
+                                                                         len(from_file["faces"]), len(mesh.polygons), tail))
+        topology_checked = True
+    elif from_file is not None:
+        topology_checked = False
     if space == "WORLD":
         m = np.array(obj.matrix_world.inverted_safe(), dtype=np.float64)
         new = new @ m[:3, :3].T + m[:3, 3]
@@ -1912,6 +2368,10 @@ def _set_mesh_vertices_core(params):
            "units": "the object's local units (meters at scale 1)", "dryRun": dry}
     if from_file is not None:
         out["file"] = from_file["path"]
+        out["topologyChecked"] = topology_checked
+        if not topology_checked:
+            out["topologyNote"] = ("the file gives no faces or edges, so only its vertex count was held to '%s'; its "
+                                   "positions were applied by vertex index." % obj.name)
     if not dry:
         target.foreach_set("co", new.astype(np.float32).ravel())
         mesh.update()
@@ -2075,7 +2535,7 @@ def op_fill_eye_well(params):
         out["weighted"] = len(weights)
         return out
     if att is None:
-        att = me.attributes.new(rest_name, "FLOAT_VECTOR", "POINT")
+        att = _new_named_attribute(me, rest_name, "FLOAT_VECTOR", "POINT")
         for a, p in zip(att.data, rest_local):
             a.vector = p
         out["restWritten"] = True
@@ -2090,6 +2550,853 @@ def op_fill_eye_well(params):
     return out
 
 
+# --------------------------------------------------------------------------------------------- regions_from_texture
+# MATERIAL REGIONS FROM A BAKED COLOUR TEXTURE (2026-12-11, FOUND 2026-12-02): baked colours had to become clean material
+# regions, and an outside script did it: label each face by colour distance to cluster centres sampled through its
+# UVs, relax the labels on the face graph so a border is cheap along a concave crease and dear across smooth surface,
+# and absorb islands under a share of the area. regions_from_texture is that script as an op: it writes material_index
+# and answers with each region's area share and islands, and how many faces the cleaning moved off their raw colour.
+_RFT_KEYS = ("object", "image", "colors", "clusters", "creaseWeight", "smoothness", "minIslandShare", "materials",
+             "iterations")
+_RFT_MAX_CLUSTERS = 16
+
+
+def _rft_face_colors(pix, face_uvs):
+    """Per face, the mean RGB of the nearest texels under its UV corners and their centroid (pix is (h, w, ch))."""
+    h, w = len(pix), len(pix[0])
+    out = []
+    for uvs in face_uvs:
+        pts = list(uvs) + [(sum(u for u, _v in uvs) / len(uvs), sum(v for _u, v in uvs) / len(uvs))]
+        acc = [0.0, 0.0, 0.0]
+        for u, v in pts:
+            x = min(w - 1, max(0, int((u % 1.0 if u != 1.0 else 1.0) * w)))
+            y = min(h - 1, max(0, int((v % 1.0 if v != 1.0 else 1.0) * h)))
+            px = pix[y][x]
+            for c in range(3):
+                acc[c] += float(px[c])
+        out.append(tuple(a / len(pts) for a in acc))
+    return out
+
+
+def _rft_d2(a, b):
+    return sum((x - y) * (x - y) for x, y in zip(a, b))
+
+
+def _rft_kmeans(colors, weights, k, iters=30):
+    """k colour centres, area-weighted, seeded deterministically: the heaviest face's colour, then each next seed the
+    colour farthest from the seeds so far."""
+    order = sorted(range(len(colors)), key=lambda i: -weights[i])
+    cents = [colors[order[0]]]
+    while len(cents) < k:
+        far = max(range(len(colors)), key=lambda i: (min(_rft_d2(colors[i], c) for c in cents), weights[i]))
+        if min(_rft_d2(colors[far], c) for c in cents) <= 1e-12:
+            break
+        cents.append(colors[far])
+    for _ in range(iters):
+        sums = [[0.0, 0.0, 0.0, 0.0] for _c in cents]
+        for col, wt in zip(colors, weights):
+            j = min(range(len(cents)), key=lambda c: _rft_d2(col, cents[c]))
+            for c in range(3):
+                sums[j][c] += col[c] * wt
+            sums[j][3] += wt
+        new = [tuple(s[c] / s[3] for c in range(3)) if s[3] > 0 else cents[j] for j, s in enumerate(sums)]
+        if all(_rft_d2(a, b) < 1e-12 for a, b in zip(new, cents)):
+            cents = new
+            break
+        cents = new
+    return cents
+
+
+def _rft_edge_weight(length, n1, n2, c1, c2, crease):
+    """What a label border along this edge costs: its length, cut by up to `crease` (0-1) where the edge is a concave
+    crease (the faces fold toward each other), fully cut at 60 degrees and more."""
+    dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(n1, n2))))
+    angle = math.acos(dot)
+    concave = sum((b - a) * n for a, b, n in zip(c1, c2, n1)) > 1e-9
+    s = min(1.0, angle / (math.pi / 3.0)) if concave else 0.0
+    return length * (1.0 - crease * s)
+
+
+def _rft_relax(raw, cost, edges, smooth, iters):
+    """Iterated conditional modes: each face takes the label with the least colour cost plus `smooth` x the weight of
+    its borders with neighbours of other labels, until nothing changes or `iters` passes."""
+    nbr = [[] for _ in raw]
+    for a, b, wt in edges:
+        nbr[a].append((b, wt))
+        nbr[b].append((a, wt))
+    lab = list(raw)
+    k = len(cost[0]) if cost else 0
+    passes = 0
+    for passes in range(1, iters + 1):
+        moved = 0
+        for f in range(len(lab)):
+            best, best_e = lab[f], None
+            for j in range(k):
+                e = cost[f][j] + smooth * sum(wt for g, wt in nbr[f] if lab[g] != j)
+                if best_e is None or e < best_e - 1e-12:
+                    best, best_e = j, e
+            if best != lab[f]:
+                lab[f] = best
+                moved += 1
+        if not moved:
+            break
+    return lab, passes
+
+
+def _rft_components(lab, edges):
+    """Connected runs of one label over the face graph: [(label, [faces])]."""
+    nbr = [[] for _ in lab]
+    for a, b, _w in edges:
+        if lab[a] == lab[b]:
+            nbr[a].append(b)
+            nbr[b].append(a)
+    seen, comps = [False] * len(lab), []
+    for f in range(len(lab)):
+        if seen[f]:
+            continue
+        stack, part = [f], []
+        seen[f] = True
+        while stack:
+            g = stack.pop()
+            part.append(g)
+            for h in nbr[g]:
+                if not seen[h]:
+                    seen[h] = True
+                    stack.append(h)
+        comps.append((lab[f], part))
+    return comps
+
+
+def _rft_absorb(lab, areas, edges, min_share):
+    """Each island under min_share of the whole area takes the label it shares the longest border with, smallest
+    first, until none is left. Returns (labels, islands absorbed)."""
+    lab = list(lab)
+    total = sum(areas) or 1.0
+    absorbed = 0
+    for _guard in range(len(lab)):
+        comps = [(sum(areas[f] for f in part) / total, la, part) for la, part in _rft_components(lab, edges)]
+        small = sorted((c for c in comps if c[0] < min_share), key=lambda c: c[0])
+        if not small:
+            break
+        _share, la, part = small[0]
+        inside = set(part)
+        border = {}
+        for a, b, wt in edges:
+            if (a in inside) != (b in inside):
+                other = lab[b] if a in inside else lab[a]
+                border[other] = border.get(other, 0.0) + max(wt, 1e-9)
+        if not border:
+            break
+        to = max(border, key=lambda j: border[j])
+        for f in part:
+            lab[f] = to
+        absorbed += 1
+    return lab, absorbed
+
+
+def _rft_image(obj, ref, tail):
+    """The image to read: named, or the one Image Texture image the object's materials use."""
+    if ref is not None:
+        if not isinstance(ref, str):
+            raise MifOpError("image is an image's name or a file path, got %r. %s" % (ref, tail))
+        return ref
+    found = []
+    for slot in obj.material_slots:
+        mat = slot.material
+        if mat is None or not getattr(mat, "use_nodes", False) or mat.node_tree is None:
+            continue
+        for node in mat.node_tree.nodes:
+            if node.type == "TEX_IMAGE" and node.image is not None and node.image.name not in found:
+                found.append(node.image.name)
+    if len(found) != 1:
+        raise MifOpError("pass image: '%s' uses %s. %s" % (obj.name, "no Image Texture image" if not found else
+                                                           "%d images (%s)" % (len(found), ", ".join(found)), tail))
+    return found[0]
+
+
+def op_regions_from_texture(params):
+    """Material regions from a baked colour texture: label each face by the colour under its UVs, clean the labels
+    along creases, absorb small islands, and write material_index.
+
+    params:
+      object (str, required)   a mesh with a UV layer (the active one is read)
+      image (str)              the baked colour image (a name in the file or a path); default the one Image Texture
+                               image the object's materials use
+      colors ([[r, g, b], ...]) the region colours (0-1, the image's own values) - or clusters (int, 2-16): found by
+                               area-weighted k-means. One of the two
+      creaseWeight (0-1)       how much cheaper a border is along a concave crease (60 degrees and sharper), default 0.8
+      smoothness (float)       a border's cost per metre against the colour distance, default 0.5; 0 keeps the raw labels
+      minIslandShare (0-0.5)   islands under this share of the area join their longest-bordering neighbour, default 0.002
+      materials ([str])        one material per region, in the colours' order: existing ones are used, missing ones made
+                               with the region's colour; default <object>_Region_<n>
+      iterations (int)         relaxation passes, default 10, 1-100
+    Reply: regions [{index, material, color, faces, areaShare, islands}], relabeled (faces whose label is not the raw
+    colour's) and relabeledShare, islandsAbsorbed, passes, slotsAdded.
+    """
+    tail = "NOTHING was changed."
+    reject_unknown(params, _RFT_KEYS, "regions_from_texture")
+    obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
+    require_editable(obj, "changed")
+    me = obj.data
+    if not me.polygons:
+        raise MifOpError("'%s' has no faces. %s" % (obj.name, tail))
+    uv = me.uv_layers.active
+    if uv is None:
+        raise MifOpError("'%s' has no UV layer to read the texture through. %s" % (obj.name, tail))
+    colors, clusters = params.get("colors"), params.get("clusters")
+    if (colors is None) == (clusters is None):
+        raise MifOpError("pass colors ([[r, g, b], ...]) or clusters (a count), one of them. %s" % tail)
+    if colors is not None:
+        if (not isinstance(colors, (list, tuple)) or not 2 <= len(colors) <= _RFT_MAX_CLUSTERS
+                or any(not isinstance(c, (list, tuple)) or len(c) not in (3, 4) for c in colors)):
+            raise MifOpError("colors is 2 to %d [r, g, b] (a fourth number, alpha, is dropped), got %r. %s"
+                             % (_RFT_MAX_CLUSTERS, colors, tail))
+        from .ops_common import rgb3   # noqa: PLC0415
+        colors = [tuple(rgb3(c, "colors[%d]" % i, tail, lo=None, hi=None)) for i, c in enumerate(colors)]
+        k = len(colors)
+    else:
+        k = take_int(params, "clusters")
+        if not 2 <= k <= _RFT_MAX_CLUSTERS:
+            raise MifOpError("clusters is 2 to %d, got %d. %s" % (_RFT_MAX_CLUSTERS, k, tail))
+    crease = take_float(params, "creaseWeight", default=0.8)
+    smooth = take_float(params, "smoothness", default=0.5)
+    min_share = take_float(params, "minIslandShare", default=0.002)
+    iters = take_int(params, "iterations", default=10)
+    for key, val, lo, hi in (("creaseWeight", crease, 0.0, 1.0), ("smoothness", smooth, 0.0, 100.0),
+                             ("minIslandShare", min_share, 0.0, 0.5), ("iterations", iters, 1, 100)):
+        if not lo <= val <= hi:
+            raise MifOpError("%s is %g to %g, got %g. %s" % (key, lo, hi, val, tail))
+    names = params.get("materials")
+    if names is not None:
+        if not isinstance(names, (list, tuple)) or len(names) != k or not all(isinstance(n, str) and n for n in names):
+            raise MifOpError("materials names one material per region: %d names, got %r. %s" % (k, names, tail))
+        if len(set(names)) != k:
+            raise MifOpError("materials lists a name twice: %s. %s" % (", ".join(names), tail))
+    else:
+        names = ["%s_Region_%d" % (obj.name, i) for i in range(k)]
+    from .ops_image import _read_pixels_of  # noqa: PLC0415 - the image reader lives with the image ops
+    pix = _read_pixels_of(_rft_image(obj, params.get("image"), tail), tail)
+    # THE MEASUREMENT, in world space so a scaled object's creases and areas are its own
+    mw = obj.matrix_world
+    nm = mw.to_3x3().inverted_safe().transposed()
+    uvd = uv.data
+    face_uvs = [[tuple(uvd[li].uv) for li in p.loop_indices] for p in me.polygons]
+    areas = [p.area * abs(mw.to_3x3().determinant()) ** (2.0 / 3.0) for p in me.polygons]
+    cols = _rft_face_colors(pix, face_uvs)
+    cents = colors if colors is not None else _rft_kmeans(cols, areas, k)
+    k = len(cents)
+    cost = [[_rft_d2(c, ce) for ce in cents] for c in cols]
+    raw = [min(range(k), key=lambda j, row=row: row[j]) for row in cost]
+    normals = [tuple((nm @ p.normal).normalized()) for p in me.polygons]
+    centers = [tuple(mw @ p.center) for p in me.polygons]
+    by_edge = {}
+    for p in me.polygons:
+        for ek in p.edge_keys:
+            by_edge.setdefault(ek, []).append(p.index)
+    vw = [mw @ v.co for v in me.vertices]
+    edges = []
+    for (a, b), fs in by_edge.items():
+        if len(fs) == 2:
+            f1, f2 = fs
+            edges.append((f1, f2, _rft_edge_weight((vw[a] - vw[b]).length, normals[f1], normals[f2], centers[f1],
+                                                   centers[f2], crease)))
+    lab, passes = _rft_relax(raw, cost, edges, smooth, iters) if smooth > 0 else (list(raw), 0)
+    lab, absorbed = _rft_absorb(lab, areas, edges, min_share) if min_share > 0 else (lab, 0)
+    # COMMIT. Every refusal is above; what follows writes slots, materials and indices.
+    mats, made = [], []
+    for i, n in enumerate(names):
+        mat = bpy.data.materials.get(n)
+        if mat is None:
+            mat = bpy.data.materials.new(n)
+            mat.diffuse_color = (cents[i][0], cents[i][1], cents[i][2], 1.0)
+            made.append(n)
+        mats.append(mat)
+    slot_of, added = {}, 0
+    for i, mat in enumerate(mats):
+        idx = next((s for s, sl in enumerate(obj.material_slots) if sl.material is mat), None)
+        if idx is None:
+            me.materials.append(mat)
+            idx = len(me.materials) - 1
+            added += 1
+        slot_of[i] = idx
+    for p in me.polygons:
+        p.material_index = slot_of[lab[p.index]]
+    me.update()
+    total = sum(areas) or 1.0
+    comps = _rft_components(lab, edges)
+    regions = []
+    for i in range(k):
+        fs = [f for f in range(len(lab)) if lab[f] == i]
+        regions.append({"index": slot_of[i], "material": mats[i].name, "color": [round(c, 4) for c in cents[i]],
+                        "faces": len(fs), "areaShare": round(sum(areas[f] for f in fs) / total, 4),
+                        "islands": sum(1 for la, _p in comps if la == i)})
+    changed = sum(1 for a, b in zip(raw, lab) if a != b)
+    out = {"object": obj.name, "regions": regions, "relabeled": changed,
+           "relabeledShare": round(changed / len(lab), 4), "islandsAbsorbed": absorbed, "passes": passes,
+           "slotsAdded": added, "materialsMade": made or None,
+           "note": "a face's colour is the mean of the texels under its UV corners and centroid; areas are world m2"}
+    # read off the mesh and its slots again, not off the labels the write was made from
+    shown = [obj.material_slots[p.material_index].material for p in me.polygons]
+    per = [sum(1 for m in shown if m is mat) for mat in mats]
+    out["readBack"] = {"facesPerMaterial": {mat.name: n for mat, n in zip(mats, per)},
+                       "matches": all(shown[f] is mats[la] for f, la in enumerate(lab))}
+    empty = [r["material"] for r in regions if not r["faces"]]
+    if empty:
+        out["warnings"] = ["no face ended in %s: its colour is not in the texture, or cleaning took it" % ", ".join(empty)]
+    return out
+
+
+# ------------------------------------------------------------------------------------------- loft_strip_on_surface
+# A QUAD STRIP LOFTED ALONG A REGION OF A REFERENCE MESH (2026-12-11, FOUND 2026-12-02): each lock of a fur surface was
+# built by an outside script - rows are level sets of the geodesic distance from the region's tip, columns spaced by
+# arc length across each row, the depth read off the reference, a short tip edge, the side edges stepped down the
+# region's cliff, and the smaller of two touching strips tucked under the larger (two strips sharing a border at one
+# height swap places frame to frame and read as a torn edge). loft_strip_on_surface is that script as an op.
+_LOFT_KEYS = ("reference", "vertexGroup", "faces", "tip", "rowSpacing", "columns", "edgeStep", "offset",
+              "tuckUnder", "tuckDepth", "name", "collection")
+_LOFT_MAX_ROWS = 400
+
+
+def _loft_geodesic(nverts, edges, seed):
+    """Dijkstra over the region's edges [(a, b, length)] from vertex `seed`: distance per vertex (inf off the graph)."""
+    import heapq                                   # noqa: PLC0415
+    nbr = [[] for _ in range(nverts)]
+    for a, b, ln in edges:
+        nbr[a].append((b, ln))
+        nbr[b].append((a, ln))
+    dist = [math.inf] * nverts
+    dist[seed] = 0.0
+    heap = [(0.0, seed)]
+    while heap:
+        d, v = heapq.heappop(heap)
+        if d > dist[v]:
+            continue
+        for w, ln in nbr[v]:
+            nd = d + ln
+            if nd < dist[w]:
+                dist[w] = nd
+                heapq.heappush(heap, (nd, w))
+    return dist
+
+
+def _loft_level(co, faces, dist, level):
+    """The level set dist == level across the region's faces, as the longest chain of points: each face the level
+    crosses gives a segment between the two edges it crosses, joined at shared edges."""
+    segs = []
+    for f in faces:
+        cuts = []
+        n = len(f)
+        for k in range(n):
+            a, b = f[k], f[(k + 1) % n]
+            da, db = dist[a], dist[b]
+            if not (math.isfinite(da) and math.isfinite(db)) or (da - level) * (db - level) > 0 or da == db:
+                continue
+            t = (level - da) / (db - da)
+            if not 0.0 <= t <= 1.0:
+                continue
+            key = (min(a, b), max(a, b))
+            if any(c[0] == key for c in cuts):
+                continue
+            cuts.append((key, tuple(co[a][j] + (co[b][j] - co[a][j]) * t for j in range(3))))
+        if len(cuts) == 2:
+            segs.append(cuts)
+    if not segs:
+        return []
+    by_key = {}
+    for i, sg in enumerate(segs):
+        for key, _p in sg:
+            by_key.setdefault(key, []).append(i)
+    used, best = set(), []
+    for start in range(len(segs)):
+        if start in used:
+            continue
+        chain = [segs[start][0], segs[start][1]]
+        used.add(start)
+        for end in (1, 0):                         # grow from the tail, then from the head
+            while True:
+                key = chain[-1][0] if end else chain[0][0]
+                nxt = next((i for i in by_key.get(key, ()) if i not in used), None)
+                if nxt is None:
+                    break
+                used.add(nxt)
+                a, b = segs[nxt]
+                far = b if a[0] == key else a
+                if end:
+                    chain.append(far)
+                else:
+                    chain.insert(0, far)
+        if len(chain) > len(best):
+            best = chain
+    return [p for _k, p in best]
+
+
+def _loft_resample(pts, n):
+    """n points evenly spaced by arc length along a polyline (its ends kept)."""
+    if len(pts) < 2:
+        return [pts[0]] * n if pts else []
+    acc = [0.0]
+    for a, b in zip(pts, pts[1:]):
+        acc.append(acc[-1] + math.dist(a, b))
+    total = acc[-1]
+    out, j = [], 0
+    for i in range(n):
+        s = total * i / float(n - 1)
+        while j < len(acc) - 2 and acc[j + 1] < s:
+            j += 1
+        span = acc[j + 1] - acc[j]
+        f = (s - acc[j]) / span if span > 0 else 0.0
+        out.append(tuple(pts[j][k] + (pts[j + 1][k] - pts[j][k]) * f for k in range(3)))
+    return out
+
+
+def _loft_rows(co, faces, dist, spacing, columns, tip_share=0.25):
+    """The strip's rows: a short tip row at tip_share x spacing, then every spacing up to the region's far end, each
+    resampled to `columns` points and turned to run the same way as the row before. [(level, [points])]."""
+    far = max(d for d in dist if math.isfinite(d))
+    levels = [spacing * tip_share] + [spacing * k for k in range(1, int(far / spacing) + 1)]
+    if far - levels[-1] > spacing * 0.25:
+        levels.append(far * 0.999)
+    rows = []
+    for lv in levels[:_LOFT_MAX_ROWS]:
+        line = _loft_level(co, faces, dist, lv)
+        if len(line) < 2:
+            continue
+        r = _loft_resample(line, columns)
+        if rows and math.dist(r[0], rows[-1][1][0]) + math.dist(r[-1], rows[-1][1][-1]) > \
+                math.dist(r[0], rows[-1][1][-1]) + math.dist(r[-1], rows[-1][1][0]):
+            r.reverse()
+        rows.append((lv, r))
+    return rows
+
+
+def _loft_grid(nrows, ncols):
+    """Quads of a rows x columns grid (vertex r * ncols + c), and one UV island: u across, v along."""
+    quads = [(r * ncols + c, r * ncols + c + 1, (r + 1) * ncols + c + 1, (r + 1) * ncols + c)
+             for r in range(nrows - 1) for c in range(ncols - 1)]
+    uvs = [(c / float(ncols - 1), r / float(nrows - 1)) for r in range(nrows) for c in range(ncols)]
+    return quads, uvs
+
+
+def op_loft_strip_on_surface(params):
+    """Loft a quad strip along a region of a reference mesh: rows across the region at even geodesic distances from its
+    tip, columns evenly spaced across each row, lying on the reference's surface - a fur lock, a feather, a strap.
+
+    params:
+      reference (str, required)  the mesh the region is on
+      vertexGroup (str) | faces ([int])  the region: a vertex group (faces whose every corner is in it) or face indices
+      tip ([x, y, z] | int)  where the strip starts: a world point (the region's nearest vertex) or a vertex index
+      rowSpacing (m)         geodesic distance between rows, default 0.01; the first row is a short tip edge at a quarter
+      columns (int)          points across each row, 2-64, default 5
+      offset (m)             along the surface normal, default 0.001
+      edgeStep (m)           the two side columns stepped down by this, into the surface (the region's cliff), default 0
+      tuckUnder ([str])      meshes this strip may touch: where the strip is the smaller and comes within tuckDepth x 2
+                             of one, its vertices there go tuckDepth under its surface
+      tuckDepth (m)          default 0.002
+      name (str)             default <reference>_Strip; collection (str)
+    Reply: the object, rows, columns, the rows' levels, deviation {max, mean} (m, from the reference's surface less the
+    offset), tucked (vertices), uvIslands 1.
+    """
+    tail = "NOTHING was created."
+    reject_unknown(params, _LOFT_KEYS, "loft_strip_on_surface")
+    ref = get_object(take(params, "reference", required=True, kind=str), want_mesh=True)
+    group, faces_ask = params.get("vertexGroup"), params.get("faces")
+    if (group is None) == (faces_ask is None):
+        raise MifOpError("pass the region as vertexGroup or faces, one of them. %s" % tail)
+    me = ref.data
+    if group is not None:
+        vg = ref.vertex_groups.get(group) if isinstance(group, str) else None
+        if vg is None:
+            raise MifOpError("'%s' has no vertex group %r. It has: %s. %s" % (ref.name, group, ", ".join(
+                g.name for g in ref.vertex_groups) or "(none)", tail))
+        inside = {v.index for v in me.vertices if any(g.group == vg.index and g.weight > 0 for g in v.groups)}
+        region = [p.index for p in me.polygons if all(i in inside for i in p.vertices)]
+    else:
+        if not isinstance(faces_ask, (list, tuple)) or any(isinstance(i, bool) or not isinstance(i, int)
+                                                           or not 0 <= i < len(me.polygons) for i in faces_ask):
+            raise MifOpError("faces is a list of face indices under %d. %s" % (len(me.polygons), tail))
+        region = sorted(set(faces_ask))
+    if len(region) < 2:
+        raise MifOpError("the region has %d face(s); a strip needs at least 2. %s" % (len(region), tail))
+    spacing = take_float(params, "rowSpacing", default=0.01)
+    columns = take_int(params, "columns", default=5)
+    offset = take_float(params, "offset", default=0.001)
+    step = take_float(params, "edgeStep", default=0.0)
+    tuck_d = take_float(params, "tuckDepth", default=0.002)
+    for key, val, lo, hi in (("rowSpacing", spacing, 1e-5, 10.0), ("columns", columns, 2, 64),
+                             ("offset", offset, -1.0, 1.0), ("edgeStep", step, 0.0, 1.0), ("tuckDepth", tuck_d, 0.0, 0.1)):
+        if not lo <= val <= hi:
+            raise MifOpError("%s is %g to %g, got %g. %s" % (key, lo, hi, val, tail))
+    tucks = []
+    for n in params.get("tuckUnder") or []:
+        if not isinstance(n, str):
+            raise MifOpError("tuckUnder is a list of mesh names, got %r. %s" % (n, tail))
+        tucks.append(get_object(n, want_mesh=True))
+    name = take(params, "name", default="%s_Strip" % ref.name, kind=str)
+    from mathutils import Vector                                  # noqa: PLC0415
+    from .ops_create import _created, _link_new, _resolve_collection     # noqa: PLC0415
+    coll = _resolve_collection(params)
+    mw = ref.matrix_world
+    nm = mw.to_3x3().inverted_safe().transposed()
+    used = sorted({i for f in region for i in me.polygons[f].vertices})
+    local = {v: k for k, v in enumerate(used)}
+    co = [tuple(mw @ me.vertices[v].co) for v in used]
+    vnorm = [tuple((nm @ me.vertices[v].normal).normalized()) for v in used]
+    rfaces = [[local[i] for i in me.polygons[f].vertices] for f in region]
+    edges = {}
+    for f in rfaces:
+        for k in range(len(f)):
+            a, b = f[k], f[(k + 1) % len(f)]
+            edges[(min(a, b), max(a, b))] = math.dist(co[a], co[b])
+    tip = params.get("tip")
+    if tip is None:
+        raise MifOpError("tip is required: a world point [x, y, z] or a vertex index of the region. %s" % tail)
+    if isinstance(tip, int) and not isinstance(tip, bool):
+        if tip not in local:
+            raise MifOpError("tip vertex %d is not in the region. %s" % (tip, tail))
+        seed = local[tip]
+    else:
+        if not isinstance(tip, (list, tuple)) or len(tip) != 3:
+            raise MifOpError("tip is [x, y, z] or a vertex index, got %r. %s" % (tip, tail))
+        tp = finite_floats(list(tip), "tip")
+        seed = min(range(len(co)), key=lambda k: math.dist(co[k], tp))
+    dist = _loft_geodesic(len(co), [(a, b, ln) for (a, b), ln in edges.items()], seed)
+    rows = _loft_rows(co, rfaces, dist, spacing, columns)
+    if len(rows) < 2:
+        raise MifOpError("the region gives %d row(s) at rowSpacing %g m from the tip; pass a smaller rowSpacing. %s"
+                         % (len(rows), spacing, tail))
+    # THE SURFACE NORMAL under each point, from the reference (a BVH in world space), for the offset, step and tuck
+    from mathutils.bvhtree import BVHTree           # noqa: PLC0415
+    me.calc_loop_triangles()
+    tree = BVHTree.FromPolygons([mw @ v.co for v in me.vertices], [tuple(t.vertices) for t in me.loop_triangles],
+                                all_triangles=True)
+    verts, depth_n = [], []
+    for _lv, r in rows:
+        for c, p in enumerate(r):
+            hit, n, _i, _d = tree.find_nearest(Vector(p))
+            n = n.normalized() if n is not None else Vector(vnorm[0])
+            base = hit if hit is not None else Vector(p)
+            down = step if c in (0, columns - 1) else 0.0
+            verts.append(base + n * (offset - down))
+            depth_n.append(n)
+    tucked = 0
+    for other in tucks:
+        oth_area = sum(p.area for p in other.data.polygons)
+        mine = sum(math.dist(rows[k][1][c], rows[k + 1][1][c]) * math.dist(rows[k][1][c], rows[k][1][c + 1])
+                   for k in range(len(rows) - 1) for c in range(columns - 1))
+        if mine > oth_area * max(1e-9, max(other.matrix_world.to_scale()) ** 2):
+            continue
+        other.data.calc_loop_triangles()
+        ow = other.matrix_world
+        otree = BVHTree.FromPolygons([ow @ v.co for v in other.data.vertices],
+                                     [tuple(t.vertices) for t in other.data.loop_triangles], all_triangles=True)
+        for k, v in enumerate(verts):
+            hit = otree.find_nearest(v)
+            if hit[0] is not None and hit[3] <= 2.0 * tuck_d:
+                verts[k] = v - depth_n[k] * tuck_d
+                tucked += 1
+    quads, uvs = _loft_grid(len(rows), columns)
+    # COMMIT. Every refusal is above.
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata([tuple(v) for v in verts], [], quads)
+    uvl = mesh.uv_layers.new(name="UVMap")
+    for poly in mesh.polygons:
+        for li in poly.loop_indices:
+            uvl.data[li].uv = uvs[mesh.loops[li].vertex_index]
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    _link_new(obj, coll)
+    made = _created(obj, coll, "MESH", "loft_strip_on_surface", name)
+    devs = []
+    for v in verts:
+        hit = tree.find_nearest(v)
+        if hit[0] is not None:
+            devs.append(abs(hit[3] - abs(offset)))
+    back = bpy.data.objects[obj.name].data
+    return {**made, "object": obj.name, "rows": len(rows), "columns": columns,
+            "readBack": {"vertices": len(back.vertices), "faces": len(back.polygons),
+                         "matches": len(back.vertices) == len(verts) and len(back.polygons) == len(quads)},
+            "levelsM": [round(lv, 6) for lv, _r in rows], "faces": len(quads), "uvIslands": 1,
+            "deviation": {"maxM": round(max(devs), 6) if devs else None,
+                          "meanM": round(sum(devs) / len(devs), 6) if devs else None},
+            "tucked": tucked, "edgeStepM": step, "offsetM": offset, "regionFaces": len(region),
+            "note": "deviation: each vertex's distance from the reference's surface, less the offset; the side columns "
+                    "count their edgeStep in it"}
+
+
+# ---------------------------------------------------------------------------------------------------- retopo_regions
+# ONE QUAD RETOPO WHOSE MATERIAL BORDERS LAND ON THE SOURCE'S (2026-12-11, FOUND 2026-12-02): retopologising each
+# colour region on its own left dense, jagged borders that did not meet. What worked: the whole mesh once (decimate,
+# quads, a SIMPLE subdivision, wrapped onto the source with no relax), each low face labelled from the source, the low
+# border vertices snapped onto the source's border curves (kept apart), a band two rings either side relaxed, doublets
+# dissolved - then split by material, the parts sharing their border positions, so no cracks. retopo_regions is that.
+_RETOPO_KEYS = ("object", "targetFaces", "minSeparation", "bandRings", "relaxIterations", "split", "name",
+                "collection")
+
+
+def _rt_border_segments(co, faces, labels):
+    """The source's material borders: each edge between two faces of different labels, as (p, q, {label a, label b})."""
+    owners = {}
+    for fi, f in enumerate(faces):
+        for k in range(len(f)):
+            a, b = f[k], f[(k + 1) % len(f)]
+            owners.setdefault((min(a, b), max(a, b)), []).append(fi)
+    out = []
+    for (a, b), fs in owners.items():
+        if len(fs) == 2 and labels[fs[0]] != labels[fs[1]]:
+            out.append((co[a], co[b], frozenset((labels[fs[0]], labels[fs[1]]))))
+    return out
+
+
+def _rt_border_verts(nverts, faces, labels):
+    """{vertex: the set of labels of the faces round it} for the vertices where two or more labels meet."""
+    around = [set() for _ in range(nverts)]
+    for fi, f in enumerate(faces):
+        for v in f:
+            around[v].add(labels[fi])
+    return {v: frozenset(s) for v, s in enumerate(around) if len(s) > 1}
+
+
+def _rt_nearest_on_segment(p, a, b):
+    ab = [b[k] - a[k] for k in range(3)]
+    den = sum(x * x for x in ab)
+    t = 0.0 if den <= 0.0 else max(0.0, min(1.0, sum((p[k] - a[k]) * ab[k] for k in range(3)) / den))
+    return tuple(a[k] + ab[k] * t for k in range(3))
+
+
+def _rt_snap(points, segments, min_sep):
+    """Snap each low border vertex {v: (point, labels)} onto the nearest source border segment between the same two
+    labels (any border when its own pair has none), nearest first; a snap closer than min_sep to one already taken is
+    left where it was. Returns ({v: new point}, [distance moved], [v left unsnapped])."""
+    cands = []
+    for v, (p, labs) in points.items():
+        pool = [s for s in segments if s[2] == labs] or segments
+        if not pool:
+            continue
+        q = min((_rt_nearest_on_segment(p, a, b) for a, b, _l in pool), key=lambda x: math.dist(x, p))
+        cands.append((math.dist(p, q), v, q))
+    cands.sort()
+    taken, moved, dists, left = [], {}, [], []
+    for d, v, q in cands:
+        if any(math.dist(q, t) < min_sep for t in taken):
+            left.append(v)
+            continue
+        taken.append(q)
+        moved[v] = q
+        dists.append(d)
+    return moved, dists, left
+
+
+def _rt_rings(nverts, edges, seeds, k):
+    """The vertices within k edge rings of the seeds (the seeds included)."""
+    nbr = [[] for _ in range(nverts)]
+    for a, b in edges:
+        nbr[a].append(b)
+        nbr[b].append(a)
+    got, front = set(seeds), set(seeds)
+    for _ in range(k):
+        front = {w for v in front for w in nbr[v]} - got
+        got |= front
+    return got
+
+
+def _rt_relax(co, edges, movable, iters, project=None):
+    """Laplacian smoothing of the movable vertices only (each to its neighbours' mean, then `project`ed back onto the
+    surface when given), the rest held. Returns the new positions."""
+    nbr = [[] for _ in co]
+    for a, b in edges:
+        nbr[a].append(b)
+        nbr[b].append(a)
+    pos = [tuple(p) for p in co]
+    for _ in range(iters):
+        nxt = list(pos)
+        for v in movable:
+            if not nbr[v]:
+                continue
+            m = tuple(sum(pos[w][k] for w in nbr[v]) / len(nbr[v]) for k in range(3))
+            nxt[v] = project(m) if project else m
+        pos = nxt
+    return pos
+
+
+def _rt_doublets(nverts, faces, boundary=frozenset()):
+    """Interior vertices used by exactly two faces (a doublet: two quads folded over one vertex)."""
+    count = [0] * nverts
+    for f in faces:
+        for v in f:
+            count[v] += 1
+    return [v for v in range(nverts) if count[v] == 2 and v not in boundary]
+
+
+def _rt_label_mesh(mesh, materials, labels):
+    # new_from_object normally inherits the slots. Both split copies inherit this same list.
+    for index, material in enumerate(materials):
+        if index >= len(mesh.materials):
+            mesh.materials.append(material)
+    for face, label in zip(mesh.polygons, labels):
+        face.material_index = label
+
+
+def op_retopo_regions(params):
+    """One quad retopology of a closed mesh whose material borders land on the source's borders, optionally split into
+    one object per material that share their border positions.
+
+    params:
+      object (str, required)   the source: a closed mesh with material regions (material_index)
+      targetFaces (int)        about this many quads, default 2000, 50-200000
+      minSeparation (m)        snapped border vertices kept at least this far apart, default 0.003
+      bandRings (int)          vertices within this many rings of a border are relaxed, default 2, 0-10
+      relaxIterations (int)    default 10, 0-200
+      split (bool)             also one object per material, default false
+      name (str)               default <object>_Retopo; collection (str)
+    The pipeline: a copy decimated to a quarter of targetFaces' triangles' worth, its triangles joined into quads, a
+    SIMPLE subdivision, wrapped onto the source (nearest surface point, no relax); each low face takes the material of
+    the source face nearest its centre; the low border vertices snap onto the source's border edges between the same
+    two materials (nearest first, minSeparation apart); the band round the borders relaxes and is put back on the source;
+    doublets are dissolved. Reply: faces, quadShare, deviation {maxM, meanM} (low vertices to the source surface), the
+    border snap {vertices, snapped, left, maxM, meanM}, doublets dissolved, faces per material, the split objects.
+    """
+    tail = "NOTHING was created."
+    reject_unknown(params, _RETOPO_KEYS, "retopo_regions")
+    # Preserve the old name-only source spelling. With object given, name places the output.
+    source_key = "name" if params.get("object") is None and params.get("name") is not None else "object"
+    src = get_object(take(params, source_key, required=True, kind=str), want_mesh=True)
+    me = src.data
+    if len(me.polygons) < 8:
+        raise MifOpError("'%s' has %d faces; there is nothing to retopologise. %s" % (src.name, len(me.polygons), tail))
+    if len({p.material_index for p in me.polygons}) < 2:
+        raise MifOpError("'%s' has one material region; retopo_regions keeps borders between regions - use a remesh "
+                         "for a single region. %s" % (src.name, tail))
+    target = take_int(params, "targetFaces", default=2000)
+    min_sep = take_float(params, "minSeparation", default=0.003)
+    rings = take_int(params, "bandRings", default=2)
+    iters = take_int(params, "relaxIterations", default=10)
+    for key, val, lo, hi in (("targetFaces", target, 50, 200000), ("minSeparation", min_sep, 0.0, 1.0),
+                             ("bandRings", rings, 0, 10), ("relaxIterations", iters, 0, 200)):
+        if not lo <= val <= hi:
+            raise MifOpError("%s is %g to %g, got %g. %s" % (key, lo, hi, val, tail))
+    split = take_bool(params, "split", default=False)
+    name = take(params, "name", default="%s_Retopo" % src.name, kind=str)
+    import bmesh                                                       # noqa: PLC0415
+    from mathutils import Vector                                       # noqa: PLC0415
+    from mathutils.bvhtree import BVHTree                              # noqa: PLC0415
+    from .ops_create import _created, _link_new, _resolve_collection   # noqa: PLC0415
+    coll = _resolve_collection(params)
+    # THE SOURCE, in its own space: the new object takes its matrix, so every distance below is scaled by it
+    scale = max(abs(s) for s in src.matrix_world.to_scale()) or 1.0
+    sep_local = min_sep / scale
+    s_co = [tuple(v.co) for v in me.vertices]
+    s_faces = [list(p.vertices) for p in me.polygons]
+    s_lab = [p.material_index for p in me.polygons]
+    tree = BVHTree.FromPolygons([v.co.copy() for v in me.vertices], [tuple(f) for f in s_faces])
+    segments = _rt_border_segments(s_co, s_faces, s_lab)
+    # COMMIT from here: scratch objects for the modifier stack, removed before the reply
+    scratch = []
+    try:
+        tris = sum(len(f) - 2 for f in s_faces)
+        work = bpy.data.objects.new("_mif_retopo_work", me.copy())
+        scratch.append(work)
+        bpy.context.scene.collection.objects.link(work)
+        work.matrix_world = src.matrix_world
+        dec = work.modifiers.new("dec", "DECIMATE")
+        dec.decimate_type = "COLLAPSE"
+        dec.ratio = max(1e-4, min(1.0, (target / 2.0) / max(1, tris)))
+        dg = bpy.context.evaluated_depsgraph_get()
+        low = bpy.data.meshes.new_from_object(work.evaluated_get(dg))
+        bm = bmesh.new()
+        bm.from_mesh(low)
+        bmesh.ops.join_triangles(bm, faces=bm.faces[:], angle_face_threshold=math.radians(40),
+                                 angle_shape_threshold=math.radians(40))
+        bm.to_mesh(low)
+        bm.free()
+        work2 = bpy.data.objects.new("_mif_retopo_wrap", low)
+        scratch.append(work2)
+        bpy.context.scene.collection.objects.link(work2)
+        work2.matrix_world = src.matrix_world
+        sub = work2.modifiers.new("sub", "SUBSURF")
+        sub.subdivision_type = "SIMPLE"
+        sub.levels = sub.render_levels = 1
+        wrap = work2.modifiers.new("wrap", "SHRINKWRAP")
+        wrap.wrap_method = "NEAREST_SURFACEPOINT"
+        wrap.target = src
+        dg = bpy.context.evaluated_depsgraph_get()
+        out_me = bpy.data.meshes.new_from_object(work2.evaluated_get(dg))
+        assign_id_name(out_me, name, bpy.data.meshes)      # a taken name never renames its holder
+    finally:
+        meshes = [ob.data for ob in scratch]
+        remove_objects(scratch)
+        for data in meshes:
+            if data is not None and data.users == 0:
+                bpy.data.meshes.remove(data)
+    # LABEL each low face from the source face nearest its centre
+    l_co = [tuple(v.co) for v in out_me.vertices]
+    l_faces = [list(p.vertices) for p in out_me.polygons]
+    labels = []
+    for p in out_me.polygons:
+        hit = tree.find_nearest(p.center)
+        labels.append(s_lab[hit[2]] if hit[2] is not None else 0)
+    edges = sorted({(min(a, b), max(a, b)) for f in l_faces for a, b in zip(f, f[1:] + f[:1])})
+    border = _rt_border_verts(len(l_co), l_faces, labels)
+    moved, dists, left = _rt_snap({v: (l_co[v], labs) for v, labs in border.items()}, segments, sep_local)
+    for v, q in moved.items():
+        l_co[v] = q
+    band = _rt_rings(len(l_co), edges, list(border), rings) - set(border)
+
+    def project(p):
+        hit = tree.find_nearest(Vector(p))
+        return tuple(hit[0]) if hit[0] is not None else p
+    l_co = _rt_relax(l_co, edges, sorted(band), iters, project)
+    for v, p in enumerate(l_co):
+        out_me.vertices[v].co = p
+    _rt_label_mesh(out_me, me.materials, labels)
+    bm = bmesh.new()
+    bm.from_mesh(out_me)
+    bm.verts.ensure_lookup_table()
+    dbl = [bm.verts[v] for v in _rt_doublets(len(l_co), l_faces, frozenset(border))]
+    if dbl:
+        bmesh.ops.dissolve_verts(bm, verts=dbl)
+    bm.to_mesh(out_me)
+    bm.free()
+    out_me.update()
+    obj = bpy.data.objects.new(name, out_me)
+    obj.matrix_world = src.matrix_world
+    _link_new(obj, coll)
+    made = _created(obj, coll, "MESH", "retopo_regions", name)
+    devs = [tree.find_nearest(v.co)[3] * scale for v in out_me.vertices]
+    quads = sum(1 for p in out_me.polygons if len(p.vertices) == 4)
+    per = {}
+    for p in out_me.polygons:
+        key = out_me.materials[p.material_index].name if p.material_index < len(out_me.materials) and \
+            out_me.materials[p.material_index] else str(p.material_index)
+        per[key] = per.get(key, 0) + 1
+    parts = []
+    if split:
+        for idx in sorted({p.material_index for p in out_me.polygons}):
+            part_me = out_me.copy()
+            bmp = bmesh.new()
+            bmp.from_mesh(part_me)
+            bmesh.ops.delete(bmp, geom=[f for f in bmp.faces if f.material_index != idx], context="FACES")
+            bmp.to_mesh(part_me)
+            bmp.free()
+            label = out_me.materials[idx].name if idx < len(out_me.materials) and out_me.materials[idx] else str(idx)
+            part = bpy.data.objects.new("%s_%s" % (name, label), part_me)
+            part.matrix_world = src.matrix_world
+            _link_new(part, coll)
+            parts.append({"object": part.name, "material": label, "faces": len(part_me.polygons)})
+    back = bpy.data.objects[obj.name].data
+    part_faces = sum(len(bpy.data.objects[p["object"]].data.polygons) for p in parts)
+    return {**made, "object": obj.name, "faces": len(out_me.polygons),
+            "readBack": {"vertices": len(back.vertices), "faces": len(back.polygons), "splitFaces": part_faces if split else None,
+                         "matches": len(back.polygons) == sum(per.values()) and (not split or part_faces == len(back.polygons))},
+            "quadShare": round(quads / max(1, len(out_me.polygons)), 4),
+            "deviation": {"maxM": round(max(devs), 6) if devs else None,
+                          "meanM": round(sum(devs) / len(devs), 6) if devs else None},
+            "borderSnap": {"vertices": len(border), "snapped": len(moved), "left": len(left),
+                           "maxM": round(max(dists) * scale, 6) if dists else None,
+                           "meanM": round(sum(dists) / len(dists) * scale, 6) if dists else None},
+            "bandRelaxed": len(band), "doubletsDissolved": len(dbl), "facesPerMaterial": per,
+            "split": parts or None, "sourceBorderEdges": len(segments)}
+
+
 op_set_mesh_vertices.__doc__ = _set_mesh_vertices_core.__doc__   # describe_op reads the op's own docstring
 
 OPS = {
@@ -2097,6 +3404,9 @@ OPS = {
     "read_mesh_data": op_read_mesh_data,
     "set_mesh_vertices": op_set_mesh_vertices,
     "set_custom_normals": op_set_custom_normals,
+    "regions_from_texture": op_regions_from_texture,
+    "loft_strip_on_surface": op_loft_strip_on_surface,
+    "retopo_regions": op_retopo_regions,
     "transfer_mesh_data": op_transfer_mesh_data,
     "transfer_shape_keys": op_transfer_shape_keys,
     "set_mesh_attribute": op_set_mesh_attribute,

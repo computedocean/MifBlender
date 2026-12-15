@@ -100,7 +100,7 @@ Terms are defined the way this book uses them. The chapter in parentheses is whe
 
 **Rotation mode.** How an object or bone stores its rotation: Euler angles, quaternion or axis-angle. Keys must match it. (Chapters 7, 8)
 
-**Script tool.** The tool that runs Python inside Blender, `run_python`. On by default, with no sandbox. For math and loops. (Chapters 1, 2)
+**Script tool.** The tool that runs Python inside Blender, `run_python`. On by default, with no sandbox. For math and loops. From 1.5.6 it stops a runaway script after `timeout_seconds` (600 by default, 0 for none) and returns what the script printed so far. (Chapters 1, 2)
 
 **Settle speed.** The speed under which a settle tool calls rigid bodies or cloth at rest. A rest pose is judged by it, never by position. (Chapter 11)
 

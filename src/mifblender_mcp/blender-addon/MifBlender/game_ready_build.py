@@ -68,8 +68,13 @@ def finish(endpoint, before, response):
     if isinstance(response.get("gameReady"), dict):
         return response           # the op ran its own, richer verdict (mesh_quality's, with the budget); this one would replace it
     try:
-        new = [bpy.data.objects[n] for n in bpy.data.objects.keys()
-               if n not in before and bpy.data.objects[n].type == "MESH"]
+        # COLLISION HULLS ARE NOT RENDER MESHES (1.5.6, spec L13745, found 2026-12-10): every build_kit_piece wall answered
+        # "NOT game-ready: UCX_<name>_00 (no UV layer) and 3 more" and offered the recipe on each hull. A hull never takes
+        # a UV layer; collision_hull_check owns them.
+        from .ops_handoff import _HULL_PREFIXES                      # noqa: PLC0415
+        made = [bpy.data.objects[n] for n in bpy.data.objects.keys()
+                if n not in before and bpy.data.objects[n].type == "MESH"]
+        new = [o for o in made if not o.name.startswith(_HULL_PREFIXES)]
         if not new:
             return response
         fixed = []
@@ -93,7 +98,9 @@ def finish(endpoint, before, response):
                 bad.append({"object": o.name, "reasons": why,
                             "recipe": "bl_recipe_game_ready(object=%r%s)" % (o.name, ", target=%r" % STATE["target"] if STATE["target"] else "")})
         ok = not bad
-        gr = {"ok": ok, "checked": min(len(new), _MAX), "ranRecipe": bool(fixed),
+        # `pass` AS WELL AS `ok` (2026-12-11, audit A-03): mesh_quality's verdict carries `pass` under the same key
+        # gameReady, and a reader of one shape read the other as false. Both keys now say the same thing here.
+        gr = {"ok": ok, "pass": ok, "checked": min(len(new), _MAX), "ranRecipe": bool(fixed),
               "line": ("game-ready: %d mesh%s checked, none flagged" % (min(len(new), _MAX), "" if len(new) == 1 else "es")) if ok else
                       ("NOT game-ready: %s (%s)" % (bad[0]["object"], ", ".join(bad[0]["reasons"])) +
                        (" and %d more" % (len(bad) - 1) if len(bad) > 1 else "") + " - fix with " + bad[0]["recipe"] + ", or bl_game_ready_on_build(enabled=true) to do it on every build")}
@@ -103,9 +110,11 @@ def finish(endpoint, before, response):
             gr["recipeChanged"] = [{"object": f["object"], "steps": f["steps"]} for f in fixed if f["steps"]]
         if len(new) > _MAX:
             gr["note"] = "only the first %d of %d new meshes were checked" % (_MAX, len(new))
+        if len(made) > len(new):
+            gr["hullsSkipped"] = len(made) - len(new)
         response["gameReady"] = gr
     except Exception as exc:  # noqa: BLE001 - a verdict must never cost the build
-        response["gameReady"] = {"ok": None, "error": "verdict failed: %s" % exc}
+        response["gameReady"] = {"ok": None, "pass": None, "error": "verdict failed: %s" % exc}
     return response
 
 

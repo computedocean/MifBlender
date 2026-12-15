@@ -94,8 +94,9 @@ def record(cap):
 # ------------------------------------------------------------------------------------------------------------ counting
 _READ_PREFIXES = ("list_", "describe_")
 _READ_OPS = frozenset((
+    "material_users", "objects_in_box",  # L12912
     "artifact_inventory", "book", "ping", "scene_info", "object_info", "file_info", "mesh_stats", "inspect_node_output", "image_stats", "ray_cast", "closest_point_on_mesh", "face_info",
-    "vertex_info", "objects_overlap", "mesh_crossing_report", "audit_placement", "points_inside", "compare_to_reference", "evaluate_at_frame", "mesh_quality",
+    "vertex_info", "objects_overlap", "mesh_crossing_report", "audit_placement", "points_inside", "top_coverage", "compare_to_reference", "evaluate_at_frame", "mesh_quality",
     "undo_history", "call_log", "render_status", "render_info", "uv_info", "physics_info", "compositor_info",
     "world_info", "select_edges", "select_faces", "project_mode", "gen_status", "save_file", "export_mesh",
     "read_mesh_data", "export_uv_layout", "export_scene", "export_actions", "export_material_textures", "export_camera", "export_groom", "heightmap_from_mesh", "frame_viewport", "set_viewport_shading", "set_viewport_view", "undo", "redo", "open_file"))
@@ -157,6 +158,21 @@ def _count_set_object_visibility(params):
     return ["object:" + o.name for o in objs]
 
 
+def _count_delete_scene(params):
+    # A SCENE'S REMOVAL UNLINKS ITS OBJECTS (ops_scene.op_delete_scene): one in no other scene is left with no user and
+    # gone at the next save and reload, so each counts, with the scene itself (2026-12-10 audit A-12: delete_scene was
+    # not counted at all). An object also linked into another scene keeps a home and is not counted.
+    name = params.get("name", params.get("scene", params.get("sceneName")))
+    scene = bpy.data.scenes.get(name.strip()) if isinstance(name, str) else None
+    if scene is None:
+        return []                                       # the op refuses it, naming the scene
+    keys = ["scene:" + scene.name]
+    for obj in scene.objects:
+        if not any(s is not scene and s.objects.get(obj.name) is not None for s in bpy.data.scenes):
+            keys.append("object:" + obj.name)
+    return keys
+
+
 def _count_join_objects(params):
     # THE JOIN WRITES ONE OBJECT, the target; a source counts only as a removal, when the join consumes it (2026-11-07,
     # as the Unreal plugin's merge_static_mesh_actors counts since R81: the mesh and its actor, plus each piece only when
@@ -173,6 +189,28 @@ def _count_join_objects(params):
     if params.get("keepSources") is not True:
         keys += ["object:" + n for n in _names(params.get("objects")) + _names(params.get("sources"))]
     return keys
+
+
+def _join_precheck(params):
+    """A capped join is refused BEFORE its preview id when the join itself would refuse it for an object it cannot
+    select (ops_create.join_unreachable, the commit's own check). FOUND 2026-12-10: a 29-object join previewed with a
+    hidden target listed as fine, and its commit was refused. A mesh join checks this; an armature join does not."""
+    from .ops_create import join_selection, join_unreachable, join_unreachable_message
+    target = bpy.data.objects.get(params.get("target")) if isinstance(params.get("target"), str) else None
+    if target is None or target.type != "MESH":
+        return
+    if params.get("pattern") is not None or params.get("collection") is not None:
+        try:
+            params, _sel = join_selection(params, target)
+        except MifOpError:
+            return                                      # the op refuses it, naming why
+    sources = [bpy.data.objects.get(n) for n in _names(params.get("objects")) + _names(params.get("sources"))]
+    bad = join_unreachable([target] + [o for o in sources if o is not None])
+    if bad:
+        raise MifCapped("join_objects is over the change cap, and its commit would be refused too, so no preview was "
+                        "made: " + join_unreachable_message(bad),
+                        {"capped": True, "nothingWritten": True, "unreachable": bad[:_SHOWN],
+                         "unreachableTotal": len(bad)})
 
 
 def _count_import_mesh(params):
@@ -276,6 +314,7 @@ COUNTERS = {
     "fit_mesh": _count_fit_mesh,
     "separate_mesh": _count_separate_mesh,
     "set_object_visibility": _count_set_object_visibility,
+    "delete_scene": _count_delete_scene,
 }
 # batch's preview is the cap's own (a fingerprint of its targets); every op with a plan in ops_preview.py previews through
 # the bulk preview handshake instead (gate below).
@@ -283,7 +322,36 @@ COUNTERS = {
 # separate and a 170-part delete were refused over the cap with no way on but batches, and a driver that missed the
 # refusal went on as if the delete had happened. Each now answers the targets and a previewId, and {previewId} alone runs
 # exactly the stored request once - the decided cap is kept, the person still sees the list, and it is one call more.
-PREVIEWABLE = ("batch", "join_objects", "separate_mesh", "delete_object")
+# set_object_visibility PREVIEWS TOO (FOUND 2026-12-10): a collection-wide visibility change of 30 objects sent directly
+# was refused "has no preview", while the same op inside a batch stopped at the cap with a previewId that committed.
+# delete_scene too (1.5.6, audit A-12): one scene's removal cannot be split, so a refusal would leave no way on.
+PREVIEWABLE = ("batch", "join_objects", "separate_mesh", "delete_object", "set_object_visibility", "delete_scene")
+
+
+def _count_duplicate_object(params, index):
+    """A batch's duplicate_object: EACH COPY IS A NEW OBJECT, and each counts (FOUND 2026-12-05: 83 duplicate_object
+    creates of a few sources counted as those few sources, so the batch ran uncapped while 85 set_parent edits of the same
+    shape were capped). A copy is keyed by the name it asks for - names[i], or source + suffix - else by its op and
+    source; includeChildren adds each child copied with it. The source itself changes only when hide 'original' hides it."""
+    srcs = _names(params.get("objects")) + _names(params.get("object"))
+    wanted = params.get("names")
+    wanted = [wanted] if isinstance(wanted, str) else wanted
+    suffix = params.get("suffix")
+    keys = []
+    for i, src in enumerate(srcs):
+        if isinstance(wanted, list) and i < len(wanted) and isinstance(wanted[i], str) and wanted[i]:
+            keys.append("object:" + wanted[i])
+        elif isinstance(suffix, str) and suffix:
+            keys.append("object:" + src + suffix)
+        else:
+            keys.append("new:ops[%d].duplicate_object.%s" % (index, src))
+        if params.get("includeChildren") is True:
+            obj = bpy.data.objects.get(src)
+            for child in getattr(obj, "children_recursive", None) or ():
+                keys.append("new:ops[%d].duplicate_object.%s/%s" % (index, src, child.name))
+        if str(params.get("hide") or "").lower() == "original":
+            keys.append("object:" + src)
+    return keys
 
 
 def _generic(op, params, index):
@@ -295,6 +363,8 @@ def _generic(op, params, index):
         return ["collection:" + n for n in _names(params.get("collection"))] or ["new:ops[%d].%s" % (index, op)]
     if op == "create_collection":
         return ["collection:" + n for n in _names(params.get("name"))] or ["new:ops[%d].%s" % (index, op)]
+    if op == "duplicate_object":
+        return _count_duplicate_object(params, index)
     keys = []
     for k in _TARGET_KEYS:
         kind = "collection" if k == "collection" else "object"
@@ -352,6 +422,37 @@ def batch_targets(ops):
 # ------------------------------------------------------------------------------------------------------- previews
 _PREVIEWS = {}
 _SERIAL = itertools.count(1)
+_LOADS = [0]                       # files loaded since this module was imported; bumped by _mif_cap_on_load
+
+
+# A PREVIEW BELONGS TO THE FILE IT WAS MADE IN (1.5.6). The store is the Blender's memory, not the file's, so a preview
+# made in one .blend outlived an open_file and committed against the next one wherever that one held data-blocks of the
+# same names and types - the fingerprint checks names, not which file they are in. Every preview records the load it was
+# made under; any load since (open_file, revert, the File menu, a script) makes it uncommittable. A save, even one that
+# repoints the session to a new path, is not a load: the data a preview listed is still the data in memory.
+def _mif_cap_on_load(*_args):
+    _LOADS[0] += 1
+
+
+def _install_load_handler():
+    """ops_undo._install_load_handler's shape and reasons: at import, persistent, replaced by name, and guarded for the
+    stub bpy the offline suites import under."""
+    handlers = getattr(getattr(bpy, "app", None), "handlers", None)
+    if handlers is None or not hasattr(handlers, "load_post"):
+        return False
+    for h in [h for h in handlers.load_post if getattr(h, "__name__", "") == "_mif_cap_on_load"]:
+        handlers.load_post.remove(h)
+    persistent = getattr(handlers, "persistent", None)
+    handlers.load_post.append(persistent(_mif_cap_on_load) if persistent else _mif_cap_on_load)
+    return True
+
+
+_install_load_handler()
+
+
+def file_identity():
+    """What a stored preview records of the file it was made in: the load it was made under and the path then."""
+    return {"load": _LOADS[0], "file": getattr(getattr(bpy, "data", None), "filepath", "") or ""}
 
 
 def _fingerprint(op, params, keys):
@@ -362,7 +463,7 @@ def _fingerprint(op, params, keys):
         kind, _sep, name = k.partition(":")
         holder = {"object": bpy.data.objects, "material": bpy.data.materials, "collection": bpy.data.collections,
                   "objects": bpy.data.objects, "materials": bpy.data.materials,
-                  "collections": bpy.data.collections}.get(kind)
+                  "collections": bpy.data.collections, "scene": bpy.data.scenes}.get(kind)
         found = holder.get(name) if holder is not None else None
         row = [k, found is not None, getattr(found, "type", None)]
         if op == "transform_objects" and found is not None:
@@ -390,6 +491,18 @@ def _prune():
 def new_id():
     """bpv-<Blender pid>-<n>: the pid names the Blender a preview lives in, so a commit sent to another one says so."""
     return "bpv-%d-%d" % (os.getpid(), next(_SERIAL))
+
+
+def store_target_preview(op, params, keys, ttl=PREVIEW_TTL):
+    """Store a TARGET preview - the request, its targets and their fingerprint - and answer its previewId, which
+    take_commit hands back once. What the cap answers over the cap, and what a batch dry run answers when an op in it has
+    no plan with values before (server._batch_dry_run)."""
+    _prune()
+    pid = new_id()
+    now = time.monotonic()
+    _PREVIEWS[pid] = {"op": op, "params": dict(params), "keys": keys, "fingerprint": _fingerprint(op, params, keys),
+                      "created": now, "expires": now + ttl, "ttl": ttl, "spent": False, "made": file_identity()}
+    return pid
 
 
 def _whose(cap):
@@ -437,12 +550,10 @@ def gate(op, params):
             "this would change %d items, over %s of %d, so nothing was written - review the list (changes), then "
             "commit with {\"previewId\": \"%s\"} on %s, and nothing else. To do it in smaller steps, send at most %d "
             "items per call.%s" % (len(keys), _whose(cap), cap["cap"], pid, op, cap["cap"], _RAISE), planned)
+    if op == "join_objects":
+        _join_precheck(params)
     if op in PREVIEWABLE:
-        _prune()
-        pid = new_id()
-        now = time.monotonic()
-        _PREVIEWS[pid] = {"op": op, "params": dict(params), "keys": keys, "fingerprint": _fingerprint(op, params, keys),
-                          "created": now, "expires": now + PREVIEW_TTL, "spent": False}
+        pid = store_target_preview(op, params, keys)
         payload.update(previewId=pid, expiresInSeconds=int(PREVIEW_TTL), dryRun=True)
         why = ""
         if op == "join_objects":
@@ -456,7 +567,10 @@ def gate(op, params):
                    "the pieces can come off a few at a time with mode selection (faces)."
                    % (str(params.get("mode") or "loose").lower(), params.get("object", params.get("name")),
                       len(keys), len(keys) - 1))
-        steps = ("" if op == "separate_mesh" else
+        elif op == "delete_scene":
+            why = (" Removing a scene unlinks its objects; each one in no other scene is left with no user and goes at "
+                   "the next save and reload, so each counts. One removal cannot be split.")
+        steps = ("" if op in ("separate_mesh", "delete_scene") else
                  " To do it in smaller steps, send at most %d items per call." % cap["cap"])
         raise MifCapped(
             "this would change %d items, over %s of %d, so nothing was written - review the list (targets), then "
@@ -523,6 +637,14 @@ def claim(op, params):
     if rec["op"] != op:
         raise MifOpError("previewId %s is a preview of %s and commits only on %s. NOTHING was changed."
                          % (pid, rec["op"], rec["op"]))
+    made = rec.get("made")
+    if made is not None and made["load"] != _LOADS[0]:
+        rec["spent"] = True
+        rec["outcome"] = "another-file"
+        raise MifOpError("previewId %s was made in %s, and a file has been loaded since (%s is open now): a preview commits "
+                         "only in the file it was made in, so NOTHING was changed and the preview is spent. Preview again "
+                         "in this file."
+                         % (pid, made["file"] or "an unsaved file", file_identity()["file"] or "an unsaved file"))
     if rec["spent"]:
         raise MifOpError("previewId %s was already committed (outcome: %s) - a preview commits once. NOTHING was changed."
                          % (pid, rec.get("outcome") or "committed"))
@@ -538,6 +660,20 @@ def take_commit(op, params):
     cannot commit, writing nothing."""
     pid, rec = claim(op, params)
     now = _fingerprint(op, rec["params"], rec["keys"])
+    # THE TARGETS ARE COUNTED AGAIN, NOT ONLY CHECKED (1.5.6): a request that selects by pattern or collection
+    # (set_object_visibility, join_objects) would reach an object made since the preview that the person never saw
+    # listed; the fingerprint checked only the listed ones. A target added or dropped since is drift too.
+    keys_now = (batch_targets(rec["params"].get("ops") or [])[0] if op == "batch"
+                else list(dict.fromkeys(targets_of(op, rec["params"]))))
+    added = [k for k in keys_now if k not in rec["keys"]]
+    dropped = [k for k in rec["keys"] if k not in keys_now]
+    if added or dropped:
+        raise MifCapped("the file changed since preview %s: the request now reaches %d target(s) it did not list and "
+                        "no longer reaches %d it did, so NOTHING was changed and the preview is spent. Call again to "
+                        "preview again." % (pid, len(added), len(dropped)),
+                        {"drift": [{"target": k, "previewed": False, "now": True} for k in added[:_SHOWN]]
+                         + [{"target": k, "previewed": True, "now": False} for k in dropped[:_SHOWN]],
+                         "nothingWritten": True, "previewId": pid})
     if now != rec["fingerprint"]:
         drift = [{"target": a[0], "previewed": a[1:], "now": b[1:]} for a, b in zip(rec["fingerprint"], now) if a != b]
         raise MifCapped("the file changed since preview %s: %d target(s) are not as previewed (drift), so NOTHING was "

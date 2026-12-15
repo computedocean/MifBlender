@@ -1217,7 +1217,7 @@ def op_scene_keyframe_summary(params):
 # ---------------------------------------------------------------------------------------------------- path to curve
 
 MOTION_PATH_TO_CURVE_PARAMS = ("object", "name", "bone", "frameStart", "frameEnd", "step", "curveType", "curveName",
-                               "bakeLocation")
+                               "bakeLocation", "maxPoints")
 
 
 def op_motion_path_to_curve(params):
@@ -1226,8 +1226,9 @@ def op_motion_path_to_curve(params):
 
     object; bone; bakeLocation HEADS (default) | TAILS for a bone; frameStart / frameEnd (default the scene range);
     step (whole frames, default 1; the last frame is always sampled); curveType POLY (default) | BEZIER; curveName
-    (default '<object>_path'). The scene frame is put back. Reply: curve, requestedName, nameWasSuffixed, points,
-    length, maxPointError.
+    (default '<object>_path'); maxPoints (default 50, 0 for none) lists the points read back off the curve, thinned
+    evenly across the path. The scene frame is put back. Reply: curve, requestedName, nameWasSuffixed, points,
+    length, maxPointError, pointList [{frame, co}].
     """
     tail = _TAIL
     reject_unknown(params, MOTION_PATH_TO_CURVE_PARAMS, "motion_path_to_curve")
@@ -1259,6 +1260,9 @@ def op_motion_path_to_curve(params):
     ctype = str(take(params, "curveType", default="POLY", kind=str)).upper()
     if ctype not in ("POLY", "BEZIER"):
         raise MifOpError("curveType is POLY or BEZIER, got %r. %s" % (ctype, tail))
+    max_points = take_int(params, "maxPoints", default=50)
+    if not 0 <= max_points <= 10000:
+        raise MifOpError("maxPoints is how many of the curve's points to list, 0-10000, got %d. %s" % (max_points, tail))
     want = take(params, "curveName", default=None, kind=str) or "%s_path" % (bone or obj.name)
     keep_f, keep_sub = sc.frame_current, sc.frame_subframe
     pts = []
@@ -1295,7 +1299,19 @@ def op_motion_path_to_curve(params):
     return {"curve": got, "requestedName": want, "nameWasSuffixed": got != want, "source": obj.name, "bone": bone,
             "bakeLocation": where if bone is not None else None, "curveType": ctype, "frameStart": lo, "frameEnd": hi,
             "step": step, "points": len(read), "pointsWritten": len(pts), "length": _r(length),
-            "first": [_r(c) for c in pts[0]], "last": [_r(c) for c in pts[-1]], "maxPointError": _r(err)}
+            "first": [_r(c) for c in pts[0]], "last": [_r(c) for c in pts[-1]], "maxPointError": _r(err),
+            **_curve_point_list(frames, read, max_points)}
+
+
+def _curve_point_list(frames, read, max_points):
+    """THE POINTS, READ BACK OFF THE CURVE (2026-12-11): the reply gave a count, the first and the last, so the path
+    could not be read without a second call. Thinned evenly across the whole path to maxPoints (first and last kept)."""
+    if max_points == 0:
+        return {}
+    from .ops_motion import even_sample   # noqa: PLC0415 - motion_paths' sampler, one rule for both
+    idx, _stride = even_sample(len(read), 1, max_points)
+    return {"pointList": [{"frame": frames[i], "co": [_r(c) for c in read[i]]} for i in idx],
+            "pointListTruncated": len(idx) < len(read)}
 
 
 # ---------------------------------------------------------------------------------------------------- markers

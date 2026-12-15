@@ -31,7 +31,7 @@ import os
 
 import bpy
 
-from .ops_common import (MifOpError, check_axis_dict, exclude_rows, finite_float, finite_floats, finite_int, 
+from .ops_common import (move_modifier_first, MifOpError, check_axis_dict, exclude_rows, finite_float, finite_floats, finite_int, 
                          get_object, limit_rows, refuse_outside_write_roots, reject_unknown, rnd, take, take_bool,
                          take_float, take_int, write_rna_property)
 
@@ -42,7 +42,7 @@ _ADDNODE_KEYS = {"group", "tree", "type", "nodeType", "name", "location", "input
                  "properties", "parent", "zone", "library"}
 _LINK_KEYS = {"group", "tree", "fromNode", "fromSocket", "toNode", "toSocket", "remove"}
 _LIST_KEYS = {"group", "tree", "values"}
-_SETNODE_KEYS = {"group", "tree", "node", "properties", "inputs", "label", "location",
+_SETNODE_KEYS = {"group", "tree", "material", "node", "properties", "inputs", "label", "location",
                  # A NODE'S ITEM COLLECTIONS (2026-10-04): zone state, repeat, capture, bake, menu and index-switch items
                  # and a File Output node's slots - add, rename, remove; and the File Output's folder, either build
                  "items", "basePath",
@@ -91,8 +91,14 @@ def _tree(name):
         return owned
     t = bpy.data.node_groups.get(name)
     if t is None:
-        raise MifOpError("no node group named '%s'. create_node_group makes one; the groups in "
-                         "this file are: %s" % (name, ", ".join(sorted(bpy.data.node_groups.keys()))
+        # A MATERIAL'S OWN NAME (1.5.6, spec L12744, found 2026-12-04): a node of an existing material was refused "no
+        # node group named <material>" with nothing saying how to reach it. Every op that takes a tree goes through
+        # here, so the refusal names the address for a material, world or light of that name.
+        owners = [("material", getattr(bpy.data, "materials", None)), ("world", getattr(bpy.data, "worlds", None)),
+                  ("light", getattr(bpy.data, "lights", None))]
+        hint = "".join(" '%s' is a %s: address its node tree as '%s:%s'." % (name, kind, kind, name) for kind, coll in owners if coll is not None and coll.get(name) is not None)
+        raise MifOpError("no node group named '%s'.%s create_node_group makes one; the groups in "
+                         "this file are: %s" % (name, hint, ", ".join(sorted(bpy.data.node_groups.keys()))
                                                 or "(none)"))
     return t
 
@@ -582,6 +588,32 @@ def usable_sockets(collection, name):
     matches = [s for s in collection if s.name == name]
     return ([s for s in matches if getattr(s, "enabled", True)],
             [s for s in matches if not getattr(s, "enabled", True)])
+
+
+# On some builds the displayed name changed but the identifier stayed "Fac".
+_SOCKET_SPELLINGS = {"fac": "factor", "factor": "fac"}
+
+
+def factor_alias(collection, name, *, include_inactive=False):
+    """Try the other Fac/Factor spelling only after a literal lookup misses."""
+    other = _SOCKET_SPELLINGS.get(str(name).strip().lower())
+    if not other:
+        return None
+    inactive = None
+    for sock in collection:
+        if other in (sock.name.lower(), sock.identifier.lower()):
+            if getattr(sock, "enabled", True):
+                return sock
+            if include_inactive and inactive is None:
+                inactive = sock
+    return inactive
+
+
+def factor_resolved_from(name, sock):
+    """An old identifier can match even when the socket's displayed name changed."""
+    if sock is not None and _SOCKET_SPELLINGS.get(str(name).strip().lower()) == sock.name.lower():
+        return name
+    return None
 
 
 def socket_label(sock):
@@ -1369,6 +1401,9 @@ def _input_socket(node, key, tail=_NODE_GONE):
             raise MifOpError("input '%s' of '%s' is INACTIVE at this node's current settings, so a value "
                              "written to it would never be read. %s" % (key, node.name, tail))
         return by_id[0], None
+    alias = factor_alias(node.inputs, key)
+    if alias is not None:
+        return alias, "'%s' is called '%s' on this build." % (key, alias.name)
     if key.isdigit() and 0 <= int(key) < len(node.inputs):
         sock = node.inputs[int(key)]
         if not getattr(sock, "enabled", True):
@@ -1641,7 +1676,7 @@ def _find_socket(node, name, collection):
         idx = int(name)
         if 0 <= idx < len(collection):
             return collection[idx]
-    return None
+    return factor_alias(collection, name, include_inactive=True)
 
 
 def _principled_fallback(node, name):
@@ -1785,7 +1820,7 @@ def op_link_group_nodes(params):
     ts = _find_socket(tn, ts_name, tn.inputs) if ts_name else (tn.inputs[0] if tn.inputs else None)
     # THE VERSION-RENAME FALLBACK, tried only after the literal name has failed so it can never
     # shadow a socket that really is called that on this build.
-    ts_alias = None
+    ts_alias = factor_resolved_from(ts_name, ts)
     if ts is None and ts_name:
         ts = _principled_fallback(tn, ts_name)
         if ts is not None:
@@ -1833,6 +1868,7 @@ def op_link_group_nodes(params):
             # WHICH SPELLING THIS BUILD USED, when the name asked for was another version's. Null
             # when the socket really is called what the caller called it.
             "toSocketResolvedFrom": (ts_name if ts_alias else None),
+            "fromSocketResolvedFrom": factor_resolved_from(fs_name, fs),
             "fromIdentifier": fs_id, "toIdentifier": ts_id,
             # A NAME SEVERAL LIVE SOCKETS SHARE (2026-11-09): a Mix Shader's two inputs are both Shader, and the first
             # was taken without a word.
@@ -2085,7 +2121,8 @@ def op_set_node_property(params):
     touch is snapshotted first and put back on any refusal, so the sentence is now true.
 
     params:
-      group / tree (str, required)   the tree, by any of the addresses above
+      group / tree (str, required)   the tree, by any of the addresses above; or
+      material (str)                 a material's node tree by the material's name (same as group 'material:<name>')
       node (str, required)           the node's name within that tree
       properties (dict)              property -> value, validated against that node's own type
       inputs (dict)                  input socket -> value, by name, identifier ("Value_001") or index;
@@ -2107,7 +2144,15 @@ def op_set_node_property(params):
         "value": "name the property and give its value - this op takes one property at a time so "
                  "the refusal can name the exact one that was wrong.",
     })
-    tree = _tree(take(params, "group", "tree", required=True, kind=str))
+    mat_name = take(params, "material", default=None, kind=str)
+    if mat_name is not None:
+        if params.get("group") is not None or params.get("tree") is not None:
+            raise MifOpError("pass material (a material's node tree) OR group / tree, not both. NOTHING was changed.")
+        if bpy.data.materials.get(mat_name) is None:
+            raise MifOpError("no material named '%s'. NOTHING was changed." % mat_name)
+        tree = _tree("material:%s" % mat_name)
+    else:
+        tree = _tree(take(params, "group", "tree", required=True, kind=str))
     node_name = str(take(params, "node", required=True, kind=str))
     node = tree.nodes.get(node_name)
     if node is None:
@@ -2336,7 +2381,9 @@ def _copy_node(src, dst_tree, offset):
     if getattr(src, "mapping", None) is not None and hasattr(src.mapping, "curves"):
         _copy_curves(src, dst)
     dst.location = (src.location[0] - offset[0], src.location[1] - offset[1])
-    for sa, sb in zip(src.inputs, dst.inputs):
+    # OUTPUTS TOO (audit blender#4, 2026-12-11): a Value node's number and an RGB node's colour are their OUTPUT's
+    # default_value; only inputs were copied, so a grouped Value read 0.5 and an RGB grey, and the check passed
+    for sa, sb in [*zip(src.inputs, dst.inputs), *zip(src.outputs, dst.outputs)]:
         if hasattr(sa, "default_value") and hasattr(sb, "default_value"):
             try:
                 sb.default_value = _copy_value(sa.default_value)
@@ -2349,7 +2396,18 @@ def _settings_view(node):
     """What must survive the copy, as comparable data."""
     row = node_readback(node, values=True)
     return {"settings": row.get("settings"), "colorRamp": row.get("colorRamp"),
-            "inputs": {i.get("identifier"): i.get("value") for i in row.get("inputs") or [] if "value" in i}}
+            "inputs": {i.get("identifier"): i.get("value") for i in row.get("inputs") or [] if "value" in i},
+            # the copy is checked on what it was missed on (audit blender#4): Value's and RGB's own value
+            "outputs": {getattr(o, "identifier", o.name): _plain_value(o.default_value) for o in node.outputs
+                        if hasattr(o, "default_value")}}
+
+
+def _plain_value(val):
+    """An output's default_value as comparable data: floats rounded to 6 places, arrays as lists."""
+    val = _copy_value(val)
+    if isinstance(val, tuple):
+        return [round(v, 6) if isinstance(v, float) else v for v in val]
+    return round(val, 6) if isinstance(val, float) else val
 
 
 def _has_items_or_zone(node):
@@ -4961,17 +5019,23 @@ def _run_as_modifier(obj, tree, mode, plan, tail):
     tmp = tree.copy()
     attr = None
     mod = None
+    # A NAME THE MESH DOES NOT HOLD (audit blender#16, 2026-12-11): the cleanup removed any attribute called
+    # mif_tool_selection, so a person's own attribute of that name was deleted by a run that never made one
+    held = obj.data.attributes if obj.type == "MESH" else None
+    sel_name, i = _TOOL_SELECTION_ATTR, 1
+    while held is not None and held.get(sel_name) is not None:
+        sel_name, i = "%s_%d" % (_TOOL_SELECTION_ATTR, i), i + 1
     try:
         for n in [n for n in tmp.nodes if n.bl_idname == _TOOL_SELECTION]:
             for out in n.outputs:
                 for link in list(out.links):
                     na = tmp.nodes.new("GeometryNodeInputNamedAttribute")
                     na.data_type = "BOOLEAN" if out.type == "BOOLEAN" else "FLOAT"
-                    na.inputs["Name"].default_value = _TOOL_SELECTION_ATTR
+                    na.inputs["Name"].default_value = sel_name
                     tmp.links.new(na.outputs["Attribute"], link.to_socket)
             tmp.nodes.remove(n)
         if reads_selection:
-            attr = obj.data.attributes.new(_TOOL_SELECTION_ATTR, "BOOLEAN", "POINT")
+            attr = obj.data.attributes.new(sel_name, "BOOLEAN", "POINT")
             sel = [False] * len(obj.data.vertices)
             obj.data.vertices.foreach_get("select", sel)
             attr.data.foreach_set("value", sel)
@@ -4989,9 +5053,8 @@ def _run_as_modifier(obj, tree, mode, plan, tail):
                 applied[name] = getattr(got, "name", got)
                 if hasattr(got, "__len__") and not isinstance(got, str):
                     applied[name] = [round(float(x), 6) for x in got]
-        while obj.modifiers[0] != mod:
-            with bpy.context.temp_override(object=obj, active_object=obj):
-                bpy.ops.object.modifier_move_up(modifier=mod.name)
+        with bpy.context.temp_override(object=obj, active_object=obj):
+            move_modifier_first(obj, mod, tail)
         with bpy.context.temp_override(object=obj, active_object=obj, selected_objects=[obj],
                                        selected_editable_objects=[obj]):
             bpy.ops.object.modifier_apply(modifier=mod.name)
@@ -5003,7 +5066,8 @@ def _run_as_modifier(obj, tree, mode, plan, tail):
     finally:
         if mod is not None and mod.name in obj.modifiers:
             obj.modifiers.remove(mod)
-        gone = obj.data.attributes.get(_TOOL_SELECTION_ATTR) if obj.type == "MESH" else None
+        # only the attribute this call made
+        gone = obj.data.attributes.get(sel_name) if obj.type == "MESH" and attr is not None else None
         if gone is not None:
             obj.data.attributes.remove(gone)
         bpy.data.node_groups.remove(tmp)

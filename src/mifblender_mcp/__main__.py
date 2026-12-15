@@ -24,6 +24,9 @@ def main():
     if args and args[0] == "setup":
         from mifblender_mcp import setup_cli
         return setup_cli.main(args[1:])
+    if args and args[0] == "serve-headless":
+        from mifblender_mcp import setup_cli
+        return setup_cli.serve_headless(args[1:])
     if args and args[0] in ("--version", "-V"):
         from mifblender_mcp import __version__
         print(__version__)
@@ -31,7 +34,8 @@ def main():
     if args and args[0] in ("--help", "-h", "help"):
         print("mifblender-mcp          start the MCP server (your AI app does this)\n"
               "mifblender-mcp setup    connect your AI apps and install the Blender add-on\n"
-              "mifblender-mcp setup --help    every setup option")
+              "mifblender-mcp setup --help    every setup option\n"
+              "mifblender-mcp serve-headless  serve the add-on from a background Blender (a server, CI); --help")
         return 0
     if args:
         print("mifblender-mcp: unknown argument %r. Try --help." % args[0], file=sys.stderr)

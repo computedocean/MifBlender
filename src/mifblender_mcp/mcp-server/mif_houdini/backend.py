@@ -26,6 +26,10 @@ try:
     import mif_credentials as _CRED        # beside this package, in tools/mcp-server
 except ImportError:                         # pragma: no cover - only a stripped copy
     _CRED = None
+try:
+    import mif_connector as _MC        # beside this package: where the connector is when this package lacks it
+except ImportError:                         # pragma: no cover - only a stripped copy
+    _MC = None
 
 PROTOCOL = 1
 MINIMUM_HOUDINI = (19, 5)
@@ -335,6 +339,9 @@ def _resolve(pid=None):
                     "error": "no Houdini with pid %s is listening (registry %s); hou_instances lists the live ones"
                              % (want, registry_dir())}
     if not rows:
+        gone = _MC.missing("Houdini", ADDON_DIR) if _MC else None   # no connector in this package: say where it is
+        if gone:
+            return dict(gone, editorState="noInstance", retryable=False)
         return {"ok": False, "editorState": "noInstance", "retryable": True, "ran": False,
                 "error": _NO_INSTANCE % registry_dir()}
     if len(rows) > 1:
@@ -444,6 +451,9 @@ def _instance_changed(out, rid, pid, started):
 
 def _houdini(endpoint, /, _timeout=None, _pid=None, **payload):
     """Call one endpoint on the pinned (or only) Houdini. Never raises. None means "not given" and is dropped."""
+    gone = _MC.missing("Houdini", ADDON_DIR) if _MC else None   # the Unreal packages carry no connector (mif_connector)
+    if gone:
+        return gone
     payload = {k: v for k, v in payload.items() if v is not None}
     bad = _check_params(endpoint, payload)
     if bad:

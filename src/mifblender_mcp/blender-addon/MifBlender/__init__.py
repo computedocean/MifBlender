@@ -23,7 +23,7 @@ controls live in the 3D viewport N-panel under the "MifBridge" tab.
 bl_info = {
     "name": "MifBlender (MifBridge backend)",
     "author": "Mifsopo",
-    "version": (1, 5, 5),
+    "version": (1, 5, 6),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > MifBridge",
     "description": "Framed-JSON socket backend so the MifBridge MCP server can drive "
@@ -589,7 +589,13 @@ def _deferred_autostart():
     fresh enable."""
     settings = prefs()
     _migrate_token_mode(settings)       # before the server reads it; saved with the preferences below
-    if settings is None or settings.auto_start:
+    # A SERVER ALREADY STARTED IS LEFT ALONE (1.5.6, found 2026-12-07): `blender --python-expr "...start_server(port=8872)"`
+    # ran before this deferred timer, which then restarted the server on the port preference (8792, then 8802), so the
+    # caller's port was silently dropped. Auto-start starts a server; it never replaces one somebody started.
+    if _server is not None and _server.running:
+        print("[MifBlender] auto-start skipped: the server already listens on :%s (started before auto-start ran)"
+              % getattr(_server, "port", "?"))
+    elif settings is None or settings.auto_start:
         start_server()
     persist_preferences("enabled")      # Auto-Save off: the enable would last this session only
     return None  # one-shot: do not re-arm

@@ -274,6 +274,9 @@ def _weight_stats(entry):
             "total": round(entry[4], 6) if entry else 0.0}
 
 
+_VG_DEFAULT_ROWS = 25
+
+
 def op_list_vertex_groups(params):
     """Vertex groups on a mesh object - the bone-weight assignment groups a skinned mesh needs
     one per deforming bone. Reports which groups actually have any vertex assigned, since a
@@ -287,8 +290,17 @@ def op_list_vertex_groups(params):
 
     nameContains (2026-12-04) keeps the groups whose name holds it - list_bones' case-sensitive rule - and is echoed in
     the reply; a zero carries emptyResult (ops_common.empty_listing)."""
-    reject_unknown(params, {"object", "name", "limit", "nameExcludes", "region", "nameContains"},
-                  "list_vertex_groups")
+    reject_unknown(params, {"object", "name", "limit", "nameExcludes", "region", "nameContains", "nonzeroOnly",
+                            "brief", "all"}, "list_vertex_groups")
+    # A BOUNDED DEFAULT (2026-12-11, found 2026-12-06): a garment skinned to a 288-bone rig printed every group, ~200
+    # of them empty (~30k tokens). nonzeroOnly drops the groups that weight nothing; brief keeps name and
+    # weightedVertexCount per row; and with neither limit nor all, a mesh past _VG_DEFAULT_ROWS groups answers that
+    # many rows (truncated, with the true count) - emptyGroups always counts the empty ones.
+    nonzero_only = take_bool(params, "nonzeroOnly", default=False)
+    brief = take_bool(params, "brief", default=False)
+    show_all = take_bool(params, "all", default=False)
+    if show_all and params.get("limit") is not None:
+        raise MifOpError("pass limit or all, not both. NOTHING was read.")
     obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
     from .ops_garment import parse_region    # noqa: PLC0415 - one region grammar for the garment measurements
     from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
@@ -346,11 +358,22 @@ def op_list_vertex_groups(params):
     # vertex groups are mostly DEF-, MCH- and ORG- families, and a limit alone hands a caller twenty rows of the
     # family they were trying to look past. nameContains (list_bones' case-sensitive rule) narrows the rows the same
     # way; regionDominant and influences stay the whole mesh's, as they do under nameExcludes.
+    empty_groups = sum(1 for r in rows if not r["influencesGeometry"])
     if filt:
         rows = [r for r in rows if filt in r["name"]]
     rows = exclude_rows(rows, params)
+    if nonzero_only:
+        rows = [r for r in rows if r["influencesGeometry"]]
     matched = len(rows)
-    rows, extra = limit_rows(rows, params, "vertex group(s)")
+    defaulted = params.get("limit") is None and not show_all and matched > _VG_DEFAULT_ROWS
+    rows, extra = limit_rows(rows, dict(params, limit=_VG_DEFAULT_ROWS) if defaulted else params, "vertex group(s)")
+    if defaulted:
+        extra["defaultLimit"] = ("%d of %d groups shown by default; pass limit, all true, nonzeroOnly or nameContains "
+                                 "for the rest" % (len(rows), matched))
+    if brief:
+        keep = ("name", "weightedVertexCount", "regionMean")
+        rows = [{k: r[k] for k in keep if k in r} for r in rows]
+    extra["emptyGroups"] = empty_groups
     extra.update(empty_listing("vertex groups", matched, len(groups), filters=filters, present=groups.keys()))
     return dict({
         "object": obj.name,
@@ -765,6 +788,16 @@ def op_paint_weights(params):
     return out
 
 
+def influences_to_drop(pairs, max_inf, locked):
+    """The groups to zero on one vertex over maxInfluences: [(group, weight)] -> [group]. The smallest unlocked weights
+    go first; A LOCKED GROUP IS NEVER DROPPED (2026-12-11, audit): with more locked groups on a vertex than the cap, the
+    sort put them first and the slice still zeroed the overflow, though respectLocked promises they are not limited. Such
+    a vertex keeps every locked group and stays over the cap (verticesOverCapByLocked counts them)."""
+    free = sorted((p for p in pairs if p[0] not in locked), key=lambda p: p[1], reverse=True)
+    room = max(0, max_inf - (len(pairs) - len(free)))
+    return [g for g, _w in free[room:]]
+
+
 def op_normalize_weights(params):
     """Make every vertex's bone weights sum to 1, and cap how many bones influence one vertex.
 
@@ -871,6 +904,7 @@ def op_normalize_weights(params):
     normalised = 0
     dropped_total = 0
     max_seen_before = 0
+    locked_over = 0
 
     for v in me.vertices:
         # A ZERO WEIGHT IS NOT AN INFLUENCE, and counting one is what made this op report a full
@@ -902,15 +936,18 @@ def op_normalize_weights(params):
         max_seen_before = max(max_seen_before, len(elems))
 
         if max_inf and len(elems) > max_inf:
-            elems.sort(key=lambda g: (g.group in locked, g.weight), reverse=True)
-            for g in elems[max_inf:]:
-                # Zeroing rather than removing: removing while iterating a vertex's
-                # own group list is what corrupts the mesh, and a zero weight is
-                # equivalent to absent everywhere Unreal reads it.
-                dropped_total += 1
-                g.weight = 0.0
-            elems = elems[:max_inf]
+            drop = set(influences_to_drop([(g.group, g.weight) for g in elems], max_inf, locked))
+            for g in elems:
+                if g.group in drop:
+                    # Zeroing rather than removing: removing while iterating a vertex's
+                    # own group list is what corrupts the mesh, and a zero weight is
+                    # equivalent to absent everywhere Unreal reads it.
+                    dropped_total += 1
+                    g.weight = 0.0
+            elems = [g for g in elems if g.group not in drop]
             limited += 1
+            if len(elems) > max_inf:
+                locked_over += 1
 
         if do_norm:
             fixed = sum(g.weight for g in elems if g.group in locked)
@@ -931,6 +968,7 @@ def op_normalize_weights(params):
         "scope": scope_used,
         "respectLocked": respect,
         "lockedGroups": sorted(vg.name for vg in obj.vertex_groups if vg.index in locked),
+        "verticesOverCapByLocked": locked_over,
         "armature": arm_mod.object.name if arm_mod is not None else None,
         "groupsLeftOut": skipped,
         "maxInfluencesRequested": max_inf or None,
@@ -1014,18 +1052,141 @@ def op_vertex_groups_from_bones(params):
             raise MifOpError("groups['%s'] would be EMPTY: no vertex of '%s' has a summed weight of %g or more on %s. "
                              "NOTHING was changed." % (gname, obj.name, thr, ", ".join(g["bones"])))
         plans[gname] = rows
-    made = {}
-    for gname, rows in plans.items():
-        vg = obj.vertex_groups.get(gname)
-        if vg is not None:
-            obj.vertex_groups.remove(vg)
-        vg = obj.vertex_groups.new(name=gname)
-        for vi, w in rows:
-            vg.add([vi], w, "REPLACE")
-        made[gname] = {"vertices": len(rows), "replaced": gname in existing,
-                       "minWeight": round(min(w for _v, w in rows), 6)}
-    obj.data.update()
+    # READ BACK AND COMPARED, NOT ECHOED (2026-12-11, audit A-15): the reply was the plan - len(rows) and the planned
+    # weights - so a write that did not land answered the same as one that did. Each group is read off the mesh after
+    # the write and compared to its plan; on a mismatch every group is put back as it was and the call is refused.
+    before = {g: _vg_weights(obj, obj.vertex_groups.get(g)) for g in plans if g in existing}
+    written = []
+    try:
+        for gname, rows in plans.items():
+            vg = obj.vertex_groups.get(gname)
+            if vg is not None:
+                obj.vertex_groups.remove(vg)
+            vg = obj.vertex_groups.new(name=gname)
+            written.append(gname)
+            for vi, w in rows:
+                vg.add([vi], w, "REPLACE")
+        obj.data.update()
+        made, wrong = {}, []
+        for gname, rows in plans.items():
+            got = _vg_weights(obj, obj.vertex_groups.get(gname))
+            want = dict(rows)
+            missing = [v for v in want if v not in got]
+            extra = [v for v in got if v not in want]
+            off = max((abs(got[v] - want[v]) for v in want if v in got), default=0.0)
+            if missing or extra or off > 1e-5:
+                wrong.append("'%s' planned %d vertices, read back %d (%d missing, %d extra, weights off by up to %g)"
+                             % (gname, len(want), len(got), len(missing), len(extra), off))
+                continue
+            made[gname] = {"vertices": len(got), "replaced": gname in existing,
+                           "minWeight": round(min(got.values()), 6), "readBack": True}
+        if wrong:
+            raise MifOpError("the groups read back differently from what was written: %s. Every group was put back as "
+                             "it was. NOTHING was changed." % "; ".join(wrong))
+    except Exception:
+        for gname in written:
+            vg = obj.vertex_groups.get(gname)
+            if vg is not None:
+                obj.vertex_groups.remove(vg)
+            if gname in before:
+                vg = obj.vertex_groups.new(name=gname)
+                for vi, w in before[gname].items():
+                    vg.add([vi], w, "REPLACE")
+        obj.data.update()
+        raise
     return {"object": obj.name, "groups": made}
+
+
+def _rest_armatures(objs):
+    """Put every armature deforming one of objs (an enabled Armature modifier) in REST pose and evaluate; returns
+    [(armature object, pose_position it had)] for _restore_pose_positions, each armature data once."""
+    out, seen = [], set()
+    for ob in objs:
+        for m in getattr(ob, "modifiers", []):
+            arm = getattr(m, "object", None) if m.type == "ARMATURE" else None
+            if arm is None or not getattr(m, "show_viewport", True) or arm.data is None or id(arm.data) in seen:
+                continue
+            seen.add(id(arm.data))
+            out.append((arm, arm.data.pose_position))
+    changed = False
+    for arm, was in out:
+        if was != "REST":
+            arm.data.pose_position = "REST"
+            changed = True
+    if changed:
+        bpy.context.view_layer.update()
+    return out
+
+
+def _restore_pose_positions(rested):
+    """Put back the pose positions _rest_armatures changed, and evaluate."""
+    changed = False
+    for arm, was in rested:
+        if arm.data.pose_position != was:
+            arm.data.pose_position = was
+            changed = True
+    if changed:
+        bpy.context.view_layer.update()
+
+
+def _rest_pose_row(rested):
+    """The reply's restPose: which deforming armatures were switched to REST for the transfer and put back."""
+    return {"armatures": [a.name for a, _w in rested],
+            "setToRestForTransfer": [a.name for a, w in rested if w != "REST"],
+            "restoredTo": {a.name: w for a, w in rested},
+            "note": ("both meshes were evaluated with their deforming armatures in REST pose, so a pose at the scene "
+                     "frame does not move the mapping; each armature's pose position was put back after")
+            if rested else "no armature deforms either mesh"}
+
+
+def _vg_weights(obj, vg):
+    """{vertex index: weight} of one vertex group, read off the mesh's vertices; {} for None."""
+    if vg is None:
+        return {}
+    gi = vg.index
+    return {v.index: e.weight for v in obj.data.vertices for e in v.groups if e.group == gi}
+
+
+_TW_STATS_ROWS = 20
+
+
+def _tw_skeleton_bones(objs):
+    """The bone names of every armature that deforms (an Armature modifier) or parents one of objs."""
+    bones = set()
+    for ob in objs:
+        arms = [m.object for m in ob.modifiers if m.type == "ARMATURE" and m.object is not None]
+        if ob.parent is not None and ob.parent.type == "ARMATURE":
+            arms.append(ob.parent)
+        for arm in arms:
+            if arm.data is not None:
+                bones.update(b.name for b in arm.data.bones)
+    return bones
+
+
+def _tw_unmatched(dst, skeleton, src_names, existed, mask):
+    """[{name, weightedVertices}] of dst's groups that existed before the transfer, are a bone of the skeleton, are not
+    a source group and carry a weight above 0 - the old skinning a transfer leaves behind."""
+    cand = {vg.index: vg.name for vg in dst.vertex_groups
+            if vg.name in skeleton and vg.name not in src_names and vg.name in existed and vg.name != mask}
+    counts = dict.fromkeys(cand, 0)
+    for v in dst.data.vertices:
+        for e in v.groups:
+            if e.group in counts and e.weight > 0.0:
+                counts[e.group] += 1
+    return sorted(({"name": cand[i], "weightedVertices": n} for i, n in counts.items() if n),
+                  key=lambda r: (-r["weightedVertices"], r["name"]))
+
+
+def _tw_clear(dst, names, mask_verts):
+    """Remove the named groups, or with a mask only their weights on the mask's vertices."""
+    for name in names:
+        vg = dst.vertex_groups.get(name)
+        if vg is None:
+            continue
+        if mask_verts is None:
+            dst.vertex_groups.remove(vg)
+        else:
+            vg.remove(sorted(mask_verts))
 
 
 def op_transfer_weights(params):
@@ -1057,9 +1218,17 @@ def op_transfer_weights(params):
     full transfer runs, and every group outside the choice - and every vertex outside the mask - is put back exactly
     as it was; a group the transfer created that was not chosen is removed. The garment work needed this per region
     (a hood takes the head and neck bones, a sleeve the arm's) and did it in raw Python.
+
+    TWO SKINNINGS DO NOT MIX SILENTLY (2026-12-11, found 2026-12-06): a garment refitted from one body rig to another
+    kept its old calf and thigh_twist groups, which the new source has no group for, so the transfer left them as they
+    were and both skinnings deformed it. The reply's unmatchedGroups names the destination's weighted groups that are
+    bones of a skeleton deforming either mesh and that the source has no group for; clearUnmatched true removes them
+    (with destinationMask, only their weights inside the mask). Groups that are no bone (masks, pins) are never touched.
+    If no selected source group carries weight in the transfer region after the copy, cleanup refuses and leaves the
+    unmatched weights intact. Destination counts include the effects of cleanup.
     """
     reject_unknown(params, ("source", "from", "destination", "to", "object", "mapping", "onlyGroups",
-                            "excludeGroups", "destinationMask"),
+                            "excludeGroups", "destinationMask", "statsLimit", "clearUnmatched"),
                    "transfer_weights", {
         "normalize": "this op does NOT normalise, deliberately. Transferred weights routinely do "
                      "not sum to 1 because a nearest-surface copy takes each group independently, "
@@ -1069,6 +1238,10 @@ def op_transfer_weights(params):
         "maxInfluences": "that is set_vertex_weights' - a limit applied while transferring would "
                          "silently drop the influences this op exists to copy.",
     })
+    stats_limit = take_int(params, "statsLimit", default=_TW_STATS_ROWS)
+    if stats_limit < 0:
+        raise MifOpError("statsLimit is how many groups' weight stats to list, 0 or more, got %d. NOTHING was changed."
+                         % stats_limit)
     src = get_object(take(params, "source", "from", required=True), want_mesh=True)
     dst = get_object(take(params, "destination", "to", "object", required=True), want_mesh=True)
 
@@ -1123,8 +1296,19 @@ def op_transfer_weights(params):
                 raise MifOpError("destinationMask '%s' holds no weighted vertex on '%s'. NOTHING was changed."
                                  % (mask, dst.name))
     existed = {vg.name for vg in dst.vertex_groups}
+    clear_unmatched = take_bool(params, "clearUnmatched", default=False)
+    skeleton = _tw_skeleton_bones([src, dst])
+    if clear_unmatched and not skeleton:
+        raise MifOpError("clearUnmatched removes the destination's groups that are bones of the skeleton and that the "
+                         "source has no group for, and no armature deforms or parents '%s' or '%s', so no group is a "
+                         "bone. NOTHING was changed." % (src.name, dst.name))
 
     groups_before = len(dst.vertex_groups)
+    # IN THE REST POSE (2026-12-11, found 2026-12-06): the transfer maps the EVALUATED meshes, so an armature posed at
+    # the scene frame moved the source and the mapping followed the pose - exactly mirrored left/right meshes took
+    # different weights (4,468 vs 4,493 vertices on one bone) while at REST they matched to the vertex. Every armature
+    # deforming either mesh is put in REST for the transfer and its pose position put back after.
+    rested = _rest_armatures([src, dst])
     snap = selection_snapshot()
     try:
         select_only([src, dst])
@@ -1150,6 +1334,7 @@ def op_transfer_weights(params):
         )
     finally:
         selection_restore(snap)
+        _restore_pose_positions(rested)
 
     kept_as_before, removed_new, restored_outside_mask = [], [], 0
     if filtered:
@@ -1217,6 +1402,7 @@ def op_transfer_weights(params):
         # reads back perfectly in list_vertex_groups, and deforms nothing.
         "transferred": weighted > 0,
         "destinationGroupCountMoved": len(dst.vertex_groups) > groups_before,
+        "restPose": _rest_pose_row(rested),
     }
     if filtered:
         out["groupsTransferred"] = sorted(n for n in src_names if chosen is None or n in chosen)
@@ -1236,6 +1422,33 @@ def op_transfer_weights(params):
             % (dst.name, groups_before, len(dst.vertex_groups),
                " - a group WAS created" if len(dst.vertex_groups) > groups_before else "",
                dst.name))
+    unmatched = _tw_unmatched(dst, skeleton, src_names, existed, mask)
+    out["unmatchedGroups"] = {"groups": unmatched, "skeletonBones": len(skeleton), "cleared": clear_unmatched}
+    if unmatched:
+        if clear_unmatched:
+            # The old skinning and even the mask can make weighted > 0 on their own.
+            copied = {vg.index for vg in dst.vertex_groups if vg.name in src_names and vg.name != mask
+                      and (chosen is None or vg.name in chosen)}
+            if not any(e.group in copied and e.weight > 0.0 for v in dst.data.vertices
+                       if mask_verts is None or v.index in mask_verts for e in v.groups):
+                raise MifOpError("The transfer ran but no selected source group carries weight in the transfer "
+                                 "region on '%s'. clearUnmatched left the old skeleton groups intact." % dst.name)
+            cleared = {u["name"] for u in unmatched}
+            _tw_clear(dst, sorted(cleared), mask_verts)
+            out["destinationGroupsAfter"] = len(dst.vertex_groups)
+            out["destinationGroupCountMoved"] = len(dst.vertex_groups) > groups_before
+            if filtered:
+                out["groupsKeptAsBefore"] = sorted(set(kept_as_before) - cleared)
+            weighted = sum(1 for v in dst.data.vertices if any(g.weight > 0.0 for g in v.groups))
+            out["destinationVerticesWeighted"] = weighted
+        else:
+            out.setdefault("warnings", []).append(
+                "'%s' keeps %d weighted group(s) of the skeleton the source has no group for (%s): the old skinning "
+                "still deforms those vertices beside the new one. clearUnmatched true removes them"
+                % (dst.name, len(unmatched), ", ".join(u["name"] for u in unmatched[:10])
+                   + (" ..." if len(unmatched) > 10 else "")))
+    elif not skeleton:
+        out["unmatchedGroups"]["note"] = "no armature deforms or parents either mesh, so no group could be read as a bone"
     # THE WEIGHTS THEMSELVES, per transferred group - not only whether a vertex got one. The second seat
     # rendered all six mappings on 2026-09-16, saw six identical pictures, and suspected use_reverse_transfer
     # was swallowing vert_mapping. MEASURED on 4.4.0 with no addon: it is not - interpolating mappings move
@@ -1250,10 +1463,18 @@ def op_transfer_weights(params):
     wanted = {dst_index[g.name]: g.name for g in src.vertex_groups if g.name in dst_index}
     scan = _group_weight_scan(dst)                       # the scan list_vertex_groups reads, so the two cannot disagree
     by_name = {name: scan.get(index) for index, name in wanted.items()}
-    shown = sorted(by_name)[:64]
-    out["weightStats"] = {name: _weight_stats(by_name[name]) for name in shown}
-    if len(by_name) > len(shown):
-        out["weightStatsTruncated"] = {"groups": len(by_name), "shown": len(shown)}
+    # THE WEIGHTED GROUPS ONLY, MOST-WEIGHTED FIRST, AT MOST statsLimit (2026-12-11, found 2026-12-06): 64 mostly empty
+    # rows came back on a rig-skinned garment. A group the transfer left empty is counted in weightStatsEmpty and named
+    # (up to 20); statsLimit 0 drops the per-group rows.
+    stats = {name: _weight_stats(by_name[name]) for name in by_name}
+    live = sorted((n for n in stats if stats[n]["weightedVerts"]), key=lambda n: (-stats[n]["weightedVerts"], n))
+    empty = sorted(n for n in stats if not stats[n]["weightedVerts"])
+    shown = live[:stats_limit]
+    out["weightStats"] = {name: stats[name] for name in shown}
+    if empty:
+        out["weightStatsEmpty"] = {"groups": len(empty), "names": empty[:20]}
+    if len(live) > len(shown):
+        out["weightStatsTruncated"] = {"groups": len(live), "shown": len(shown), "statsLimit": stats_limit}
     if weighted < len(dst.data.vertices):
         out["coverageNote"] = (
             "%d of %d destination vertices carry no weight - the mapping found nothing near them. "
@@ -2015,10 +2236,14 @@ def _inward_parts(obj):
 def _copy_modifiers(params):
     """add_modifier's copyFrom / to path - see op_add_modifier."""
     tail = "NOTHING was changed."
-    extra = [k for k in ("object", "name", "type", "modifier", "settings") if params.get(k) is not None]
+    # A PLAIN SENTENCE NAMING THE KEYS (2026-12-11, found 2026-12-10): "object belong to adding a new one" was not one.
+    # Copies use index for each target stack and hollow for the Solidify check below.
+    extra = [k for k in ("object", "name", "type", "modifier", "settings", "memoryBudgetGB")
+             if params.get(k) is not None]
     if extra:
-        raise MifOpError("copyFrom copies modifiers that exist; %s belong to adding a new one - drop them. %s"
-                         % (", ".join(extra), tail))
+        names = extra[0] if len(extra) == 1 else "%s and %s" % (", ".join(extra[:-1]), extra[-1])
+        raise MifOpError("%s belong%s to adding a new modifier; a copy takes copyFrom and to (optionally index and hollow) - drop %s. %s"
+                         % (names, "s" if len(extra) == 1 else "", "it" if len(extra) == 1 else "them", tail))
     spec = params.get("copyFrom")
     if not isinstance(spec, dict) or set(spec) - {"object", "modifier", "all"} or not spec.get("object"):
         raise MifOpError("copyFrom is {object, modifier | all: true}, got %r. %s" % (spec, tail))
@@ -2163,7 +2388,8 @@ def op_add_modifier(params):
       hollow (bool)                  a Solidify on a closed mesh keeps its inner shell; default false
       memoryBudgetGB (float)         a SUBSURF's estimated evaluated size above this many GB is refused
       copyFrom {object, modifier | all}  copy mode: the object, and one modifier or all, to copy
-      to [names]                     copy mode: the objects copyFrom copies onto
+      to [names]                     copy mode: the targets. index places the first copy on each stack.
+                                     hollow allows a copied Solidify to make an inner shell.
     """
     reject_unknown(params, ("object", "name", "type", "modifier", "settings", "index", "copyFrom", "to", "hollow",
                             "memoryBudgetGB"),
@@ -2881,7 +3107,8 @@ def op_set_modifier(params):
     the cloth simulates the rest pose; a Shrinkwrap, then a Solidify, then a Subdivision Surface; a Subdivision Surface
     before a Cloth sets the simulation's detail and one after only smooths it. Before this the only route was remove
     and re-add, which lost the settings. The move uses Blender's own operator and is read back: a move Blender
-    declines, and one that would leave the modifier where it is, are refused. With settings as well, the move happens
+    declines, and one that would leave the modifier where it is, are refused - unless settings (or adaptive) come with
+    it: then the settings are written and the reply says moved false with a moveNote (2026-12-11). With settings as well, the move happens
     first and is undone if a setting refuses. stackBefore and stackAfter name the order.
     """
     reject_unknown(params, _SETMOD_KEYS, "set_modifier", {
@@ -2927,9 +3154,17 @@ def op_set_modifier(params):
         if not 0 <= target < len(stack_before):
             raise MifOpError("'%s' is at %d of %d (%s), so it cannot go to %d. NOTHING was changed."
                              % (mod.name, here, len(stack_before), ", ".join(stack_before), target))
-        if target == here:
+        if target == here and settings is None and adaptive is None:
             raise MifOpError("'%s' is already at %d (%s) - the move would change nothing. NOTHING was changed."
                              % (mod.name, here, ", ".join(stack_before)))
+    # A NO-OP MOVE BESIDE SETTINGS IS A NOTE, NOT A VETO (2026-12-11, found 2026-12-06 re-running an idempotent step: add
+    # a Bevel at index 0, then set_modifier with the same settings and index 0). A move alone that changes nothing is
+    # still refused above; with settings, they are written and the reply says moved false and why.
+    move_note = None
+    if moving and target == here:
+        moving = False
+        move_note = ("'%s' is already at %d (%s), so it was not moved; the settings were written."
+                     % (mod.name, here, ", ".join(stack_before)))
 
     mtype = mod.type
     mod_name_now = mod.name
@@ -2974,7 +3209,8 @@ def op_set_modifier(params):
         "appliedCount": len(applied),
         "stackBefore": stack_before,
         "stackAfter": [m.name for m in _stack(obj)],
-        "moved": {"from": here, "to": target} if moving else None,
+        "moved": {"from": here, "to": target} if moving else (False if move_note else None),
+        **({"moveNote": move_note} if move_note else {}),
         "evaluatedBefore": evaluated_before,
         "evaluatedAfter": evaluated_after,
         "evaluatedChanged": changed,
@@ -3072,6 +3308,21 @@ def _vertex_coords(mesh):
 # Their state is a simulation or a particle system, not a deformation of the mesh as it is: refused with keepShapeKeys.
 _KEEP_KEYS_REFUSED = ("CLOTH", "SOFT_BODY", "FLUID", "DYNAMIC_PAINT", "OCEAN", "EXPLODE", "PARTICLE_SYSTEM",
                       "PARTICLE_INSTANCE", "COLLISION")
+# WHAT THESE CHANGE IS NOT A POSITION (2026-12-11, audit): keepShapeKeys bakes vertex positions into each key and then
+# removes the modifier, so a modifier whose result is normals, UVs, weights or transferred data kept the vertex count,
+# passed the guard, and was removed with its effect lost while the reply said applied. Refused by type before anything
+# is captured; a face-changing modifier that keeps the vertex count (Triangulate) is caught by the topology compare.
+_KEEP_KEYS_NOT_POSITIONS = ("WEIGHTED_NORMAL", "NORMAL_EDIT", "UV_PROJECT", "UV_WARP", "VERTEX_WEIGHT_EDIT",
+                            "VERTEX_WEIGHT_MIX", "VERTEX_WEIGHT_PROXIMITY", "DATA_TRANSFER", "TRIANGULATE")
+
+
+def keep_keys_topology(mesh_counts, eval_counts):
+    """The first of vertices, edges, faces and loops whose evaluated count differs from the mesh's: (name, mesh's,
+    evaluated), or None when the topology is the mesh's own."""
+    for name, a, b in zip(("vertices", "edges", "faces", "loops"), mesh_counts, eval_counts):
+        if a != b:
+            return name, a, b
+    return None
 
 
 def _apply_keeping_keys(obj, mod):
@@ -3080,13 +3331,22 @@ def _apply_keeping_keys(obj, mod):
     BLENDER HAS NO OPERATOR FOR IT - modifier_apply refuses any modifier on a keyed mesh (measured 3.6.23-5.2.1) - so
     each key's shape is captured with the modifier alone on the stack: the other modifiers bypassed, the shape-key lock
     (show_only_shape_key) on that key, its vertex group and mute cleared so the key's full shape is read, the evaluated
-    mesh's positions taken. A topology-changing modifier is refused by name when any key's evaluated vertex count
-    differs, before anything is written. Then the basis and each key take their captured positions, the modifier is
+    mesh's positions taken. A topology-changing modifier is refused by name when any key's evaluated vertex, edge, face
+    or loop count differs, and one whose effect is not positions (normals, UVs, weights, transferred data, Triangulate)
+    by type, before anything is written. Then the basis and each key take their captured positions, the modifier is
     removed, and everything set for the capture is put back. Reply: each key's largest vertex move, read back."""
     tail = "NOTHING was changed."
     if mod.type in _KEEP_KEYS_REFUSED:
         raise MifOpError("'%s' is a %s modifier - its result is a simulation or a particle system, not a deformation "
                          "keepShapeKeys can bake into each key. %s" % (mod.name, mod.type, tail))
+    if mod.type in _KEEP_KEYS_NOT_POSITIONS:
+        raise MifOpError("'%s' is a %s modifier - what it changes is %s, not vertex positions, and keepShapeKeys bakes "
+                         "positions into each key and then removes the modifier, so its effect would be lost. Apply it "
+                         "without keepShapeKeys on a copy without keys, or keep it on the stack. %s"
+                         % (mod.name, mod.type, "the faces" if mod.type == "TRIANGULATE" else
+                            "normals" if mod.type in ("WEIGHTED_NORMAL", "NORMAL_EDIT") else
+                            "UVs" if mod.type.startswith("UV_") else
+                            "vertex weights" if mod.type.startswith("VERTEX_WEIGHT") else "transferred data", tail))
     me = obj.data
     keys = me.shape_keys.key_blocks
     n = len(me.vertices)
@@ -3107,10 +3367,12 @@ def _apply_keeping_keys(obj, mod):
             ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
             emesh = ev.to_mesh()
             try:
-                if len(emesh.vertices) != n:
-                    raise MifOpError("'%s' (%s) changes the topology - key '%s' evaluates to %d vertices, the mesh has %d "
-                                     "- so it cannot be baked into the keys; keepShapeKeys takes a DEFORMING modifier. %s"
-                                     % (mod.name, mod.type, k.name, len(emesh.vertices), n, tail))
+                diff = keep_keys_topology((n, len(me.edges), len(me.polygons), len(me.loops)),
+                                          (len(emesh.vertices), len(emesh.edges), len(emesh.polygons), len(emesh.loops)))
+                if diff:
+                    raise MifOpError("'%s' (%s) changes the topology - key '%s' evaluates to %d %s, the mesh has %d - so "
+                                     "it cannot be baked into the keys; keepShapeKeys takes a DEFORMING modifier. %s"
+                                     % (mod.name, mod.type, k.name, diff[2], diff[0], diff[1], tail))
                 buf = array.array("f", [0.0]) * (3 * n)
                 emesh.vertices.foreach_get("co", buf)
             finally:
@@ -4575,6 +4837,8 @@ def _shape_key_stack(obj, kb, params):
 
 
 _VGROUP_KEYS = {"object", "name", "group", "vertices", "weight", "weights", "mode", "create", "faces", "select",
+                "vertexGroups",
+                "verticesFile", "weightsFile",
                 "remove", "byAxis", "allVertices", "exclusive", "byRadius", "fromAttribute",
                 # modes MIRROR, SMOOTH and QUANTIZE (2026-10-04) - read by _mirror_or_smooth
                 "mirrorAxis", "mirrorPair", "tolerance", "factor", "repeat", "expand", "steps",
@@ -4624,7 +4888,7 @@ _RADIAL_CURVES = {
 
 
 _GROUP_ADMIN_OTHERS = ("vertices", "weight", "weights", "mode", "create", "remove", "byAxis", "allVertices",
-                       "exclusive", "byRadius")
+                       "exclusive", "byRadius", "verticesFile", "weightsFile")
 
 
 def _group_admin(params):
@@ -4698,9 +4962,118 @@ def _group_admin(params):
     for n in doomed:
         obj.vertex_groups.remove(obj.vertex_groups[n])
     after = [(g.name, bool(g.lock_weight)) for g in obj.vertex_groups]
-    return {"object": obj.name, "deleteMode": mode, "deleted": doomed, "locked": lock_names if lock else [],
-            "unlocked": lock_names if lock is False else [], "groupsBefore": len(before), "groupsAfter": len(after),
-            "groups": [{"name": n, "locked": lk} for n, lk in after]}
+    # NAMES CAPPED AT _VG_ECHO_ROWS (2026-12-11, found 2026-12-06): deleting a rig's empty groups echoed every name
+    # deleted and every group left; the counts stay whole, and list_vertex_groups lists the rest.
+    cap = _VG_ECHO_ROWS
+    out = {"object": obj.name, "deleteMode": mode, "deleted": doomed[:cap], "deletedCount": len(doomed),
+           "locked": lock_names[:cap] if lock else [], "unlocked": lock_names[:cap] if lock is False else [],
+           "lockedCount": len(lock_names) if lock is not None else 0,
+           "groupsBefore": len(before), "groupsAfter": len(after),
+           "groups": [{"name": n, "locked": lk} for n, lk in after[:cap]]}
+    if len(doomed) > cap or len(after) > cap or len(lock_names) > cap:
+        out["namesCapped"] = ("names are capped at %d per list; the counts are whole - list_vertex_groups lists the "
+                              "groups left" % cap)
+    return out
+
+
+_VG_ECHO_ROWS = 40
+
+
+_VW_FILE_CAP = 5000000
+
+
+def _index_or_weight_file(path, what, kinds):
+    """A 1-D list out of a .npy, a .npz ('indices' / 'weights') or a .json list, as plain Python numbers; (list,
+    absolute path, the .npz's other array or None). kinds is the numpy dtype kinds taken ('iu' indices, 'iuf' weights)."""
+    import json
+    import os
+    tail = "NOTHING was changed."
+    if not isinstance(path, str) or not path.strip():
+        raise MifOpError("%s is a path to a .npy, .npz or .json file. %s" % (what, tail))
+    full = os.path.abspath(bpy.path.abspath(path))
+    ext = os.path.splitext(full)[1].lower()
+    if ext not in (".npy", ".npz", ".json"):
+        raise MifOpError("%s %r is a %s; it takes a numpy .npy (numpy.save(path, array)), a .npz with 'indices' and "
+                         "optional 'weights', or a .json list. %s" % (what, full, ext or "file with no extension", tail))
+    if not os.path.isfile(full):
+        raise MifOpError("%s %r does not exist (give an absolute path; // is the .blend's folder). %s"
+                         % (what, full, tail))
+    other = None
+    try:
+        if ext == ".json":
+            with open(full, "r", encoding="utf-8") as fh:
+                body = json.load(fh)
+            if not isinstance(body, list) or any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in body):
+                raise MifOpError("%s %s must hold one JSON list of numbers. %s" % (what, full, tail))
+            if "i" in kinds and "f" not in kinds and any(not isinstance(x, int) for x in body):
+                raise MifOpError("%s %s holds a non-integer; vertex indices are whole numbers. %s" % (what, full, tail))
+            vals = body
+        else:
+            import numpy as np                        # noqa: PLC0415 - Blender bundles numpy on every build
+            if ext == ".npy":
+                arr = np.load(full, allow_pickle=False)
+            else:
+                with np.load(full, allow_pickle=False) as z:
+                    key = "indices" if "f" not in kinds else "weights"
+                    if key not in z.files:
+                        raise MifOpError("%s %s has no '%s' array (it has %s). %s"
+                                         % (what, full, key, ", ".join(z.files) or "none", tail))
+                    arr = z[key]
+                    if key == "indices" and "weights" in z.files:
+                        other = np.asarray(z["weights"]).reshape(-1)
+            arr = np.asarray(arr)
+            if arr.ndim != 1:
+                raise MifOpError("%s %s holds an array of shape %s; it takes one list (n,). %s"
+                                 % (what, full, list(arr.shape), tail))
+            if arr.dtype.kind not in kinds:
+                raise MifOpError("%s %s holds %s values; it takes %s. %s"
+                                 % (what, full, arr.dtype.name, "whole numbers" if kinds == "iu" else "numbers", tail))
+            if arr.dtype.kind == "f" and not np.isfinite(arr).all():
+                raise MifOpError("%s %s holds NaN or infinite values. %s" % (what, full, tail))
+            vals = arr.tolist()
+            if other is not None:
+                if other.dtype.kind not in "iuf" or not np.isfinite(other.astype(float)).all():
+                    raise MifOpError("%s %s: 'weights' must be finite numbers. %s" % (what, full, tail))
+                other = other.tolist()
+    except (OSError, ValueError) as exc:
+        raise MifOpError("%s %s could not be read: %s. %s" % (what, full, str(exc)[:160], tail))
+    if len(vals) > _VW_FILE_CAP:
+        raise MifOpError("%s %s holds %d values; at most %d. %s" % (what, full, len(vals), _VW_FILE_CAP, tail))
+    return vals, full, other
+
+
+def _vertices_from_files(params):
+    """verticesFile / weightsFile (2026-12-11, found 2026-12-06): a 36-51k-vertex mask computed offline would put ~400
+    KB into one call, re-read every turn, so it went through run_python. The indices (and weights) are read here, on
+    the Blender side, into vertices / weights, and the call goes on as if they were inline - the same checks and the
+    same read-back. Returns {verticesFile, weightsFile, vertices, weights} for the reply, or None."""
+    vf, wf = params.pop("verticesFile", None), params.pop("weightsFile", None)
+    if vf is None and wf is None:
+        return None
+    tail = "NOTHING was changed."
+    if vf is None:
+        raise MifOpError("weightsFile goes with verticesFile (a weight per listed vertex). %s" % tail)
+    for key in ("vertices", "weights", "faces", "select", "allVertices"):
+        if params.get(key) not in (None, False):
+            raise MifOpError("verticesFile chooses the vertices, so %s is refused with it. %s" % (key, tail))
+    verts, vpath, inner = _index_or_weight_file(vf, "verticesFile", "iu")
+    if not verts:
+        raise MifOpError("verticesFile %s holds no index - a measurement of nothing is not a write. %s" % (vpath, tail))
+    weights, wpath = inner, None
+    if wf is not None:
+        if inner is not None:
+            raise MifOpError("verticesFile %s already carries 'weights'; drop weightsFile or the .npz's weights. %s"
+                             % (vpath, tail))
+        if params.get("weight") is not None:
+            raise MifOpError("weight is one value for every vertex; weightsFile gives one each - pass one. %s" % tail)
+        weights, wpath, _x = _index_or_weight_file(wf, "weightsFile", "iuf")
+    if weights is not None and len(weights) != len(verts):
+        raise MifOpError("%d weights for %d vertices - give one weight per index. %s" % (len(weights), len(verts), tail))
+    params["vertices"] = verts
+    if weights is not None:
+        params["weights"] = [float(w) for w in weights]
+    return {"verticesFile": vpath, "weightsFile": wpath, "vertices": len(verts),
+            "weights": len(weights) if weights is not None else None}
 
 
 def _vertices_from_faces(params, src):
@@ -4769,7 +5142,11 @@ def op_set_vertex_weights(params):
     params:
       object (str)              required, must be a MESH
       group / name (str)        the vertex group. Created if absent unless create:false.
-      vertices (list[int])      which vertices. Omit to create an empty group.
+      vertices (list[int])      which vertices. Omit all selectors to create an empty group.
+      vertexGroups (dict)       instead of vertices, faces, select, files or allVertices. For REPLACE, ADD, SUBTRACT
+                                and remove, select weighted vertices whose groups matching pattern (regex) carry at
+                                least minShare (or min_share, default 0.5) of their total weight. invert selects those
+                                below it. Use weight or a ramp, not weights. viaVertexGroups reports the selection.
       faces (list[int])         instead of vertices: the vertices of these faces (the union), weighted the same way. Excludes
                                 vertices and weights.
       select (dict)             instead of vertices: bl_select_faces' own keys ({axis, direction, angle, material, slot,
@@ -4777,6 +5154,10 @@ def op_set_vertex_weights(params):
                                 The reply's viaFaces says how many faces and vertices that came to.
       weight (float)            one weight for all of them. Default 1.0.
       weights (list[float])     a weight per vertex, parallel to `vertices`. Excludes `weight`.
+      verticesFile (str)        instead of vertices: a .npy of whole numbers, a .json list, or a .npz with 'indices' and
+                                optional 'weights' - read on the Blender side, so a 50k-vertex mask is not sent inline.
+                                Excludes vertices, weights, faces, select, allVertices. The reply's fromFile counts both.
+      weightsFile (str)         with verticesFile: a .npy or .json list of weights, one per index. Excludes weight.
       mode (str)                REPLACE (default) | ADD | SUBTRACT
       create (bool)             create the group if it does not exist. Default true.
       remove (bool)             REMOVE the listed vertices from the group instead of weighting them
@@ -4821,6 +5202,17 @@ def op_set_vertex_weights(params):
     fading to 0 halfway up" - and that is exactly what pins a soft body's base under a loose top.
     """
     reject_unknown(params, _VGROUP_KEYS, "set_vertex_weights")
+    share_raw = params.get("vertexGroups")
+    if share_raw is not None:
+        # Refuse before dispatch to whole-group operations, which would otherwise ignore the selection.
+        conflicts = [k for k in ("deleteGroups", "lock", "vertices", "weights", "faces", "select",
+                                 "verticesFile", "weightsFile") if params.get(k) is not None]
+        if params.get("allVertices"):
+            conflicts.append("allVertices")
+        if conflicts:
+            raise MifOpError("vertexGroups cannot be combined with %s. NOTHING was changed." % ", ".join(conflicts))
+        if str(params.get("mode", "REPLACE")).upper() not in _VGROUP_MODES:
+            raise MifOpError("vertexGroups requires REPLACE, ADD or SUBTRACT. NOTHING was changed.")
     if params.get("deleteGroups") is not None or params.get("lock") is not None:
         return _group_admin(params)
     if str(params.get("mode") or "").upper() in ("CLEAN", "INVERT", "LEVELS"):
@@ -4854,7 +5246,17 @@ def op_set_vertex_weights(params):
     all_vertices = take_bool(params, "allVertices", default=False)
     exclusive = take_bool(params, "exclusive", default=False)
 
+    via_groups = None
+    if share_raw is not None:
+        from .ops_mesh import _parse_weight_share, _weight_share_hits  # noqa: PLC0415
+        source = get_object(src, want_mesh=True)
+        hits, via_groups = _weight_share_hits(source.data, _parse_weight_share(source, share_raw))
+        if not hits:
+            raise MifOpError("vertexGroups selected no weighted vertices of '%s'. NOTHING was changed." % src)
+        params = dict(params, vertices=sorted(hits))
+
     via_faces = _vertices_from_faces(params, src)
+    via_file = _vertices_from_files(params)
     raw_verts = params.get("vertices")
     if raw_verts is not None and not isinstance(raw_verts, (list, tuple)):
         raise MifOpError("'vertices' must be a list of vertex indices, got %s. NOTHING was changed."
@@ -5157,6 +5559,8 @@ def op_set_vertex_weights(params):
         "fromAttribute": from_attr_report,
         "verticesTouched": len(verts),
         "viaFaces": via_faces,
+        **({"viaVertexGroups": via_groups} if via_groups is not None else {}),
+        "fromFile": via_file,
         "allVertices": all_vertices,
         "exclusive": exclusive,
         # {group: vertices taken out of it}; null unless exclusive. verticesInOtherGroups is the read-back: 0.
@@ -6897,11 +7301,8 @@ def op_set_bone_properties(params):
                 raise MifOpError("color is {normal, select, active}, each [r, g, b] 0-1. NOTHING was changed.")
             cw = {}
             for slot, rgb in col.items():
-                if not isinstance(rgb, (list, tuple)) or len(rgb) != 3:
-                    raise MifOpError("color.%s is [r, g, b]. NOTHING was changed." % slot)
-                vals = finite_floats(list(rgb), "color.%s" % slot)
-                if any(not 0.0 <= x <= 1.0 for x in vals):
-                    raise MifOpError("color.%s values must be 0-1, got %r. NOTHING was changed." % (slot, rgb))
+                from .ops_common import rgb3   # noqa: PLC0415 - RGBA read, alpha dropped and said in inputNotes
+                vals = rgb3(rgb, "color.%s" % slot, "NOTHING was changed.")
                 cw[slot] = [round(x, 6) for x in vals]
             want["color"] = cw
     if params.get("ik") is not None:

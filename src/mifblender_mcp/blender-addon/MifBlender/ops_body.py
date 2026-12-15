@@ -29,7 +29,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix
 
-from .ops_common import (set_data_colorspace, MifOpError, finite_float, get_object, reject_unknown, rnd, take, take_bool, take_float,
+from .ops_common import (set_data_colorspace, MifOpError, finite_float, finite_floats, get_object, reject_unknown, rnd, take, take_bool, take_float,
                          take_int)
 
 TAIL = "NOTHING was created."
@@ -133,7 +133,51 @@ PRESETS = {
 }
 
 _KEYS = ("armature", "bones", "preset", "height", "torso", "arms", "legs", "fingerCurl", "subdivisions", "gameReady",
-         "createArmature", "bind", "material", "name", "collection", "takeOverName", "memoryBudgetGB")
+         "createArmature", "bind", "material", "name", "collection", "takeOverName", "memoryBudgetGB", "location",
+         "facing", "faceTowards")
+
+
+# A STAND-IN FIGURE, PLACED AND TURNED (2026-12-11, found 2026-12-06): laying out people on a platform needed a body of a
+# given height facing a given way, and the nearest typed tool was a lathe, which has no front. A preset body at
+# subdivisions 0 is that figure (with createArmature a 23-bone skeleton to pose); location puts its floor point there
+# and facing turns it about Z (its own front is -Y), as an object transform so it stays posable and movable. Both are
+# read back off the built mesh: the height from its world bounds, the front from the feet - each foot's centroid less
+# its ankle ring's, flattened - so the figure is checked, not the request echoed.
+_FACINGS = {"-Y": 0.0, "+X": 90.0, "+Y": 180.0, "-X": 270.0}
+
+
+def facing_yaw(facing, toward=None, location=(0.0, 0.0, 0.0)):
+    """Degrees about +Z that turn the body's own front (-Y) to `facing` ('-Y', '+X', '+Y', '-X' or degrees) or toward
+    the point `toward` seen from `location`."""
+    if toward is not None:
+        dx, dy = toward[0] - location[0], toward[1] - location[1]
+        if math.hypot(dx, dy) < 1e-9:
+            raise MifOpError("faceTowards %s is straight above or below location %s - no direction to face. %s"
+                             % (list(toward), list(location), TAIL))
+        return math.degrees(math.atan2(dx, -dy)) % 360.0
+    if isinstance(facing, str):
+        key = facing.strip().upper()
+        key = key if key[:1] in "+-" else "+" + key
+        if key not in _FACINGS:
+            raise MifOpError("facing is -Y, +X, +Y, -X or degrees about Z (0 = -Y, 90 = +X), got %r. %s" % (facing, TAIL))
+        return _FACINGS[key]
+    return float(facing) % 360.0
+
+
+def front_from_feet(feet, ankles):
+    """[(foot points, ankle points)] per side, world -> the unit horizontal front (x, y), or None. A foot reaches
+    forward of its ankle, so its centroid less the ankle ring's points the way the figure faces."""
+    vx = vy = 0.0
+    for fp, ap in zip(feet, ankles):
+        if not fp or not ap:
+            continue
+        fx = sum(p[0] for p in fp) / len(fp) - sum(p[0] for p in ap) / len(ap)
+        fy = sum(p[1] for p in fp) / len(fp) - sum(p[1] for p in ap) / len(ap)
+        n = math.hypot(fx, fy)
+        if n > 1e-9:
+            vx, vy = vx + fx / n, vy + fy / n
+    n = math.hypot(vx, vy)
+    return (vx / n, vy / n) if n > 1e-9 else None
 _ROLES = ("upperarm", "lowerarm", "hand", "thigh", "calf", "foot")
 _ROLE_BASES = {
     "upperarm": ("upperarm", "upper_arm", "arm", "uparm"), "lowerarm": ("lowerarm", "lower_arm", "forearm"),
@@ -271,12 +315,27 @@ def _parse(params):
         raise MifOpError("bind skins the body to its skeleton - pass armature, or createArmature true. %s" % TAIL)
     if params.get("memoryBudgetGB") is not None and not bind:
         raise MifOpError("memoryBudgetGB bounds the bind's heat weighting - it goes with bind true. %s" % TAIL)
+    loc, facing, toward = params.get("location"), params.get("facing"), params.get("faceTowards")
+    if arm is not None and (loc is not None or facing is not None or toward is not None):
+        raise MifOpError("location, facing and faceTowards place a figure built from a preset; with armature the body "
+                         "is built where '%s' stands - move the skeleton instead. %s" % (arm.name, TAIL))
+    if facing is not None and toward is not None:
+        raise MifOpError("pass facing or faceTowards, not both. %s" % TAIL)
+    for key, val in (("location", loc), ("faceTowards", toward)):
+        if val is not None and (not isinstance(val, (list, tuple)) or len(val) != 3):
+            raise MifOpError("%s is [x, y, z] in meters, got %r. %s" % (key, val, TAIL))
+    loc = tuple(finite_floats(loc, "location")) if loc is not None else None
+    toward = tuple(finite_floats(toward, "faceTowards")) if toward is not None else None
+    if facing is not None and not isinstance(facing, str):
+        facing = finite_float(facing, "facing")
+    yaw = facing_yaw(facing, toward, loc or (0.0, 0.0, 0.0)) if (facing is not None or toward is not None) else None
     bones = params.get("bones")
     if bones is not None and arm is None:
         raise MifOpError("bones maps roles to the bones of an armature - pass armature too. %s" % TAIL)
     if bones is not None and not isinstance(bones, dict):
         raise MifOpError("bones is {role: bone name}, e.g. {'upperarm_l': 'upper_arm.L'}, got %r. %s" % (bones, TAIL))
-    return {"preset": preset_name, "height": height, "curl": curl, "subdiv": subdiv, "game": game,
+    return {"location": loc, "yaw": yaw, "facing": facing, "faceTowards": toward,
+            "preset": preset_name, "height": height, "curl": curl, "subdiv": subdiv, "game": game,
             "torso": torso, "arms": arms, "legs": legs, "material": material, "armature": arm,
             "createArmature": create_arm, "bind": bind, "bones": bones or {}}
 
@@ -1175,10 +1234,17 @@ def op_build_body(params):
       bind (bool)             skin the body to the skeleton with automatic weights (set_parent ARMATURE_AUTO,
                               fallback NEAREST)
       material, name (default "Body"), collection, takeOverName
+      location [x, y, z]      (no armature) the floor point under the figure, set as its object location
+      facing (str | float)    (no armature) -Y (its own front, the default), +X, +Y, -X, or degrees about Z (90 = +X):
+                              set as its Z rotation. With createArmature the skeleton moves too (and carries a body
+                              bound to it). A stand-in figure for blocking: preset, height, subdivisions 0, facing.
+      faceTowards [x, y, z]   (no armature) turn to face this point instead of facing
 
     The reply reads back: the cage and final counts, the subdivision level, the fit error (how far the cage's limit
     surface misses the tables), the landmarks it built on, the chest, waist and hip girths cut from the built mesh,
-    the closed-mesh checks, the UV islands, the vertex groups per part, and the gameReady verdict.
+    the closed-mesh checks, the UV islands, the vertex groups per part, and the gameReady verdict; without an armature,
+    placement {location, yawDeg, movedObjects, measured {height, floorZ, front, frontErrorDeg}}, the height and front
+    read off the placed mesh (the front from the feet).
     """
     reject_unknown(params, _KEYS, "build_body")
     opts = _parse(params)
@@ -1363,6 +1429,8 @@ def op_build_body(params):
                   "seams": "the back's midline, round the shoulders, hips, wrists, ankles and finger and toe bases, "
                            "under each arm, inside each leg, along each finger and toe and the sole"},
            "createdArmature": rig, "bound": bound}
+    if arm is None:
+        out["placement"] = _place_figure(obj, rig, opts, h)
     if game is not None:
         from .ops_mesh import op_mesh_quality   # noqa: PLC0415
         spec = {k: v for k, v in game["given"].items()}
@@ -1371,6 +1439,57 @@ def op_build_body(params):
         verdict = q.get("gameReady") or {}
         out["gameReady"] = dict(verdict, budgetFrom=game["budgetFrom"])
     return out
+
+
+def _place_figure(obj, rig, opts, h):
+    """Put a preset figure at opts' location, turned by its yaw (the rig carries a body bound to it), and read back
+    its height and its front off the mesh."""
+    loc, yaw = opts["location"], opts["yaw"]
+    rig_obj = bpy.data.objects.get(rig["name"]) if rig else None
+    movers = []
+    if loc is not None or yaw is not None:
+        movers = [rig_obj] if rig_obj is not None else []
+        if obj.parent is None or obj.parent is not rig_obj:
+            movers.append(obj)
+        for o in movers:
+            if loc is not None:
+                o.location = loc
+            if yaw is not None:
+                o.rotation_mode = "XYZ"
+                o.rotation_euler = (0.0, 0.0, math.radians(yaw))
+        bpy.context.view_layer.update()
+    mw = obj.matrix_world
+    pts = {}
+    gi = {g.index: g.name for g in obj.vertex_groups}
+    zs = []
+    for v in obj.data.vertices:
+        w = mw @ v.co
+        zs.append(w.z)
+        for ge in v.groups:
+            if ge.weight > 0:
+                pts.setdefault(gi[ge.group], []).append((w.x, w.y, w.z))
+    feet, ankles = [], []
+    for side in ("l", "r"):
+        fp = pts.get("Body_foot_" + side) or []
+        lp = pts.get("Body_leg_" + side) or []
+        low = min((p[2] for p in lp), default=None)
+        ankles.append([p for p in lp if low is not None and p[2] <= low + 0.03 * h])
+        feet.append(fp)
+    front = front_from_feet(feet, ankles)
+    want = yaw if yaw is not None else 0.0
+    wx, wy = math.sin(math.radians(want)), -math.cos(math.radians(want))
+    err = None
+    if front is not None:
+        err = round(math.degrees(math.acos(max(-1.0, min(1.0, front[0] * wx + front[1] * wy)))), 3)
+    return {"location": list(loc) if loc is not None else [0.0, 0.0, 0.0], "yawDeg": round(want, 4),
+            "facing": opts["facing"], "faceTowards": list(opts["faceTowards"]) if opts["faceTowards"] else None,
+            "movedObjects": [o.name for o in movers],
+            "measured": {"height": round(max(zs) - min(zs), 4) if zs else None,
+                         "floorZ": round(min(zs), 4) if zs else None,
+                         "front": [round(front[0], 4), round(front[1], 4), 0.0] if front else None,
+                         "frontErrorDeg": err,
+                         "note": "height from the mesh's world bounds; front from the feet (each foot's centroid less "
+                                 "its ankle ring's), not the request"}}
 
 
 def _create_rig(lm, body_name):

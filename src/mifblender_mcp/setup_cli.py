@@ -15,7 +15,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import zipfile
 
 from mifblender_mcp import __version__
 
@@ -34,6 +33,15 @@ def _home():
     return os.path.expanduser("~")
 
 
+def _linux_config_home():
+    """$XDG_CONFIG_HOME, else ~/.config: where Electron apps (Claude Desktop, VS Code) keep their settings on Linux."""
+    xdg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    return xdg if os.path.isabs(xdg) else os.path.join(_home(), ".config")
+
+
+FLATPAK_VSCODE = os.path.join(".var", "app", "com.visualstudio.code", "config", "Code", "User", "mcp.json")
+
+
 def client_config_path(client):
     """Where this client keeps its user-level MCP config."""
     home, appdata = _home(), os.environ.get("APPDATA", "")
@@ -41,7 +49,7 @@ def client_config_path(client):
     if client == "claude-desktop":
         if os.name == "nt":
             return os.path.join(appdata, "Claude", "claude_desktop_config.json")
-        base = os.path.join(home, "Library", "Application Support") if mac else os.path.join(home, ".config")
+        base = os.path.join(home, "Library", "Application Support") if mac else _linux_config_home()
         return os.path.join(base, "Claude", "claude_desktop_config.json")
     if client == "cursor":
         return os.path.join(home, ".cursor", "mcp.json")
@@ -50,8 +58,15 @@ def client_config_path(client):
     if client == "vscode":
         if os.name == "nt":
             return os.path.join(appdata, "Code", "User", "mcp.json")
-        base = os.path.join(home, "Library", "Application Support") if mac else os.path.join(home, ".config")
-        return os.path.join(base, "Code", "User", "mcp.json")
+        if mac:
+            return os.path.join(home, "Library", "Application Support", "Code", "User", "mcp.json")
+        # A Flatpak VS Code keeps its settings in its sandbox's own config folder: used when that is the VS Code there is
+        native = os.path.join(_linux_config_home(), "Code", "User", "mcp.json")
+        sandboxed = os.path.join(home, FLATPAK_VSCODE)
+        if not os.path.isdir(os.path.dirname(os.path.dirname(native))) and os.path.isdir(
+                os.path.dirname(os.path.dirname(sandboxed))):
+            return sandboxed
+        return native
     if client == "codex":
         return os.path.join(home, ".codex", "config.toml")
     raise ValueError(client)
@@ -120,7 +135,31 @@ def json_entry(client, command, args, token):
     return entry
 
 
-TOML_BLOCK = re.compile(r"(?ms)^\[mcp_servers\.%s(\.[^\]]+)?\]\s*?$.*?(?=^\[|\Z)" % SERVER_NAME)
+TOML_BLOCK = re.compile(r"""(?ms)^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*(?:%s|"%s"|'%s')"""
+                        r"""[ \t]*(?:\.[^\]\n]+)?\][ \t]*(?:#[^\n]*)?$.*?(?=^[ \t]*\[|\Z)"""
+                        % ((re.escape(SERVER_NAME),) * 3))
+
+
+def _codex_update(old, block):
+    rest = TOML_BLOCK.sub("", old).rstrip()
+    text = (rest + "\n\n" if rest else "") + block if block else rest + "\n"
+    try:
+        import tomllib
+    except ImportError:                                      # Python 3.10
+        return text
+    try:
+        before, after = tomllib.loads(old), tomllib.loads(text)
+        servers = before.setdefault("mcp_servers", {})
+        if block:
+            servers[SERVER_NAME] = tomllib.loads(block)["mcp_servers"][SERVER_NAME]
+        else:
+            servers.pop(SERVER_NAME, None)
+        after.setdefault("mcp_servers", {})
+        if before != after:
+            raise ValueError
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError("cannot safely update config.toml, so it was left alone")
+    return text
 
 
 def _toml_str(s):
@@ -218,13 +257,20 @@ def connect_client(client, token):
         got = subprocess.run([claude, "mcp", "get", SERVER_NAME], capture_output=True, text=True, encoding="utf-8", errors="replace", **HIDE)
         return (got.returncode == 0), ("registered, read back" if got.returncode == 0 else "registered, but not read back")
     path = client_config_path(client)
+    # NOT IN THE CONFIG WHEN THE FILE HOLDS IT (1.5.6, audit A-15): every other client's config carried the token in plain
+    # text, in a file that settings sync and dotfile repos copy about. The MCP server reads the token file by itself, so
+    # the config names the token only when the file does not hold it.
+    if token and read_file_token() == token:
+        token = None
     if client == "codex":
         old = ""
         if os.path.exists(path):
             with open(path, encoding="utf-8") as fh:
                 old = fh.read()
-        text = TOML_BLOCK.sub("", old).rstrip()
-        text = (text + "\n\n" if text else "") + toml_block(command, args, token)
+        try:
+            text = _codex_update(old, toml_block(command, args, token))
+        except ValueError as exc:
+            return False, str(exc)
         _backup(path)
         _write_atomic(path, text)
         with open(path, encoding="utf-8") as fh:
@@ -255,8 +301,12 @@ def disconnect_client(client):
     if client == "codex":
         with open(path, encoding="utf-8") as fh:
             old = fh.read()
+        try:
+            text = _codex_update(old, "")
+        except ValueError as exc:
+            return False, str(exc)
         _backup(path)
-        _write_atomic(path, TOML_BLOCK.sub("", old).rstrip() + "\n")
+        _write_atomic(path, text)
         return True, path
     try:
         data = _read_json_config(path)
@@ -300,8 +350,52 @@ def mac_bundle_binary(path):
     return path
 
 
-def find_blenders():
-    """Every Blender executable found, newest name first."""
+SYSTEM_ROOT = "/"     # macOS and Linux system folders are joined to this, so a test can point it at a fake root
+
+
+def _sys(*parts):
+    return os.path.join(SYSTEM_ROOT, *parts)
+
+
+FLATPAK_ID = "org.blender.Blender"
+FLATPAK_EXE = "flatpak:" + FLATPAK_ID      # a Flatpak Blender has no executable file: `flatpak run org.blender.Blender`
+
+
+def launch_command(exe):
+    """The command that starts this Blender, as a list: the executable alone, or Flatpak's two words and the app id."""
+    if exe == FLATPAK_EXE or (isinstance(exe, str) and exe.lower() in ("flatpak", FLATPAK_ID.lower())):
+        return ["flatpak", "run", FLATPAK_ID]
+    return [exe]
+
+
+def _flatpak_installed():
+    """A Flatpak Blender, system-wide or the user's: its app folder exists and the flatpak command is on PATH."""
+    folders = [_sys("var", "lib", "flatpak", "app", FLATPAK_ID),
+               os.path.join(_home(), ".local", "share", "flatpak", "app", FLATPAK_ID)]
+    return bool(shutil.which("flatpak")) and any(os.path.isdir(f) for f in folders)
+
+
+def _linux_candidates():
+    """(how, path) for each place a Linux Blender is put: the distribution's package, Snap, Steam, and the folders the
+    official tarball is unpacked into. PATH is added by find_blender_installs, last."""
+    home = _home()
+    out = [("package", _sys("usr", "bin", "blender")), ("package", _sys("usr", "local", "bin", "blender")),
+           ("snap", _sys("snap", "bin", "blender"))]
+    for lib in steam_libraries():
+        out.append(("steam", os.path.join(lib, "steamapps", "common", "Blender", "blender")))
+    for pattern in (_sys("opt", "blender*", "blender"), _sys("usr", "local", "blender*", "blender"),
+                    os.path.join(home, "blender*", "blender"),
+                    os.path.join(home, "Downloads", "blender-*", "blender"),
+                    os.path.join(home, "Applications", "blender*", "blender"),
+                    os.path.join(home, "Applications", "Blender*", "blender"),
+                    os.path.join(home, ".local", "share", "blender*", "blender")):
+        out += [("tarball", p) for p in sorted(glob.glob(pattern))]
+    return out
+
+
+def find_blender_installs():
+    """Every Blender found: [{how, exe, command}], newest name first. how is windows, macos, package, snap, steam, tarball,
+    flatpak or path (found only on PATH); command is the list that starts it. A Flatpak Blender's exe is FLATPAK_EXE."""
     found = []
     if os.name == "nt":
         roots = [os.environ.get(k, "") for k in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
@@ -314,26 +408,33 @@ def find_blenders():
         found += glob.glob(os.path.join(_home(), "Applications", "Blender*.app", "Contents", "MacOS", "Blender"))
         for lib in steam_libraries():
             found.append(os.path.join(lib, "steamapps", "common", "Blender", "Blender.app", "Contents", "MacOS", "Blender"))
+    if os.name != "nt" and sys.platform != "darwin":
+        rows = _linux_candidates()
     else:
-        found += glob.glob("/opt/blender*/blender") + glob.glob(os.path.join(_home(), "blender*", "blender"))
-        found += glob.glob("/snap/bin/blender")
-        for lib in steam_libraries():
-            found.append(os.path.join(lib, "steamapps", "common", "Blender", "blender"))
+        rows = [("windows" if os.name == "nt" else "macos", p) for p in found]
     on_path = shutil.which("blender")
     if on_path:
-        found.append(on_path)
+        rows.append(("path", on_path))
     seen, out = set(), []
-    for p in found:
+    for how, p in rows:
         key = os.path.normcase(os.path.realpath(p))
         if key not in seen and os.path.isfile(p):
             seen.add(key)
-            out.append(p)
-    return sorted(out, reverse=True)
+            out.append({"how": how, "exe": p, "command": [p]})
+    out.sort(key=lambda r: r["exe"], reverse=True)
+    if os.name != "nt" and sys.platform != "darwin" and _flatpak_installed():
+        out.append({"how": "flatpak", "exe": FLATPAK_EXE, "command": launch_command(FLATPAK_EXE)})
+    return out
+
+
+def find_blenders():
+    """Every Blender found, newest name first: an executable's path, or FLATPAK_EXE for a Flatpak Blender."""
+    return [r["exe"] for r in find_blender_installs()]
 
 
 def blender_version(exe):
     try:
-        r = subprocess.run([exe, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **HIDE)
+        r = subprocess.run(launch_command(exe) + ["--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **HIDE)
     except (OSError, subprocess.SubprocessError):
         return None
     m = re.search(r"Blender (\d+\.\d+(?:\.\d+)?)", r.stdout or "")
@@ -347,10 +448,34 @@ def running_blenders():
             r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq blender.exe", "/NH", "/FO", "CSV"],
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, **HIDE)
             return [int(m) for m in re.findall(r'^"blender\.exe","(\d+)"', r.stdout, re.M | re.I)]
+        if sys.platform != "darwin" and os.path.isdir("/proc"):
+            return proc_blenders("/proc")
         r = subprocess.run(["pgrep", "-ix", "blender"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         return [int(x) for x in r.stdout.split()]
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
+
+
+def proc_blenders(proc_root):
+    """Linux: PIDs whose process name (comm) or executable is Blender's - blender, blender-bin (a wrapper's real program),
+    or a Flatpak Blender, whose processes the host sees under their own names. pgrep -ix blender missed the last two."""
+    pids = []
+    for entry in os.listdir(proc_root):
+        if not entry.isdigit():
+            continue
+        names = []
+        try:
+            with open(os.path.join(proc_root, entry, "comm"), encoding="utf-8", errors="replace") as fh:
+                names.append(fh.read().strip())
+        except OSError:
+            continue
+        try:
+            names.append(os.path.basename(os.readlink(os.path.join(proc_root, entry, "exe"))))
+        except OSError:
+            pass
+        if any(n.lower() in ("blender", "blender-bin") for n in names):
+            pids.append(int(entry))
+    return sorted(pids)
 
 
 def addon_source_hash(d=ADDON_DIR):
@@ -363,14 +488,20 @@ def addon_source_hash(d=ADDON_DIR):
     return h.hexdigest()[:16]
 
 
+def _install_check():
+    """The add-on's own install_check module (plain Python, no bpy), loaded by path from the add-on this package carries."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("mifblender_install_check", os.path.join(ADDON_DIR, "install_check.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def build_addon_zip(path):
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for r, dirs, fs in os.walk(ADDON_DIR):
-            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
-            for f in sorted(fs):
-                if not f.endswith((".pyc", ".pyo")):
-                    p = os.path.join(r, f)
-                    zf.write(p, os.path.join(ADDON_MODULE, os.path.relpath(p, ADDON_DIR)).replace(os.sep, "/"))
+    """The add-on zip from the folder this package carries, MANIFEST.json included, through install_check.write_zip: the
+    one writer MifBridge's build_zip.py uses too, so the release zip and a setup install are the same bytes as its."""
+    ic = _install_check()
+    ic.write_zip(ADDON_DIR, path, ic.package_files(ADDON_DIR), top=ADDON_MODULE)
     return path
 
 
@@ -427,6 +558,7 @@ try:
             shutil.rmtree(path)
         addon_utils.modules_refresh()
         bpy.ops.wm.save_userpref()
+    out["addonsDir"] = bpy.utils.user_resource("SCRIPTS", path="addons")   # the folder Blender itself names, any layout
     enabled = mod in bpy.context.preferences.addons
     out["enabled"] = enabled
     if enabled:
@@ -440,20 +572,61 @@ print("%s%s" % (os.environ["MIFBLENDER_MARK"], json.dumps(out)))
 '''
 
 
+def _work_parent(exe):
+    """Where run_in_blender makes its folder. A Flatpak Blender has its own /tmp, so its folder is under ~/.cache and is
+    granted to that one run (flatpak run --filesystem); any other Blender uses the system's temporary folder."""
+    if launch_command(exe)[0] != "flatpak":
+        return None
+    parent = os.path.join(_home(), ".cache", "mifblender-setup")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
+def blender_command(exe, granted=None, token_file=None):
+    """Give a Flatpak run access to its script folder and, when serving, the host's token folder."""
+    cmd = launch_command(exe)
+    if cmd[0] == "flatpak":
+        grants = ["--filesystem=%s" % granted] if granted else []
+        if token_file:
+            folder = os.path.dirname(token_file)
+            if folder != granted:
+                grants.append("--filesystem=%s:create" % folder)
+        cmd = cmd[:2] + grants + cmd[2:]
+    return cmd
+
+
+def flatpak_token_grant(dry_run=False):
+    """A Flatpak Blender sees only what it was granted, so the token file the add-on and the server share
+    (~/.mifbridge/blender_token, or MIF_BLENDER_TOKEN_FILE) is granted to it for good with `flatpak override --user`.
+    Returns (ok, what was done or would be done)."""
+    folder = os.path.dirname(token_file_path())
+    cmd = ["flatpak", "override", "--user", "--filesystem=%s:create" % folder, FLATPAK_ID]
+    if dry_run:
+        return True, "would run: " + " ".join(cmd)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "%s: %s" % (" ".join(cmd), e)
+    return r.returncode == 0, " ".join(cmd) + ("" if r.returncode == 0 else " failed: " + (r.stderr or "").strip()[-200:])
+
+
 def run_in_blender(exe, action, addon_zip=None, token=None):
     """Run the install, remove or check script in a background Blender with the user's own preferences. Never
     --factory-startup: saving preferences from one would write factory settings over the user's."""
-    with tempfile.TemporaryDirectory(prefix="mifblender_setup_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mifblender_setup_", dir=_work_parent(exe)) as tmp:
         script = os.path.join(tmp, "mifblender_setup_script.py")
         with open(script, "w", encoding="utf-8") as fh:
             fh.write(BLENDER_SCRIPT)
         env = dict(os.environ, MIFBLENDER_ACTION=action, MIFBLENDER_MODULE=ADDON_MODULE, MIFBLENDER_MARK=RESULT_MARK)
         if addon_zip:
+            if _work_parent(exe):              # the sandbox cannot read the zip where it was built: a copy beside the script
+                shutil.copyfile(addon_zip, os.path.join(tmp, os.path.basename(addon_zip)))
+                addon_zip = os.path.join(tmp, os.path.basename(addon_zip))
             env["MIFBLENDER_ZIP"] = addon_zip
         if token:
             env["MIFBLENDER_TOKEN"] = token
         try:
-            r = subprocess.run([exe, "--background", "--python-exit-code", "1", "--python", script],
+            r = subprocess.run(blender_command(exe, tmp) + ["--background", "--python-exit-code", "1", "--python", script],
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=env, cwd=tmp, **HIDE)
         except (OSError, subprocess.SubprocessError) as e:
             return {"error": "could not run Blender: %s" % e}
@@ -461,6 +634,121 @@ def run_in_blender(exe, action, addon_zip=None, token=None):
         if line.startswith(RESULT_MARK):
             return json.loads(line[len(RESULT_MARK):])
     return {"error": "Blender gave no result (exit code %s)" % r.returncode}
+
+
+# ---------------------------------------------------------------------------------------------------- serve-headless
+# A HEADLESS MIFBLENDER IN ONE COMMAND (1.5.6, found from a Linux tester's report): a server or CI machine has no GUI, and
+# setup refuses while a GUI Blender is open, so the one way to serve was a six-line `blender -b --python-expr ...` typed by
+# hand. serve-headless starts the add-on in `blender -b` on a port, with the per-install token (the file the MCP server reads
+# by itself), prints one ready line once the add-on is listening, stays in the foreground and exits with Blender's code.
+# Ctrl-C ends that Blender by its own process, so none is left behind.
+
+HEADLESS_READY = "[MifBlender] listening on "
+HEADLESS_BIND_FAIL = "[MifBlender] FAILED to bind "
+HEADLESS_EXPR = (
+    "import os, sys, addon_utils\n"
+    "sys.stdout.reconfigure(line_buffering=True)\n"          # the add-on's ready line must not wait in a pipe's buffer
+    "mod = 'MifBlender'\n"
+    "addon_utils.enable(mod, default_set=False)\n"          # this run only: nothing is saved to the preferences
+    "m = sys.modules.get(mod)\n"
+    "if m is None:\n"
+    "    print('MIFBLENDER_HEADLESS_ERROR the MifBlender add-on is not installed in this Blender: run mifblender-mcp setup, '\n"
+    "          'or pass --scripts-dir to use a private copy', flush=True)\n"
+    "    sys.exit(3)\n"
+    "tok, err = m.token_store.read_or_create()\n"
+    "if err:\n"
+    "    print('MIFBLENDER_HEADLESS_ERROR ' + err, flush=True)\n"
+    "    sys.exit(4)\n"
+    "print('MIFBLENDER_HEADLESS_TOKENFILE ' + m.token_store.token_path(), flush=True)\n"
+    "ok = m.start_server(port=int(os.environ['MIFBLENDER_PORT']), token=tok, verbose=True)\n"   # blocks while it serves
+    "sys.exit(0 if ok else 5)\n"
+)
+
+
+def install_private_addon(scripts_dir):
+    """Copy this package's add-on to <scripts_dir>/addons/MifBlender, replacing an older copy there. Returns the folder."""
+    dest = os.path.join(scripts_dir, "addons", ADDON_MODULE)
+    if os.path.isdir(dest) and not os.path.islink(dest):
+        shutil.rmtree(dest)
+    shutil.copytree(ADDON_DIR, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    return dest
+
+
+def parse_headless_args(argv):
+    ap = argparse.ArgumentParser(prog="mifblender-mcp serve-headless",
+                                 description="Start the MifBlender add-on in a background Blender (blender -b) and keep it "
+                                             "serving in the foreground until Ctrl-C.")
+    ap.add_argument("--blender", metavar="PATH|VERSION|flatpak", help="the Blender to run; else the one found")
+    ap.add_argument("--port", type=int, default=8792, help="the port the add-on listens on (default 8792)")
+    ap.add_argument("--scripts-dir", help="a private scripts folder: the add-on is installed into it and Blender uses it "
+                                          "(BLENDER_USER_SCRIPTS) instead of your own")
+    ap.add_argument("--token-file", help="where the token is kept (MIF_BLENDER_TOKEN_FILE); give the MCP server the same")
+    ap.add_argument("--ready-timeout", type=float, default=180.0, help="seconds to wait for the add-on to listen")
+    return ap.parse_args(argv)
+
+
+def serve_headless(argv=None):
+    a = parse_headless_args(argv or [])
+    if not 1024 <= a.port <= 65535:
+        print("mifblender serve-headless: --port must be from 1024 to 65535", file=sys.stderr)
+        return 2
+    found = [r["exe"] for r in find_blender_installs()]
+    if a.blender:
+        chosen, _q = _choose_blenders(found, [a.blender], True)
+    elif len(found) == 1:
+        chosen = found
+    else:
+        print("mifblender serve-headless: %s. Pass --blender <path, version or flatpak>." % (
+            "no Blender was found" if not found else "several Blenders were found (%s)" % ", ".join(found)), file=sys.stderr)
+        return 2
+    exe = chosen[0]
+    env = dict(os.environ, MIFBLENDER_PORT=str(a.port))
+    token_path = os.path.abspath(os.path.expanduser(a.token_file)) if a.token_file else token_file_path()
+    env["MIF_BLENDER_TOKEN_FILE"] = token_path
+    scripts = None
+    if a.scripts_dir:
+        if not os.path.isfile(os.path.join(ADDON_DIR, "__init__.py")):
+            print("mifblender serve-headless: this package has no add-on at %s to install" % ADDON_DIR, file=sys.stderr)
+            return 1
+        scripts = os.path.abspath(os.path.expanduser(a.scripts_dir))
+        install_private_addon(scripts)
+        env["BLENDER_USER_SCRIPTS"] = scripts
+    cmd = blender_command(exe, scripts, token_path)
+    cmd += ["--background", "--python-exit-code", "1", "--python-expr", HEADLESS_EXPR]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                errors="replace", env=env, **HIDE)
+    except OSError as e:
+        print("mifblender serve-headless: could not start %s: %s" % (" ".join(cmd[:3]), e), file=sys.stderr)
+        return 1
+    token_file, ready = None, False
+    try:
+        for line in proc.stdout:
+            # Blender's own output goes to stderr; stdout carries the one ready line, so a script can read it
+            sys.stderr.write(line)
+            if line.startswith("MIFBLENDER_HEADLESS_TOKENFILE "):
+                token_file = line.split(" ", 1)[1].strip()
+            elif line.startswith("MIFBLENDER_HEADLESS_ERROR "):
+                print("mifblender serve-headless: %s" % line.split(" ", 1)[1].strip(), file=sys.stderr)
+            elif not ready and line.startswith(HEADLESS_READY):
+                ready = True
+                where = line[len(HEADLESS_READY):].split(" ", 1)[0]
+                print("MifBlender serving on %s (Blender pid %d); token file %s. Ctrl-C stops it." % (
+                    where, proc.pid, token_file or "(not reported)"), flush=True)
+            elif line.startswith(HEADLESS_BIND_FAIL):
+                print("mifblender serve-headless: port %d is taken - pass another --port" % a.port, file=sys.stderr)
+        return proc.wait()
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        # THE BLENDER THIS STARTED, BY ITS OWN PROCESS, and only that one: never by name
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=15)
 
 
 # ---------------------------------------------------------------------------------------------------- the command
@@ -480,6 +768,9 @@ def _choose_blenders(found, wanted, yes):
     chosen = []
     for w in wanted or []:
         w = mac_bundle_binary(w)
+        if launch_command(w)[0] == "flatpak":          # --blender flatpak (or org.blender.Blender)
+            chosen.append(FLATPAK_EXE)
+            continue
         if os.path.isfile(w):
             chosen.append(w)
             continue
@@ -566,16 +857,45 @@ def main(argv=None):
         clients = [c for c in ALL_CLIENTS if client_present(c)]
     if a.no_clients:
         clients = []
-    found = [] if a.no_addon else find_blenders()
+    found = [] if a.no_addon else find_blender_installs()
     non_interactive_plan = a.json or a.dry_run or a.check
-    blenders, questions = ([], []) if a.no_addon else _choose_blenders(found, a.blender, a.yes or non_interactive_plan)
+    blenders, questions = ([], []) if a.no_addon else _choose_blenders(
+        [r["exe"] for r in found], a.blender, a.yes or non_interactive_plan)
     pids = [] if a.no_addon else running_blenders()
 
     if a.json or a.dry_run:
         plan = {"version": __version__, "clients": clients, "blenders": blenders, "runningBlenders": pids,
-                "uninstall": a.uninstall, "questions": questions, "changed": False}
-        print(json.dumps(plan, indent=2) if a.json else "Would %s: clients %s; Blender %s. Nothing was changed." % (
-            "remove" if a.uninstall else "set up", clients or "none", blenders or "none"))
+                "uninstall": a.uninstall, "questions": questions, "changed": False,
+                "clientConfigs": {c: ("claude mcp add (Claude Code's own command)" if c == "claude-code"
+                                      else client_config_path(c)) for c in clients}}
+        if a.dry_run:
+            # WHAT IT WOULD TOUCH, read and not written: each chosen Blender's launch command and the add-on folder that
+            # Blender itself names (a read-only run of the check script, which saves nothing), and each client's file
+            hows = dict((r["exe"], r["how"]) for r in found)
+            plan["blenderInstalls"] = []
+            for exe in blenders:
+                r = run_in_blender(exe, "check")
+                plan["blenderInstalls"].append({"exe": exe, "how": hows.get(exe, "given"), "command": launch_command(exe),
+                                                "blender": r.get("blender"), "addonsDir": r.get("addonsDir"),
+                                                "error": r.get("error")})
+            if FLATPAK_EXE in blenders and not a.uninstall:
+                plan["flatpakTokenGrant"] = flatpak_token_grant(dry_run=True)[1]
+        if a.json:
+            print(json.dumps(plan, indent=2))
+            return 0
+        print("Would %s (nothing was changed):" % ("remove" if a.uninstall else "set up"))
+        for row in plan.get("blenderInstalls") or []:
+            print("  Blender %s (%s): started as `%s`, add-on folder %s%s" % (
+                row["blender"] or "?", row["how"], " ".join(row["command"]), row["addonsDir"] or "(not read)",
+                " - ERROR " + row["error"] if row.get("error") else ""))
+        if not blenders:
+            print("  Blender: none chosen%s" % (" (found: %s)" % ", ".join(r["exe"] for r in found) if found else ""))
+        if plan.get("flatpakTokenGrant"):
+            print("  Flatpak: the token folder is granted to it - %s" % plan["flatpakTokenGrant"])
+        for c, where in plan["clientConfigs"].items():
+            print("  %-15s %s" % (c, where))
+        if not clients:
+            print("  AI apps: none")
         return 0
 
     if a.check:
@@ -584,7 +904,7 @@ def main(argv=None):
             present = c != "claude-code" and os.path.exists(client_config_path(c)) and SERVER_NAME in open(
                 client_config_path(c), encoding="utf-8-sig").read()
             print("%-15s %s" % (c, "entry found" if present else "not checked here" if c == "claude-code" else "no entry"))
-        for exe in blenders or found:
+        for exe in blenders or [r["exe"] for r in found]:
             r = run_in_blender(exe, "check")
             same = r.get("sourceHash") == addon_source_hash()
             print("%s: enabled %s, version %s, matches this package: %s%s" % (
@@ -593,7 +913,7 @@ def main(argv=None):
         return rc
 
     if questions:
-        print("Which Blender? Pass --blender <path>. Found: %s" % (", ".join(found) or "none"))
+        print("Which Blender? Pass --blender <path>. Found: %s" % (", ".join(r["exe"] for r in found) or "none"))
         return 2
     if pids is None and blenders:
         print("Could not tell whether Blender is running, so the add-on was not installed. Close Blender, and use --no-addon "
@@ -633,6 +953,11 @@ def main(argv=None):
             print("mifblender setup: could not keep the token in %s; Claude Code is not set up without it" % token_file_path())
     elif clients:
         token = next(filter(None, (read_existing_token(c) for c in clients)), None)
+    if FLATPAK_EXE in blenders:
+        # THE TOKEN FILE, REACHABLE FROM BOTH SIDES: the server reads it on the host, the add-on inside the sandbox
+        ok, msg = flatpak_token_grant()
+        print("Flatpak Blender: token folder %s %s" % ("granted -" if ok else "NOT granted -", msg))
+        rc = rc or (0 if ok else 1)
     if blenders:
         with tempfile.TemporaryDirectory(prefix="mifblender_addon_") as tmp:
             zp = build_addon_zip(os.path.join(tmp, "MifBlender-%s.zip" % __version__))

@@ -493,16 +493,20 @@ SPELLINGS = {
     "run_python": {"file path": "file"},
     "save_file": {"file path": "filepath"},
     "save_image": {"file path": "filepath"},
+    "sdf_union": {"file path": "file"},
     "scene_keyframe_summary": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "anim_style_report": {"frame start": "frameStart", "frame end": "frameEnd"},
     "set_cache_file": {"file path": "file"},
     "set_collection_exporter": {"file path": "filepath"},
     "set_frame_range": {"frame start": "start", "frame end": "end"},
     "set_image_properties": {"file path": "filepath"},
+    "set_image_path": {"file path": "filepath"},
     "set_keyframe": {"frame": "frame"},
     "set_keyframe_type": {"frame start": "frameStart", "frame end": "frameEnd"},
     "set_keying_set": {"frame": "frame"},
     "set_library": {"file path": "filepath"},
     "set_light_ies": {"file path": "filepath"},
+    "set_vertex_color": {"file path": "file"},
     "set_marker": {"frame": "frame"},
     "set_material_texture": {"file path": "file"},
     "set_mesh_attribute": {"file path": "file"},
@@ -762,6 +766,66 @@ def finite_floats(values, key):
                 % (key, i, raw))
         out.append(number)
     return out
+
+
+# A COLOUR GIVEN AS RGBA WHERE [r, g, b] IS TAKEN (1.5.6, found 2026-12-14 in a builder's run): bake_worn_metal refused
+# bodyColor [0.405, 0.021, 0.012, 1.0] and the whole call was lost, though a colour read back from a material or an image
+# is RGBA. A colour parameter that stores three channels takes three or four numbers: the fourth, alpha, is dropped and
+# the reply says so in inputNotes (input_note), on a refusal too. Ops whose fourth number means something else (a
+# brush's alpha has its own key) keep their own check and say where alpha goes.
+_INPUT_NOTES = {"depth": 0, "notes": []}
+
+
+def input_note(text):
+    """A note on how the caller's input was read, for the reply's inputNotes (the op table's wrapper adds them)."""
+    if text not in _INPUT_NOTES["notes"]:
+        _INPUT_NOTES["notes"].append(text)
+
+
+def rgb3(raw, key, tail, default=None, lo=0.0, hi=1.0):
+    """[r, g, b] floats from three or four numbers, or default (as a list) when raw is None. A fourth number is alpha:
+    dropped, and said in the reply's inputNotes. lo / hi bound every channel (None: unbounded)."""
+    if raw is None:
+        return None if default is None else [float(c) for c in default]
+    if isinstance(raw, (str, bytes, dict)) or not isinstance(raw, (list, tuple)) or len(raw) not in (3, 4) \
+            or any(isinstance(c, bool) for c in raw):
+        raise MifOpError("%s takes [r, g, b] (a fourth number, alpha, is read and dropped), got %r. %s" % (key, raw, tail))
+    vals = finite_floats(list(raw), key)
+    if any((lo is not None and c < lo) or (hi is not None and c > hi) for c in vals[:3]):
+        raise MifOpError("%s components must be numbers from %s to %s, got %r. %s" % (key, "-inf" if lo is None else "%g" % lo,
+                                                                  "inf" if hi is None else "%g" % hi, raw, tail))
+    if len(vals) == 4:
+        input_note("%s: the fourth number (alpha %g) was dropped - %s is [r, g, b]" % (key, vals[3], key))
+    return vals[:3]
+
+
+def with_input_notes(fn):
+    """The op table's wrapper: the notes input_note collects during one call - nested op calls included - become the
+    reply's inputNotes (or the refusal payload's). Only the outermost call collects, so a batch row carries its own."""
+    if getattr(fn, "_mif_input_notes", False):
+        return fn
+
+    @functools.wraps(fn)
+    def noted(*args, **kwargs):
+        outer = _INPUT_NOTES["depth"] == 0
+        if outer:
+            _INPUT_NOTES["notes"] = []
+        _INPUT_NOTES["depth"] += 1
+        try:
+            result = fn(*args, **kwargs)
+        except MifOpError as exc:
+            if outer and _INPUT_NOTES["notes"]:
+                payload = dict(getattr(exc, "payload", None) or {})
+                payload["inputNotes"] = list(_INPUT_NOTES["notes"])
+                exc.payload = payload
+            raise
+        finally:
+            _INPUT_NOTES["depth"] -= 1
+        if outer and _INPUT_NOTES["notes"] and isinstance(result, dict):
+            result = dict(result, inputNotes=(result.get("inputNotes") or []) + list(_INPUT_NOTES["notes"]))
+        return result
+    noted._mif_input_notes = True
+    return noted
 
 
 def check_axis_dict(value, key, axes, tail="NOTHING was changed."):
@@ -1086,6 +1150,35 @@ def rna_properties(holder, skip=frozenset()):
     return out
 
 
+def move_modifier_first(obj, mod, tail):
+    """Move `mod` to the top of obj's stack in ONE operator call and read it back - call inside a context override
+    that makes obj the active object.
+
+    NO LOOP (audit blender#15, 2026-12-11): `while obj.modifiers[0] != mod: modifier_move_up(...)` spun forever on
+    Blender's main thread when the move was refused - Blender will not move a modifier above one that needs the
+    original mesh data (Cloth, a Particle System, Collision ...), and it says so as a warning, not an exception."""
+    try:
+        bpy.ops.object.modifier_move_to_index(modifier=mod.name, index=0)
+    except RuntimeError as exc:
+        raise MifOpError("could not move '%s' to the top of '%s's stack (%s). %s"
+                         % (mod.name, obj.name, str(exc).strip(), tail)) from None
+    stack = list(obj.modifiers)
+    if stack and stack[0] != mod:
+        above = [m.name for m in stack[:stack.index(mod)]] if mod in stack else [m.name for m in stack]
+        raise MifOpError("'%s' cannot go first on '%s': Blender will not move it above %s (a modifier that needs the "
+                         "original mesh, such as Cloth or a Particle System, stays first). Apply or remove %s, or work "
+                         "on a copy of the object without it. %s"
+                         % (mod.name, obj.name, ", ".join("'%s'" % n for n in above),
+                            "it" if len(above) == 1 else "them", tail))
+
+
+# THE PROJECT OF A CHILD BLENDER (audit blender#23, 2026-12-11): an out-of-process job opens a session copy saved under the
+# temp folder, so the open .blend's folder - "the project" below - was that temp folder, and a target in the person's
+# project, allowed in the Blender that started the job, was refused map by map in the child. The job script sets this to
+# the parent's project folder; None everywhere else.
+PROJECT_ROOT_OVERRIDE = None
+
+
 def refuse_outside_write_roots(path, verb="written"):
     """Raise MifOpError when `path` is outside the folders a tool may write to (write_roots.py, a byte copy of the MCP
     server's mif_write_roots.py - the one rule every backend applies; Mifsopo, 2026-11-22, S13 "Confine writes").
@@ -1096,7 +1189,8 @@ def refuse_outside_write_roots(path, verb="written"):
     or check_writable_dir. run_python is its own gate."""
     from . import write_roots
     blend = bpy.data.filepath or ""
-    refused = write_roots.check(path, project=os.path.dirname(blend) if blend else None,
+    project = PROJECT_ROOT_OVERRIDE if PROJECT_ROOT_OVERRIDE is not None else (os.path.dirname(blend) if blend else None)
+    refused = write_roots.check(path, project=project,
                                 scratch=[tempfile.gettempdir(), getattr(bpy.app, "tempdir", "") or ""])
     if refused:
         err = MifOpError(refused["error"].replace("Nothing was written.", "NOTHING was %s." % verb))
@@ -1820,6 +1914,46 @@ def light_influence_readback(data):
         else:
             block[key] = round(float(value), 6)
     return block, missing
+
+
+# EEVEE'S LIGHT CUTOFF (1.5.6, L12838 / L12866, FOUND 2026-12-05). EEVEE does not evaluate a light past an influence
+# radius measured from the light's CENTRE. With use_custom_distance off it is derived from the power by the inverse
+# square law: sqrt(max(r, g, b) x |energy| / 100 x max(diffuse_factor, specular_factor) / scene.eevee.light_threshold)
+# (Blender's EEVEE light sync, legacy and Next; light_threshold defaults to 0.01). A 0.6 x 18 m AREA strip at 8 W gets
+# 2.83 m, so only the middle ~6 m of the face it ran along lit - which is what the render showed. Cycles does not cull.
+# The radius is an ESTIMATE off that formula (5.0's exposure multiplies the energy here as it does the emitted power);
+# a custom distance is Blender's own number.
+def eevee_light_reach(data, scene):
+    """{radius, custom, rule} for a POINT, SPOT or AREA light, or None for a SUN (EEVEE never culls one)."""
+    if str(getattr(data, "type", "")) not in ("POINT", "SPOT", "AREA"):
+        return None
+    if bool(getattr(data, "use_custom_distance", False)):
+        return {"radius": round(float(data.cutoff_distance), 6), "custom": True,
+                "rule": "use_custom_distance is on: cutoff_distance is the radius"}
+    eevee = getattr(scene, "eevee", None)
+    threshold = float(getattr(eevee, "light_threshold", 0.01) or 0.01)
+    power = (max(float(c) for c in data.color[:3]) * abs(float(data.energy)) * 2.0 ** float(getattr(data, "exposure", 0.0))
+             / 100.0 * max(float(getattr(data, "diffuse_factor", 1.0)), float(getattr(data, "specular_factor", 1.0))))
+    radius = math.sqrt(max(1e-16, power / max(1e-16, threshold)))
+    return {"radius": round(radius, 6), "custom": False, "lightThreshold": round(threshold, 6),
+            "rule": "sqrt(max(rgb) x energy / 100 x max(diffuse, specular factor) / light_threshold), from the light's "
+                    "centre - an estimate off EEVEE's inverse-square rule"}
+
+
+def eevee_reach_note(data, scene):
+    """A note when an AREA light's far edge lies past EEVEE's influence radius (L12866), else None."""
+    reach = eevee_light_reach(data, scene)
+    if reach is None or reach["custom"] or str(data.type) != "AREA":
+        return None
+    sx = float(data.size)
+    sy = float(data.size_y) if data.shape in ("RECTANGLE", "ELLIPSE") else sx
+    half = max(sx, sy) / 2.0
+    if half <= reach["radius"]:
+        return None
+    return ("EEVEE culls this light past ~%.3g m from its centre (its power decides that radius) while its long side "
+            "reaches %.3g m out, so under EEVEE its ends light nothing. Set a custom distance at least as long "
+            "(customDistance on create_light / set_light, or set_light_influence cutoffDistance) - Cycles does not "
+            "cull." % (reach["radius"], half))
 
 
 def light_readback(obj, data):
@@ -2548,6 +2682,9 @@ def object_info(obj, with_counts=True, children=None):
                 "describe the base mesh, so they differ here by design." % ", ".join(sources)
                 + (" The evaluated mesh has NO vertices with the modifiers' viewport settings; instances a Geometry "
                    "Nodes modifier outputs are not measured." if ecount == 0 else ""))
+        over = modifier_overshoot(obj, bmin, bmax, emin, emax) if ecount else None
+        if over is not None:
+            info["modifierOvershoot"] = over
     else:
         def _sizes_disagree(scale):
             return any(abs(float(obj.dimensions[i]) - size[i] * scale[i]) > 1e-4 for i in range(3))
@@ -2572,7 +2709,45 @@ def object_info(obj, with_counts=True, children=None):
     return info
 
 
-def remove_objects(objs):
+# A SOLIDIFY THAT THROWS VERTICES FAR PAST ITS THICKNESS (2026-12-11, found 2026-12-10): a cloth panel with needle-sharp
+# hem tips, Solidify 0.02 with even thickness on, evaluated to x 3.56 while its mesh ended at x 2.28 - even offset divides
+# the thickness by the cosine of the angle at each vertex, so a needle tip shoots out sideways. object_info held both
+# boxes and compared nothing. Judged only on a stack whose growth is bounded: Solidify, plus modifiers that never move a
+# vertex outside the box they are given (Bevel cuts in, a Subdivision Surface or a smooth shrinks).
+_OVERSHOOT_INERT = {"BEVEL", "WEIGHTED_NORMAL", "TRIANGULATE", "EDGE_SPLIT", "SUBSURF", "DECIMATE", "SMOOTH",
+                    "LAPLACIANSMOOTH", "CORRECTIVE_SMOOTH", "NORMAL_EDIT", "DATA_TRANSFER", "UV_PROJECT", "UV_WARP"}
+_OVERSHOOT_X = 2.0
+
+
+def modifier_overshoot(obj, bmin, bmax, emin, emax):
+    """None, or {modifiers, overshootBU, allowedBU, side, note} when the evaluated box passes the base box by more than
+    _OVERSHOOT_X x the Solidify thicknesses on the stack (object space)."""
+    if obj.type != "MESH" or obj.data is None or obj.data.shape_keys is not None:
+        return None
+    on = [m for m in obj.modifiers if m.show_viewport]
+    solid = [m for m in on if m.type == "SOLIDIFY"]
+    if not solid or any(m.type not in _OVERSHOOT_INERT and m.type != "SOLIDIFY" for m in on):
+        return None
+    allowed = sum(abs(float(m.thickness)) for m in solid)
+    worst, side = 0.0, None
+    for i, ax in enumerate("XYZ"):
+        for out, label in ((bmin[i] - emin[i], "-"), (emax[i] - bmax[i], "+")):
+            if out > worst:
+                worst, side = out, label + ax
+    if worst <= _OVERSHOOT_X * allowed + 1e-6:
+        return None
+    even = [m.name for m in solid if getattr(m, "use_even_offset", False)]
+    return {"modifiers": [m.name for m in solid], "overshootBU": round(worst, 6), "allowedBU": round(allowed, 6),
+            "side": side, "evenOffset": even,
+            "note": ("the evaluated mesh reaches %.4g past the base mesh on %s, %.1f times the Solidify thickness %.4g. "
+                     "%s" % (worst, side, worst / allowed if allowed else float("inf"), allowed,
+                             ("Even thickness (use_even_offset) on %s divides the thickness by the angle at each vertex, "
+                              "and a needle-sharp tip shoots out: set use_even_offset false (bl_set_modifier settings "
+                              "{use_even_offset: false}) or blunt the tips." % ", ".join(even)) if even else
+                             "Look for needle-sharp tips or flipped normals where the shell leaves the mesh."))}
+
+
+def remove_objects(objs, *, do_unlink=True):
     """Remove objects from the file and update the view layer before anything iterates it. Returns the names removed.
 
     EVERY OBJECT THE ADD-ON REMOVES GOES THROUGH HERE. Measured on 5.0.1 (2026-10-18): after bpy.data.objects.remove,
@@ -2580,7 +2755,8 @@ def remove_objects(objs):
     collection unlink it still yields the unlinked object. scene.objects and context.selected_objects are already
     right. Between two calls something updates it, but not between two ops of one batch: delete_object then
     export_scene in one batch failed with "'NoneType' object has no attribute 'type'". One update after the removals
-    costs one depsgraph pass, so a caller removing many passes them together."""
+    costs one depsgraph pass, so a caller removing many passes them together.
+    Pass do_unlink=False when removal must refuse an ID that still has users after a remap."""
     removed = []
     for obj in list(objs):
         if obj is None:
@@ -2589,7 +2765,7 @@ def remove_objects(objs):
             name = obj.name
         except ReferenceError:
             continue
-        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.objects.remove(obj, do_unlink=do_unlink)
         removed.append(name)
     bpy.context.view_layer.update()
     return removed
@@ -3058,7 +3234,7 @@ B653_UNGUARDED = frozenset((
     "physics_info",      # reports rigid body settings as they are
     "run_python",        # the caller's own code may read or set mesh_source
     "call_operator",     # likewise, through any bpy.ops operator
-    "undo", "redo", "open_file", "file_recover",   # replace the data the guard would restore into
+    "undo", "redo", "open_file", "new_file", "file_recover",   # replace the data the guard would restore into
 ))
 
 

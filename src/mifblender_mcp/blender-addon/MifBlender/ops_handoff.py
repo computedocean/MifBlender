@@ -285,6 +285,15 @@ _INPUTS = {   # map -> the Principled input names that feed it, newest first
 }
 
 
+def _scalar_channel(traced):
+    """The one channel channel_pack_image reads for a scalar input (Alpha) traced to an image output: the Alpha output
+    is A, a Color output (traced "RGB") is R - a greyscale opacity map has R = G = B - and a Separate Color's R, G or B
+    is itself. One helper for every alpha path: the BC-packed alpha passed "RGB" through, which channel_pack_image
+    refuses, so an opacity image wired Color -> Alpha aborted the whole material send (cross-tool audit X-20,
+    2026-12-11; 1.5.5 had fixed only the Unity branch)."""
+    return "R" if traced == "RGB" else traced
+
+
 def _principled(mat):
     if not mat.use_nodes or mat.node_tree is None:
         return None
@@ -794,6 +803,7 @@ def op_export_material_textures(params):
                         r["roblox"]["note"] = ("SurfaceAppearance has no emission colour map: EmissiveMaskContent is a "
                                                "grayscale mask times EmissiveTint (bl_roblox_pbr_bake writes the mask)")
                 if unity:
+                    r.update({k: got[k] for k in ("overwrote", "replaced", "replacedBytes", "replacedModified") if k in got})
                     prop = _URP_MAPS[suffix]
                     normal = suffix == "N"
                     r["unity"] = {"textureType": "NormalMap" if normal else "Default", "sRGB": srgb,
@@ -819,12 +829,12 @@ def op_export_material_textures(params):
                 chans = {"R": {"image": bc[1].name, "channel": "R"}, "G": {"image": bc[1].name, "channel": "G"},
                          "B": {"image": bc[1].name, "channel": "B"}}
                 if al[0] == "image":
-                    chans["A"] = {"image": al[1].name, "channel": "A" if al[2] == "A" else al[2]}
+                    chans["A"] = {"image": al[1].name, "channel": _scalar_channel(al[2])}
                 write("BC", chans, True, {"source": bc[1].name, "alphaInA": al[0] == "image"})
             elif unity and bc[0] == "value" and bc[1] is not None and al[0] == "image":
                 # URP reads alpha only from _BaseMap, so a constant colour with a mapped alpha still needs a BC map
                 chans = {c: float(bc[1][i]) for i, c in enumerate("RGB")}
-                chans["A"] = {"image": al[1].name, "channel": "A" if al[2] == "A" else ("R" if al[2] == "RGB" else al[2])}
+                chans["A"] = {"image": al[1].name, "channel": _scalar_channel(al[2])}
                 write("BC", chans, True, {"source": "constant base colour", "alphaInA": True})
                 row["constants"]["baseColor"] = list(bc[1])[:3]
             elif bc[0] == "value":
@@ -857,6 +867,11 @@ def op_export_material_textures(params):
                 row["notCarried"].append({"input": "Normal", "why": "driven by %s (a bump or a node chain)" % (nm[1],)})
             # ORM / R / M
             rough, metal = src["R"], src["M"]
+            # OCCLUSION, where MifBlender's own material_from_maps puts it (aoTo "gltf", the default): the glTF output
+            # group's Occlusion. The ORM's R was always 1, so an Unreal material's AO did not survive a round trip
+            # through Blender (cross-tool audit X-18, 2026-12-11).
+            g_out = _gltf_output(mat)
+            occ = _trace(g_out.inputs["Occlusion"]) if g_out is not None else ("none",)
             if unity and (rough[0] == "image" or metal[0] == "image"):
                 # URP LIT READS R AND A: metallic = map.r, smoothness = map.a * _Smoothness (LitInput.hlsl), so _Smoothness
                 # goes to 1 or every value halves. Linear: imported sRGB the same map rendered 0.55 against 0.74.
@@ -873,13 +888,14 @@ def op_export_material_textures(params):
                 row["urp"] = {"_Metallic": float(metal[1]) if metal[0] == "value" and metal[1] is not None else 0.0,
                               "_Smoothness": round(1.0 - float(rough[1]), 6) if rough[0] == "value" and rough[1] is not None
                               else 0.5}
-            elif pack_orm and (rough[0] == "image" or metal[0] == "image"):
+            elif pack_orm and (rough[0] == "image" or metal[0] == "image" or occ[0] == "image"):
                 def chan(s, dflt):
                     if s[0] == "image":
                         return {"image": s[1].name, "channel": "R" if s[2] == "RGB" else s[2]}
                     return float(s[1]) if s[0] == "value" and s[1] is not None else dflt
-                write("ORM", {"R": 1.0, "G": chan(rough, 0.5), "B": chan(metal, 0.0)}, False,
-                      {"layout": "R occlusion (1), G roughness, B metallic"})
+                write("ORM", {"R": chan(occ, 1.0), "G": chan(rough, 0.5), "B": chan(metal, 0.0)}, False,
+                      {"layout": "R occlusion (%s), G roughness, B metallic" % (
+                          "the glTF output group's Occlusion" if occ[0] == "image" else "1")})
             else:
                 for s, suffix in ((rough, "R"), (metal, "M")):
                     if s[0] == "image":
@@ -889,6 +905,11 @@ def op_export_material_textures(params):
             for s, label in ((rough, "Roughness"), (metal, "Metallic")):
                 if s[0] == "procedural":
                     row["notCarried"].append({"input": label, "why": "driven by %s" % s[1]})
+            if occ[0] == "image" and (unity or not pack_orm):
+                row["notCarried"].append({"input": "Occlusion", "why": "an occlusion image travels only as the ORM's R; "
+                                          "this export packs no ORM (%s)" % ("Unity" if unity else "packOrm false")})
+            elif occ[0] == "procedural":
+                row["notCarried"].append({"input": "Occlusion", "why": "driven by %s" % occ[1]})
             em = src["E"]
             strength = _trace(_socket(p, ("Emission Strength",)))
             if strength[0] not in ("value", "none"):
@@ -913,7 +934,7 @@ def op_export_material_textures(params):
                 # carried in BC's A above (URP reads alpha from _BaseMap); a separate map would feed no property
                 row["alpha"] = {"carriedIn": "BC", "channel": "A", "urpProperty": "_BaseMap"}
             elif al[0] == "image":
-                c = "A" if al[2] == "A" else ("R" if al[2] == "RGB" else al[2])
+                c = _scalar_channel(al[2])
                 write("A", {x: {"image": al[1].name, "channel": c} for x in "RGB"}, False, {"source": al[1].name})
             elif al[0] == "procedural":
                 row["notCarried"].append({"input": "Alpha", "why": "driven by %s" % al[1]})
@@ -1460,7 +1481,7 @@ def op_heightmap_from_mesh(params):
 # sRGB for base colour and emission only).
 _MFM_KEYS = ("material", "folder", "maps", "overwrite", "aoTo", "emissionStrength")
 _MFM_ROLES = {"baseColor": "basecolor", "normal": "normal", "roughness": "roughness", "metallic": "metallic",
-              "ao": "ao", "alpha": "opacity", "emissive": "emission"}
+              "ao": "ao", "alpha": "opacity", "emissive": "emission", "emissiveMask": "emissivemask"}
 _MFM_COLOR = ("baseColor", "normal", "emissive")
 
 
@@ -1474,8 +1495,10 @@ def op_material_from_maps(params):
                           material's own names since 2026-11-16 - every material's maps were basecolor.png, normal.png,
                           and an engine import names a texture asset after its file, so they collided)
       maps [{file, role, channel?, directX?}]
-                          role: baseColor | normal | roughness | metallic | ao | alpha | emissive; channel: RGB (the
-                          default for baseColor, normal, emissive) | R | G | B | A (a scalar role's default is R);
+                          role: baseColor | normal | roughness | metallic | ao | alpha | emissive | emissiveMask;
+                          channel: RGB (the default for baseColor, normal, emissive) | R | G | B | A (a scalar role's
+                          default is R); emissiveMask: a grey mask the glow is the base colour times (Roblox's
+                          SurfaceAppearance and several engines glow that way) - needs baseColor, excludes emissive;
                           directX (normal only): the file is DirectX-convention (green down) and is flipped to OpenGL
       overwrite (bool)    default true
       aoTo (str)          "gltf" (the default since 2026-11-25) | "multiply" | "none": where an ao map goes. "gltf" wires
@@ -1542,6 +1565,10 @@ def op_material_from_maps(params):
                 role, src, " (a relative file is read from folder; give an absolute path for one elsewhere)"
                 if raw_file and not os.path.isabs(raw_file) and not raw_file.startswith("//") else "", tail))
         plan.append((role, ch, m.get("directX") is True, src))
+    if "emissiveMask" in seen and "baseColor" not in seen:
+        raise MifOpError("emissiveMask glows the base colour times the mask, and no baseColor map is given. %s" % tail)
+    if "emissiveMask" in seen and "emissive" in seen:
+        raise MifOpError("emissiveMask and emissive both drive the glow - give one. %s" % tail)
     folder = os.path.join(_out_dir(params, tail), _safe(mat.name))
     prefix = _safe(mat.name) + "_"
 
@@ -1559,54 +1586,79 @@ def op_material_from_maps(params):
     stale = [f for f in os.listdir(folder) if os.path.splitext(f)[0] in words]
     if stale and not overwrite:
         raise MifOpError("'%s' already holds %s and overwrite is false. %s" % (folder, stale, tail))
-    for f in stale:
-        os.remove(os.path.join(folder, f))
+    # THE OLD MAPS STAY UNTIL THE NEW ONES ARE IN (1.5.6, audit A-15): they were deleted here, before any new map was
+    # written, so a refusal or a crash part way through left the material pointing at files that were gone. They are
+    # now replaced in place once every new map is written and wired (os.replace), and an old map the new set has no
+    # role for is removed only after that.
     if os.path.isdir(staging):
         shutil.rmtree(staging)
     os.makedirs(staging)
     written = []
-    for role, ch, dx, src in plan:
-        out = os.path.join(staging, _MFM_ROLES[role] + ".png")
-        if ch == "RGB" and not dx and src.lower().endswith(".png"):
-            shutil.copyfile(src, out)
-            written.append({"role": role, "file": out, "from": src, "channel": ch, "how": "copied"})
-            continue
-        img = bpy.data.images.load(src, check_existing=False)
-        try:
-            set_data_colorspace(img.colorspace_settings)
-            w, h, n = int(img.size[0]), int(img.size[1]), int(img.channels)
-            px = np.empty(w * h * n, dtype=np.float32)
-            img.pixels.foreach_get(px)
-            px = px.reshape(h, w, n)
-        finally:
-            bpy.data.images.remove(img)
-        rgba = np.ones((h, w, 4), dtype=np.float32)
-        if ch == "RGB":
-            rgba[..., :3] = px[..., :3] if n >= 3 else px[..., :1]
-            if dx:
-                rgba[..., 1] = 1.0 - rgba[..., 1]
-            how = "green flipped (DirectX to OpenGL)" if dx else "copied"
-        else:
-            k = "RGBA".index(ch)
-            if k >= n:
-                # A channel count is known only once the file is loaded, so earlier roles may be written and the old
-                # maps removed by now: the refusal says which, rather than NOTHING was changed
-                done = ("already written: %s; removed first: %s" % ([r["file"] for r in written], stale)
-                        if written or stale else tail)
-                raise MifOpError("%s reads channel %s of '%s', which has %d channel(s). %s" % (role, ch, src, n, done))
-            rgba[..., 0] = rgba[..., 1] = rgba[..., 2] = px[..., k]
-            how = "channel %s split out" % ch
-        new = bpy.data.images.new(prefix + _MFM_ROLES[role], w, h, alpha=False)
-        try:
-            set_data_colorspace(new.colorspace_settings)
-            new.pixels.foreach_set(rgba.ravel())
-            new.filepath_raw = out
-            new.file_format = "PNG"
-            new.save()
-        finally:
-            bpy.data.images.remove(new)
-        written.append({"role": role, "file": out, "from": src, "channel": ch, "how": how,
-                        "mean": [round(float(rgba[..., c].mean()), 4) for c in range(3)]})
+    mask_stage = os.path.join(folder, "_mif_mask")
+    if os.path.isdir(mask_stage):
+        shutil.rmtree(mask_stage)
+    os.makedirs(mask_stage)
+    try:                                             # a refusal or crash while writing leaves no staging folder
+        for role, ch, dx, src in plan:
+            # the mask is not one of import_pbr_texture_set's maps ("emissivemask" would read as emissive): staged
+            # apart, moved with the rest, wired below
+            out = os.path.join(mask_stage if role == "emissiveMask" else staging, _MFM_ROLES[role] + ".png")
+            if ch == "RGB" and not dx and src.lower().endswith(".png"):
+                shutil.copyfile(src, out)
+                written.append({"role": role, "file": out, "from": src, "channel": ch, "how": "copied"})
+                continue
+            img = bpy.data.images.load(src, check_existing=False)
+            try:
+                set_data_colorspace(img.colorspace_settings)
+                w, h, n = int(img.size[0]), int(img.size[1]), int(img.channels)
+                px = np.empty(w * h * n, dtype=np.float32)
+                img.pixels.foreach_get(px)
+                px = px.reshape(h, w, n)
+            finally:
+                bpy.data.images.remove(img)
+            rgba = np.ones((h, w, 4), dtype=np.float32)
+            if ch == "RGB":
+                rgba[..., :3] = px[..., :3] if n >= 3 else px[..., :1]
+                if dx:
+                    rgba[..., 1] = 1.0 - rgba[..., 1]
+                how = "green flipped (DirectX to OpenGL)" if dx else "copied"
+            else:
+                k = "RGBA".index(ch)
+                if k >= n:
+                    # A channel count is known only once the file is loaded, so earlier roles may be written and the old
+                    # maps removed by now: the refusal says which, rather than NOTHING was changed
+                    done = ("already written to the staging folder, which is removed: %s; the old maps in '%s' are "
+                            "untouched" % ([r["file"] for r in written], folder) if written else tail)
+                    raise MifOpError("%s reads channel %s of '%s', which has %d channel(s). %s" % (role, ch, src, n, done))
+                rgba[..., 0] = rgba[..., 1] = rgba[..., 2] = px[..., k]
+                how = "channel %s split out" % ch
+            new = bpy.data.images.new(prefix + _MFM_ROLES[role], w, h, alpha=False)
+            try:
+                set_data_colorspace(new.colorspace_settings)
+                new.pixels.foreach_set(rgba.ravel())
+                new.filepath_raw = out
+                new.file_format = "PNG"
+                new.save()
+            finally:
+                bpy.data.images.remove(new)
+            written.append({"role": role, "file": out, "from": src, "channel": ch, "how": how,
+                            "mean": [round(float(rgba[..., c].mean()), 4) for c in range(3)]})
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(mask_stage, ignore_errors=True)
+        raise
+    def _norm(path_):
+        return os.path.normcase(os.path.abspath(bpy.path.abspath(path_))) if path_ else None
+    # ONE IMAGE PER MAP ACROSS RERUNS (spec L14017, found 2026-12-10): each overwrite loaded the maps again, so the
+    # material's images grew _basecolor.001 to .004. An image an earlier run made at a map's final path is kept: the
+    # node is pointed back at it, it is reloaded from the new file, and the fresh duplicate is removed.
+    finals = {_norm(final(r)): r for r, _c, _d, _s in plan}
+    prior = {}
+    for img in bpy.data.images:
+        fp = _norm(img.filepath)
+        if fp in finals and fp not in prior:
+            prior[fp] = img
+    reused = []
     try:
         wired = op_import_pbr_texture_set({"material": mat.name, "folder": staging, "aoTo": ao_to})
         moved = {}
@@ -1615,12 +1667,35 @@ def op_material_from_maps(params):
             os.replace(row["file"], dst)
             moved[os.path.normcase(os.path.abspath(row["file"]))] = dst
             row["file"] = dst
-        for img in bpy.data.images:
+        replaced = {os.path.normcase(os.path.abspath(d)) for d in moved.values()}
+        for f in stale:                                  # an old map the new set wrote no file over
+            old = os.path.join(folder, f)
+            if os.path.normcase(os.path.abspath(old)) not in replaced and os.path.isfile(old):
+                os.remove(old)
+        for img in list(bpy.data.images):
             fp = os.path.normcase(os.path.abspath(bpy.path.abspath(img.filepath))) if img.filepath else None
-            if fp in moved:
-                img.filepath = moved[fp]
-                img.name = os.path.splitext(os.path.basename(moved[fp]))[0]
+            if fp not in moved:
+                continue
+            old = prior.get(_norm(moved[fp]))
+            if old is not None and old != img:
+                old.colorspace_settings.name = img.colorspace_settings.name
+                for node in mat.node_tree.nodes:
+                    if node.type == "TEX_IMAGE" and node.image == img:
+                        node.image = old
+                old.reload()
+                if img.users == 0:
+                    bpy.data.images.remove(img)
+                reused.append(old.name)
+                continue
+            img.filepath = moved[fp]
+            img.name = os.path.splitext(os.path.basename(moved[fp]))[0]
+            img.reload()
+        for img in bpy.data.images:                      # an image on an old map now reads the new one
+            fp = _norm(img.filepath)
+            if fp in replaced and fp not in moved:
                 img.reload()
+            elif fp in replaced:
+                img.reload()                             # an image on an old map now reads the new one
         for w in (wired.get("wired") or {}).values():
             if isinstance(w, dict):
                 for k in ("file", "path", "filepath"):
@@ -1629,6 +1704,7 @@ def op_material_from_maps(params):
                         w[k] = moved[src_]
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(mask_stage, ignore_errors=True)
     for row in written:
         row["deliverable"] = row["file"]
     for w in (wired.get("wired") or {}).values():
@@ -1655,7 +1731,67 @@ def op_material_from_maps(params):
             out["emission"] = {"strength": round(float(sock.default_value), 4), "was": round(before, 4),
                                "how": "emissionStrength given" if strength is not None else
                                ("set to 1 - it read 0, so the map would not glow" if before <= 0.0 else "kept")}
+    if "emissiveMask" in seen:
+        out["emissiveMask"] = _mfm_wire_mask(mat, final("emissiveMask"), (wired.get("wired") or {}).get("baseColor"),
+                                             strength, prior)
+    if reused:
+        out["imagesReused"] = sorted(reused)
     return out
+
+
+def _mfm_wire_mask(mat, mask_path, base_row, strength, prior):
+    """Wire Emission Color = base colour x mask (spec L14017): a Mix node set to MULTIPLY between the base colour's
+    image and the mask's, so the glow previews as the engine draws it. The mask's image is reused across reruns."""
+    from .ops_material import principled_socket                 # noqa: PLC0415
+    nt = mat.node_tree
+    p = _principled(mat)
+    base_node = nt.nodes.get((base_row or {}).get("node") or "") if isinstance(base_row, dict) else None
+    if p is None or base_node is None or getattr(base_node, "image", None) is None:
+        raise MifOpError("emissiveMask: the base colour's image node was not found after wiring, so the mask has "
+                         "nothing to multiply. The other maps WERE wired.")
+    key = os.path.normcase(os.path.abspath(mask_path))
+    img = prior.get(key)
+    if img is not None:
+        img.reload()
+    else:
+        img = bpy.data.images.load(mask_path, check_existing=False)
+        img.name = os.path.splitext(os.path.basename(mask_path))[0]
+    set_data_colorspace(img.colorspace_settings)
+    tex = nt.nodes.get("MifEmissiveMask") or nt.nodes.new("ShaderNodeTexImage")
+    tex.name = tex.label = "MifEmissiveMask"
+    tex.image = img
+    tex.location = (base_node.location.x, base_node.location.y - 300)
+    mix = nt.nodes.get("MifEmissiveMix") or nt.nodes.new("ShaderNodeMix")
+    mix.name = mix.label = "MifEmissiveMix"
+    mix.data_type = "RGBA"
+    mix.blend_type = "MULTIPLY"
+    mix.location = (base_node.location.x + 300, base_node.location.y - 200)
+    fac = next(sk for sk in mix.inputs if sk.name == "Factor" and sk.type == "VALUE")
+    a_in = next(sk for sk in mix.inputs if sk.name == "A" and sk.type == "RGBA")
+    b_in = next(sk for sk in mix.inputs if sk.name == "B" and sk.type == "RGBA")
+    res = next(sk for sk in mix.outputs if sk.name == "Result" and sk.type == "RGBA")
+    fac.default_value = 1.0
+    emit = principled_socket(p, "emissive")
+    for sk in (a_in, b_in, emit):
+        for lk in list(sk.links):
+            nt.links.remove(lk)
+    nt.links.new(base_node.outputs["Color"], a_in)
+    nt.links.new(tex.outputs["Color"], b_in)
+    nt.links.new(res, emit)
+    sock = principled_socket(p, "Emission Strength")
+    before = float(sock.default_value) if sock is not None else None
+    if sock is not None:
+        if strength is not None:
+            sock.default_value = strength
+        elif before <= 0.0:
+            sock.default_value = 1.0
+    linked = bool(emit.links) and emit.links[0].from_node == mix
+    if not linked:
+        raise MifOpError("emissiveMask: Emission Color did not read back linked to the multiply. The other maps WERE "
+                         "wired.")
+    return {"file": mask_path, "image": img.name, "node": tex.name, "mix": mix.name, "blend": mix.blend_type,
+            "emissionColorFrom": "baseColor x emissiveMask", "strength": round(float(sock.default_value), 4)
+            if sock is not None else None}
 
 
 # ============================================================================================================ uefn_check
@@ -2390,6 +2526,7 @@ def _read_fbx(path):
                     settings[p["props"][0]] = p["props"][-1]
     unit_cm = float(settings.get("UnitScaleFactor", 1.0))
     models, geoms, mats, videos, attrs, stacks = {}, {}, {}, {}, {}, []
+    stack_ids, layer_ids, curve_node_ids = {}, set(), set()
     for n in (top.get("Objects") or {"children": []})["children"]:
         oid = n["props"][0] if n["props"] else None
         if n["name"] == "Model":
@@ -2445,16 +2582,28 @@ def _read_fbx(path):
             attrs[oid] = [p for p in n["props"] if isinstance(p, str)]
         elif n["name"] == "AnimationStack":
             # a take: its name and its length (FBX time is 46,186,158,000 ticks a second)
-            t = {"name": _fbx_name(n["props"][1]), "seconds": None}
+            t = {"name": _fbx_name(n["props"][1]), "seconds": None, "startSeconds": None, "curveNodes": 0}
             for c in n["children"]:
                 if c["name"] == "Properties70":
                     span = {p["props"][0]: p["props"][-1] for p in c["children"]
                             if p["props"] and p["props"][0] in ("LocalStart", "LocalStop")}
                     if "LocalStop" in span:
                         t["seconds"] = round((span["LocalStop"] - span.get("LocalStart", 0)) / 46186158000.0, 6)
+                        t["startSeconds"] = round(span.get("LocalStart", 0) / 46186158000.0, 6)
             stacks.append(t)
+            stack_ids[oid] = t
+        elif n["name"] == "AnimationLayer":
+            layer_ids.add(oid)
+        elif n["name"] == "AnimationCurveNode":
+            curve_node_ids.add(oid)
     links = [(c["props"][1], c["props"][2]) for c in (top.get("Connections") or {"children": []})["children"]
              if c["name"] == "C" and c["props"] and c["props"][0] == "OO"]
+    # EACH TAKE'S CURVE NODES (spec, found 2026-12-06): a curve node hangs off an AnimationLayer, the layer off its
+    # AnimationStack, so a take that wrote no curve is told from one that did
+    layer_stack = {src: dst for src, dst in links if src in layer_ids and dst in stack_ids}
+    for src, dst in links:
+        if src in curve_node_ids and dst in layer_stack:
+            stack_ids[layer_stack[dst]]["curveNodes"] += 1
     lod_attr = {a for a, strings in attrs.items() if "LodGroup" in strings}
     out_meshes = []
     for gid, g in geoms.items():

@@ -52,7 +52,20 @@ def _load(path, tail):
 # ------------------------------------------------------------------------------------------------------ render_batch
 
 RENDER_BATCH_PARAMS = ("frames", "cameras", "outputDir", "prefix", "overwrite", "sheet", "columns", "resolutionX",
-                       "resolutionY", "samples", "maxSeconds", "allowSimulation")
+                       "resolutionY", "samples", "maxSeconds", "allowSimulation", "reviewAsset")
+
+
+def _asset_passes(options):
+    if options is None:
+        return [("", {})]
+    passes = [("beauty", {"reviewAsset": options}), ("clay", {"mode": "clay"}),
+              ("silhouette", {"silhouette": True}), ("wire", {"mode": "wire"}),
+              ("baseColor", {"mode": "baseColor"}), ("roughness", {"mode": "roughness"}),
+              ("normals", {"mode": "normals", "normalSpace": "camera"}),
+              ("uvChecker", {"mode": "uvChecker"})]
+    if isinstance(options, dict) and options.get("grazingLight"):
+        passes.append(("grazing", {"soloLight": options["grazingLight"]}))
+    return passes
 
 
 def op_render_batch(params):
@@ -66,10 +79,13 @@ def op_render_batch(params):
       prefix (str)          default "batch"
       overwrite (bool)      default false: a file already there is refused before anything renders
       sheet (str)           also write a PNG contact sheet here: one cell per render, one row per camera with its frames
-                            left to right (or `columns` cells a row in render order)
+                            left to right (or `columns` cells a row in render order). A relative path is inside
+                            outputDir; an absolute or '//' path is taken as given; sheet.file is the absolute path
       columns (int)         cells per sheet row
       resolutionX / resolutionY / samples   this batch's render size and samples (render_still's; put back after)
-      maxSeconds (float)    stop starting renders after this long (default 120, at most 600)
+      maxSeconds (float)    start no render that would end past this, guessed from the slowest so far (default 120, at
+                            most 600); what is left comes back as continueWith. In a window Blender reads 'not
+                            responding' while a call runs, and the reply warns past 10 s
       allowSimulation (bool) frames that step a live simulation are refused without it
     Reply: renders [{camera, frame, file, wroteFile, fileBytes, seconds}], rendered, skipped (past maxSeconds), sheet
     {file, width, height, columns, rows, cell}, cameraRestored, frameRestored.
@@ -101,7 +117,9 @@ def op_render_batch(params):
         raise MifOpError("frames is a non-empty list of whole frame numbers, not %r. %s" % (frames, tail))
     if len(set(frames)) != len(frames):
         raise MifOpError("frames names one frame twice. %s" % tail)
-    n = len(frames) * len(cam_objs)
+    options = params.get("reviewAsset")
+    passes = _asset_passes(options)
+    n = len(frames) * len(cam_objs) * len(passes)
     if n > _BATCH_CAP:
         raise MifOpError("%d cameras x %d frames is %d renders; one call makes up to %d. %s"
                          % (len(cam_objs), len(frames), n, _BATCH_CAP, tail))
@@ -137,14 +155,22 @@ def op_render_batch(params):
             safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in cam.name)
             # the frame number is written into the name here: a still render keeps a '#' in its path literally
             stem = os.path.join(out_dir, "%s_%s_%04d" % (prefix, safe, f))
-            plan.append((cam, f, stem, stem + ext))
+            for label, extra in passes:
+                target = stem + "_" + label if label else stem
+                plan.append((cam, f, target, target + ext, label, extra))
     if not overwrite:
-        there = [p for _c, _f, _s, p in plan if os.path.exists(p)]
+        there = [p for _c, _f, _s, p, _, _ in plan if os.path.exists(p)]
         if there:
             raise MifOpError("%d file(s) are already there (%s) - pass overwrite true, or another prefix. %s"
                              % (len(there), os.path.basename(there[0]), tail))
     sheet_path = None
     if sheet is not None:
+        # A RELATIVE SHEET GOES WITH THE RENDERS (1.5.6, L12678, FOUND 2026-12-03): sheet "x_row.png" beside an outputDir
+        # was resolved against Blender's working folder, so the six renders went to outputDir and the sheet to the
+        # project root. A bare or relative name is now read inside outputDir; an absolute or '//' (.blend-relative)
+        # path is taken as given. sheet.file answers the absolute path written.
+        if not os.path.isabs(sheet) and not sheet.startswith("//"):
+            sheet = os.path.join(out_dir, sheet)
         sheet_path = abs_output_path(sheet)
         if not sheet_path.lower().endswith(".png"):
             raise MifOpError("sheet is a .png path, not %r. %s" % (sheet, tail))
@@ -159,18 +185,32 @@ def op_render_batch(params):
                              tail))
     from .ops_render import op_render_still
     cam0, frame0 = sc.camera, int(sc.frame_current)
-    rows, skipped, t0 = [], [], time.time()
+    rows, skipped, t0, took = [], [], time.time(), []
     try:
-        for cam, f, stem, _path in plan:
-            if time.time() - t0 > max_s:
-                skipped.append({"camera": cam.name, "frame": f})
+        for cam, f, stem, _path, label, extra in plan:
+            # THE NEXT RENDER MUST FIT (2026-12-11, audit): checked only against the time already spent, a render
+            # started at 119 s held the main thread to 119 s plus a whole render. The slowest one so far is the guess.
+            if _batch_over_budget(time.time() - t0, took, max_s):
+                skip = {"camera": cam.name, "frame": f}
+                if label:
+                    skip.update(reviewPass=label, filePath=stem, **extra)
+                skipped.append(skip)
                 continue
             sc.camera = cam
             call = dict(overrides, filePath=stem, frame=f, allowSimulation=True)
+            t1 = time.time()
+            if label:
+                call.update(extra, camera=cam.name)
             r = op_render_still(call)
+            took.append(time.time() - t1)
             rows.append({"camera": cam.name, "frame": f, "file": r.get("filePath"),
                          "wroteFile": bool(r.get("wroteFile")), "fileBytes": r.get("fileBytes"),
                          "seconds": r.get("elapsedSeconds"), "resolution": r.get("resolution")})
+            if label:
+                rows[-1]["reviewPass"] = label
+                for key in ("reviewAsset", "review"):
+                    if key in r:
+                        rows[-1][key] = r[key]
     finally:
         sc.camera = cam0
         if int(sc.frame_current) != frame0:
@@ -179,10 +219,47 @@ def op_render_batch(params):
            "totalSeconds": round(time.time() - t0, 3), "cameraRestored": sc.camera == cam0,
            "frameRestored": int(sc.frame_current) == frame0}
     if skipped:
-        out["skippedNote"] = "%d render(s) not started: maxSeconds %g passed" % (len(skipped), max_s)
+        out["skippedNote"] = ("%d render(s) not started: the next would have run past maxSeconds %g. continueWith holds "
+                              "the call(s) that render them" % (len(skipped), max_s))
+        if options is None:
+            out["continueWith"] = _batch_continue(skipped)
+        else:
+            out["skippedNote"] = "Resume skipped cells with render_still using continueWith"
+            out["continueWith"] = [dict(overrides, **{k: v for k, v in row.items() if k != "reviewPass"})
+                                   for row in skipped]
+    held = _batch_held_warning(out["totalSeconds"], bool(getattr(bpy.app, "background", True)))
+    if held:
+        out["warnings"] = (out.get("warnings") or []) + [held]
     if sheet_path is not None:
-        out["sheet"] = _sheet(rows, sheet_path, columns, len(frames))
+        out["sheet"] = _sheet(rows, sheet_path, columns, len(frames) if options is None else 4)
     return out
+
+
+_BATCH_HELD_S = 10.0     # past this, a windowed Blender has read "not responding" for a while (Windows says so at 5 s)
+
+
+def _batch_over_budget(spent, took, max_s):
+    """True when the next render would end past max_s: spent plus the slowest render so far (none yet: never)."""
+    return bool(took) and spent + max(took) > max_s
+
+
+def _batch_continue(skipped):
+    """The render_batch call(s) that render what was skipped: cameras that miss the same frames share one call."""
+    per = {}
+    for row in skipped:
+        per.setdefault(row["camera"], []).append(row["frame"])
+    calls = {}
+    for cam, frames in per.items():
+        calls.setdefault(tuple(frames), []).append(cam)
+    return [{"cameras": cams, "frames": list(frames)} for frames, cams in calls.items()]
+
+
+def _batch_held_warning(seconds, background):
+    """A windowed Blender's main thread was held past _BATCH_HELD_S: what it looked like, and the ways round it."""
+    if background or seconds <= _BATCH_HELD_S:
+        return None
+    return ("this call held Blender's main thread for %gs - its window reads 'not responding' meanwhile. Pass a smaller "
+            "maxSeconds and send continueWith, or render a frame range out of process with render_animation" % seconds)
 
 
 def _sheet(rows, path, columns, per_camera):

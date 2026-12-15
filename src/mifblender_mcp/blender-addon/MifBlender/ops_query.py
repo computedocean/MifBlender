@@ -44,7 +44,7 @@ import bpy
 import mathutils
 import mathutils.bvhtree
 
-from .ops_common import (MifOpError, bone_segment, edit_mode_stale, finite_floats, finite_int, get_object, mesh_shape,
+from .ops_common import (MifOpError, bone_segment, edit_mode_stale, finite_float, finite_floats, finite_int, get_object, mesh_shape,
                          reject_unknown, require_editable, rnd, shared_data_note, take, take_bool,
                          take_float, take_int, drawn_instances, instances_note)
 
@@ -56,7 +56,7 @@ _HIT_STEP = 1e-5
 # NO "name" ALIAS HERE. object is required and unambiguous, and param_reach flagged the alias
 # as an accepted key no MCP tool can send. ray_cast and face_info keep theirs because both
 # take the object OPTIONALLY, where a second spelling earns its place.
-_NEAR_KEYS = {"object", "point", "distance", "evaluated"}
+_NEAR_KEYS = {"object", "point", "points", "distance", "evaluated"}
 _FACE_KEYS = {"object", "name", "material", "slot", "indices", "limit", "withFaces",
               "evaluated"}
 
@@ -595,7 +595,10 @@ def op_closest_point(params):
 
     params:
       object / name (str)   required, must be a MESH
-      point [x,y,z]         required, world space
+      point [x,y,z]         world space; this or points
+      points [[x,y,z], ...] (2026-12-11) many query points against ONE mesh and one search tree, at most 10,000: the
+                            reply's results holds a row per point, in order ({point, found, location, normal,
+                            faceIndex, distance, signedOffset}), with foundCount; the shared fields come once
       distance (float)      maximum search range in WORLD units, like `point` and the answer's distance. Default
                             unlimited.
       evaluated (bool)      answer on the MODIFIER RESULT - the default, and the answer this op has always given
@@ -611,7 +614,20 @@ def op_closest_point(params):
     if obj.type != "MESH":
         raise MifOpError("'%s' is a %s, and only a MESH has a surface to be near."
                          % (obj.name, obj.type))
-    point = _vec(params, "point", required=True)
+    raw_points = params.get("points")
+    if raw_points is not None:
+        if params.get("point") is not None:
+            raise MifOpError("pass point OR points, not both. Nothing was searched.")
+        if not isinstance(raw_points, (list, tuple)) or not raw_points:
+            raise MifOpError("points must be a non-empty list of [x,y,z], got %r. Nothing was searched."
+                             % (raw_points if not isinstance(raw_points, (list, tuple)) else "[]"))
+        if len(raw_points) > _MAX_RAYS:
+            raise MifOpError("points holds %d points and one call takes at most %d - split the batch. Nothing was "
+                             "searched." % (len(raw_points), _MAX_RAYS))
+        points = [_vec({"points[%d]" % i: q}, "points[%d]" % i, required=True) for i, q in enumerate(raw_points)]
+    else:
+        points = [_vec(params, "point", required=True)]
+    point = points[0]
     distance = take_float(params, "distance", default=None)
     if distance is not None and distance <= 0.0:
         raise MifOpError("distance must be greater than 0, got %g." % distance)
@@ -627,41 +643,55 @@ def op_closest_point(params):
                             len(mesh.vertices)))
 
     inv = obj.matrix_world.inverted_safe()
-    local_point = inv @ point
-    # THE LIMIT IS IN WORLD UNITS, and it was handed to the local search unchanged until 2026-09-28 (the 2026-09-21
-    # pack-rule review): on a cube scaled 2, distance 2 found a face 3 away, and on one scaled 0.5, distance 1.5 missed a
-    # face 1 away (measured on 5.2.1). A uniform scale converts by one number. ANY OTHER has no such number - a world
-    # sphere is an ellipsoid in the object's space, so a local search reaches past the limit on one axis and falls short
-    # on another, and finds the point nearest by the object's metric - so it searches objects_overlap's WORLD-space tree
-    # (_world_bvh). Its index is the polygon's, and the normal is read off the mesh and turned by the inverse transpose,
-    # as on the other branches.
+    trees = {}
     scale = _uniform_world_scale(obj)
-    if scale is None:
-        tree, _points = _world_bvh(obj, depsgraph, use_eval)
-        world_hit, _world_nrm, index, _dist = (tree.find_nearest(point) if distance is None
-                                               else tree.find_nearest(point, distance))
-        found = world_hit is not None
-        loc = inv @ world_hit if found else None
-        nrm = mesh.polygons[index].normal if found else None
-    elif use_eval:
-        local_limit = None if distance is None else distance / scale
-        # KEYWORD, NOT POSITIONAL, and it is not a style choice: Object.closest_point_on_mesh
-        # REFUSES a positional distance - "required parameter "distance" to be a keyword
-        # argument!" - on 3.6.23, 4.2.0, 4.2.17, 4.4.0, 4.5.13, 5.0.1 and 5.2.1, every build
-        # either seat has. BVHTree.find_nearest below takes it positionally, so the parameter
-        # worked on the base-mesh branch nobody asks for and raised on the DEFAULT one.
-        # Raised by the second seat as defect H on five builds; confirmed here on 3.6 and 5.2,
-        # which it cannot reach.
-        ev = obj.evaluated_get(depsgraph)
-        found, loc, nrm, index = (ev.closest_point_on_mesh(local_point) if local_limit is None
-                                  else ev.closest_point_on_mesh(local_point, distance=local_limit))
-    else:
-        local_limit = None if distance is None else distance / scale
-        # The base mesh from obj.data - see _base_bvh for why obj.closest_point_on_mesh is not it.
-        tree = _base_bvh(obj)
-        loc, nrm, index, _dist = tree.find_nearest(local_point) if local_limit is None else \
-            tree.find_nearest(local_point, local_limit)
-        found = loc is not None
+
+    def search(point):
+        """(found, local location, local normal, face index) for one world point - one tree per call, however many
+        points."""
+        local_point = inv @ point
+        # THE LIMIT IS IN WORLD UNITS, and it was handed to the local search unchanged until 2026-09-28 (the 2026-09-21
+        # pack-rule review): on a cube scaled 2, distance 2 found a face 3 away, and on one scaled 0.5, distance 1.5 missed a
+        # face 1 away (measured on 5.2.1). A uniform scale converts by one number. ANY OTHER has no such number - a world
+        # sphere is an ellipsoid in the object's space, so a local search reaches past the limit on one axis and falls short
+        # on another, and finds the point nearest by the object's metric - so it searches objects_overlap's WORLD-space tree
+        # (_world_bvh). Its index is the polygon's, and the normal is read off the mesh and turned by the inverse transpose,
+        # as on the other branches.
+        if scale is None:
+            if "world" not in trees:
+                trees["world"] = _world_bvh(obj, depsgraph, use_eval)[0]
+            tree = trees["world"]
+            world_hit, _world_nrm, index, _dist = (tree.find_nearest(point) if distance is None
+                                                   else tree.find_nearest(point, distance))
+            found = world_hit is not None
+            loc = inv @ world_hit if found else None
+            nrm = mesh.polygons[index].normal if found else None
+        elif use_eval:
+            local_limit = None if distance is None else distance / scale
+            # KEYWORD, NOT POSITIONAL, and it is not a style choice: Object.closest_point_on_mesh
+            # REFUSES a positional distance - "required parameter "distance" to be a keyword
+            # argument!" - on 3.6.23, 4.2.0, 4.2.17, 4.4.0, 4.5.13, 5.0.1 and 5.2.1, every build
+            # either seat has. BVHTree.find_nearest below takes it positionally, so the parameter
+            # worked on the base-mesh branch nobody asks for and raised on the DEFAULT one.
+            # Raised by the second seat as defect H on five builds; confirmed here on 3.6 and 5.2,
+            # which it cannot reach.
+            ev = obj.evaluated_get(depsgraph)
+            found, loc, nrm, index = (ev.closest_point_on_mesh(local_point) if local_limit is None
+                                      else ev.closest_point_on_mesh(local_point, distance=local_limit))
+        else:
+            local_limit = None if distance is None else distance / scale
+            # The base mesh from obj.data - see _base_bvh for why obj.closest_point_on_mesh is not it.
+            if "base" not in trees:
+                trees["base"] = _base_bvh(obj)
+            tree = trees["base"]
+            loc, nrm, index, _dist = tree.find_nearest(local_point) if local_limit is None else \
+                tree.find_nearest(local_point, local_limit)
+            found = loc is not None
+        return found, loc, nrm, index
+
+    if raw_points is not None:
+        return _closest_rows(obj, points, search, use_eval, depsgraph, distance)
+    found, loc, nrm, index = search(point)
 
     modifiers = [m.name for m in obj.modifiers]
     out = {
@@ -698,6 +728,37 @@ def op_closest_point(params):
                             "means the mesh has no usable surface.")
     # A READ IN EDIT MODE IS STALE, not refused - see ops_common.edit_mode_stale. Measured:
     # deleting a face in edit mode left face_info reporting 6 of them while the live mesh had 5.
+    out.update(edit_mode_stale(obj))
+    return out
+
+
+def _closest_rows(obj, points, search, use_eval, depsgraph, distance):
+    """closest_point_on_mesh points: a row per point, in order, with the shared fields once."""
+    rows, n_found = [], 0
+    for q in points:
+        found, loc, nrm, index = search(q)
+        row = {"point": rnd(list(q)), "found": bool(found)}
+        if found:
+            n_found += 1
+            world_loc = obj.matrix_world @ loc
+            wn = _normal_to_world(obj, nrm)
+            row.update({"location": rnd(list(world_loc)), "normal": rnd(list(wn)), "faceIndex": int(index),
+                        "distance": round((world_loc - q).length, 6),
+                        "signedOffset": round((q - world_loc).dot(wn), 6)})
+        rows.append(row)
+    modifiers = [m.name for m in obj.modifiers]
+    out = {"ok": True, "space": "WORLD", "object": obj.name, "modifiers": modifiers,
+           "against": "%s (%s geometry)" % (obj.name, "evaluated" if use_eval else "base"),
+           "points": len(points), "foundCount": n_found, "results": rows}
+    if n_found < len(points):
+        out["note"] = ("%d of %d point(s) found nothing%s." % (len(points) - n_found, len(points),
+                       " within %g units" % distance if distance else ""))
+    if use_eval:
+        out["instancesNote"] = instances_note(obj, "these nearest points", depsgraph)
+    if modifiers and not use_eval:
+        out["modifierNote"] = ("'%s' has %d modifier(s) and these answers are on its BASE mesh - the cage, not what "
+                               "renders. evaluated:true (the default) answers on the modifier result."
+                               % (obj.name, len(modifiers)))
     out.update(edit_mode_stale(obj))
     return out
 
@@ -1398,7 +1459,7 @@ def op_select_faces(params):
 _BISECT_KEYS = {"object", "name", "planeCo", "planeNo", "planeNormal", "axis",
                 "clearInner", "clearOuter", "fill", "threshold", "faces", "nearBone"}
 _SHADE_KEYS = {"object", "name", "smooth", "autoSmoothAngle", "indices", "weightedNormals",
-               "weightedNormalsMode", "keepSharp", "unit"}
+               "weightedNormalsMode", "keepSharp", "unit", "removeSmoothByAngle", "ignoreSharp"}
 # Under this, a fractional autoSmoothAngle reads as radians (pi is 3.14...), and is refused unless a unit is named.
 _SHADE_RADIANS_BELOW = 3.2
 
@@ -1748,6 +1809,14 @@ def op_set_shading(params):
                                  setting unless keepSharp is passed
                                  keepSharp and weightedNormalsMode need weightedNormals:true and
                                  are REFUSED without it rather than ignored
+      removeSmoothByAngle (bool) with smooth false: remove every Smooth by Angle modifier in the same call
+                                 (smoothByAngleRemoved). Without it, smooth false names one left on the stack
+                                 (smoothByAngleLeft, smoothByAngleNote) - it smooths the faces again (2026-12-11)
+      ignoreSharp (bool)         with autoSmoothAngle on 4.1+: the Smooth by Angle modifier's Ignore Sharpness - true
+                                 smooths across edges marked sharp too, false (Blender's default) keeps them hard. Set
+                                 on every Smooth by Angle on the stack (ignoreSharpOn names them). Refused below 4.1,
+                                 whose auto smooth has no such switch (2026-12-11, spec L13964: armour plates wanted
+                                 crisp creases with no Edge Split, which splits the vertices a game export carries)
     """
     reject_unknown(params, _SHADE_KEYS, "set_shading")
     want = take(params, "object", "name", required=True, kind=str)
@@ -1811,6 +1880,21 @@ def op_set_shading(params):
     if smooth is None and angle is None and weighted is None:
         raise MifOpError("nothing to do - pass smooth, autoSmoothAngle or weightedNormals. "
                          "NOTHING was changed.")
+    # removeSmoothByAngle (2026-12-11, found flat-shading low-poly hair an earlier pass had smoothed by angle): smooth
+    # false answered ok and the "Smooth by Angle" modifier stayed on the stack, smoothing the faces again on evaluation;
+    # nothing in the reply pointed to it. With smooth false, a leftover one is named; this drops it in the same call.
+    remove_sba = take_bool(params, "removeSmoothByAngle", default=False)
+    if remove_sba and (smooth is not False or angle is not None):
+        raise MifOpError("removeSmoothByAngle goes with smooth false (flat shading) and no autoSmoothAngle - the angle "
+                         "adds a Smooth by Angle modifier. NOTHING was changed.")
+    ignore_sharp = take_bool(params, "ignoreSharp") if params.get("ignoreSharp") is not None else None
+    if ignore_sharp is not None and angle is None:
+        raise MifOpError("ignoreSharp is a setting of the Smooth by Angle modifier that autoSmoothAngle adds - pass "
+                         "autoSmoothAngle with it. NOTHING was changed.")
+    if ignore_sharp is not None and hasattr(mesh, "use_auto_smooth"):
+        raise MifOpError("ignoreSharp needs Blender 4.1+'s Smooth by Angle modifier; this Blender (%s) auto-smooths "
+                         "with mesh.use_auto_smooth, which always keeps edges marked sharp. NOTHING was changed."
+                         % bpy.app.version_string)
     if angle is not None and not 0.0 <= angle <= 180.0:
         raise MifOpError("autoSmoothAngle is in DEGREES and must be 0-180, got %g. NOTHING was "
                          "changed." % angle)
@@ -1848,6 +1932,7 @@ def op_set_shading(params):
     auto_route = None
     auto_note = None
     sharp_edges = None
+    ignore_on = None
     if angle is not None:
         if hasattr(mesh, "use_auto_smooth"):
             mesh.use_auto_smooth = True
@@ -1878,6 +1963,8 @@ def op_set_shading(params):
                    and m.node_group.name.startswith("Smooth by Angle")]
             if "FINISHED" in ret and sba:
                 auto_route = "Smooth by Angle modifier (Blender 4.1+)"
+                if ignore_sharp is not None:
+                    ignore_on = _set_sba_ignore_sharp(sba, ignore_sharp)
             elif hasattr(mesh, "set_sharp_from_angle"):
                 mesh.set_sharp_from_angle(angle=math.radians(angle))
                 attr = mesh.attributes.get("sharp_edge")
@@ -1890,6 +1977,10 @@ def op_set_shading(params):
                 if sba:
                     auto_note += (" A Smooth by Angle modifier from before is still on the stack with its "
                                   "own angle, and it applies on top of these edges.")
+                if ignore_sharp is not None:
+                    raise MifOpError("ignoreSharp is a setting of the Smooth by Angle modifier, and none was added on "
+                                     "Blender %s (%s), so it could not be set. The face flags and the sharp edges from "
+                                     "the angle (%d) WERE applied." % (bpy.app.version_string, auto_note, sharp_edges))
             else:
                 raise MifOpError("this Blender (%s) has neither mesh.use_auto_smooth nor a working "
                                  "object.shade_auto_smooth operator (%s), so the auto-smooth angle "
@@ -1968,6 +2059,17 @@ def op_set_shading(params):
     # modifier added later still goes above both), and the response names what moved.
     order = _weighted_after_smoothing(obj)
 
+    sba_left = sba_removed = None
+    if smooth is False:
+        sba_now = [m for m in obj.modifiers if m.type == "NODES" and m.node_group is not None
+                   and m.node_group.name.startswith("Smooth by Angle")]
+        if remove_sba:
+            sba_removed = [m.name for m in sba_now]
+            for m in sba_now:
+                obj.modifiers.remove(m)
+        elif sba_now:
+            sba_left = [m.name for m in sba_now]
+
     mesh.update()
     smooth_faces = sum(1 for p in mesh.polygons if p.use_smooth)
     return {
@@ -1990,6 +2092,7 @@ def op_set_shading(params):
         # MEASURED on the set_sharp_from_angle route: how many edges are sharp now. None on the others.
         "sharpEdges": sharp_edges,
         "autoSmoothNote": auto_note,
+        **({"ignoreSharp": ignore_sharp, "ignoreSharpOn": ignore_on} if ignore_on is not None else {}),
         "weightedNormals": wn,
         # The Weighted Normal modifiers moved below Smooth by Angle by this call (see above), [] when none had to,
         # and a note when one could not be moved - its normals are then still bent.
@@ -1997,9 +2100,68 @@ def op_set_shading(params):
         "weightedNormalsOrderNote": order["note"],
         "note": ("facesChanged is 0 - every face was already flagged that way, which is a no-op "
                  "rather than a failure.") if smooth is not None and changed == 0 else None,
+        **({"smoothByAngleLeft": sba_left,
+            "smoothByAngleNote": ("%s still on the stack: a Smooth by Angle modifier smooths the faces again when the "
+                                  "object is evaluated, so the flat shading does not show. removeSmoothByAngle true "
+                                  "drops it in this call (or bl_remove_modifier)." % ", ".join(sba_left))}
+           if sba_left else {}),
+        **({"smoothByAngleRemoved": sba_removed} if sba_removed is not None else {}),
     }
 
-_OVERLAP_KEYS = {"a", "b", "objects", "tolerance", "maxSamples", "evaluated", "instances"}
+
+# THE SOCKET BY ITS NAME, NOT A GUESSED IDENTIFIER (2026-12-11, spec L13964). The Smooth by Angle node group is Blender's
+# own asset; its inputs are found by label in the group's interface, and a group without the input is refused by name.
+_SBA_IGNORE_SHARP = "Ignore Sharpness"
+
+
+def _set_sba_ignore_sharp(mods, value):
+    from .ops_nodes import _set_modifier_socket
+
+    done = []
+    for m in mods:
+        items = getattr(getattr(m.node_group, "interface", None), "items_tree", None) or []
+        ident = next((it.identifier for it in items if getattr(it, "in_out", None) == "INPUT"
+                      and getattr(it, "name", None) == _SBA_IGNORE_SHARP), None)
+        if ident is None:
+            raise MifOpError("the modifier '%s' (node group '%s') has no '%s' input, so ignoreSharp could not be set. "
+                             "The face flags and the auto-smooth angle WERE applied."
+                             % (m.name, m.node_group.name, _SBA_IGNORE_SHARP))
+        _set_modifier_socket(m, ident, bool(value))
+        done.append(m.name)
+    return done
+
+
+_OVERLAP_KEYS = {"a", "b", "objects", "tolerance", "maxSamples", "evaluated", "instances", "where", "frames"}
+_OVERLAP_MAX_FRAMES = 500
+
+
+# THE VERDICT PER FRAME (2026-12-11, found 2026-12-06 checking door seals through an open/close animation): 480 pairs
+# over 5 frames were looped in Python with frame_set around this op. frames evaluates each frame in turn - the same
+# test, the scene at that frame - and returns one compact row per frame and the frames each verdict came up on; the
+# scene's frame is put back.
+def overlap_frames(params, frames, one, set_frame, current):
+    """one(params) -> a single-frame answer; set_frame(f) moves the scene. -> the per-frame reply."""
+    rows, by_verdict = [], {}
+    try:
+        for f in frames:
+            set_frame(f)
+            r = one(dict(params))
+            row = {"frame": f, "verdict": r.get("verdict"), "overlapping": r.get("overlapping"),
+                   "facePairs": r.get("facePairs"), "gap": r.get("gap")}
+            for k in ("ambiguous", "openMeshes", "contactSites", "contactSiteCount"):
+                if r.get(k) is not None:
+                    row[k] = r[k]
+            rows.append(row)
+            by_verdict.setdefault(r.get("verdict"), []).append(f)
+            last = r
+    finally:
+        set_frame(current)
+    over = [row["frame"] for row in rows if row["overlapping"]]
+    return {"ok": True, "a": last.get("a"), "b": last.get("b"), "frames": rows, "framesByVerdict": by_verdict,
+            "overlappingFrames": over, "anyOverlapping": bool(over), "frameRestored": current,
+            "space": "WORLD", "geometry": last.get("geometry")}
+_WHERE_KEYS = ("limit", "cluster")
+_WHERE_LIMIT = 10
 
 _DEFAULT_OVERLAP_SAMPLES = 2000
 _OVERLAP_GRID = 7          # cell centers per axis over the common box when faces cross and no sample is inside
@@ -2111,7 +2273,9 @@ def _inside_parity(tree, point, tol, box):
     own box; a majority of three rays settles a crossing that grazes an edge; and the point must sit deeper than `tol`
     from the surface, as before."""
     lo, hi = box
-    if any(point[i] < lo[i] - tol or point[i] > hi[i] + tol for i in range(3)):
+    # An interior point more than tol from the surface must also be that far inside every
+    # box limit. At a flush joint a ray can start on the face and count it as a crossing.
+    if any(point[i] <= lo[i] + tol or point[i] >= hi[i] - tol for i in range(3)):
         return False
     votes = sum(1 for d in _PARITY_DIRS if _crossings(tree, point, d) % 2 == 1)
     if votes < 2:
@@ -2157,6 +2321,81 @@ def world_tris(obj, depsgraph, use_eval, instances):
     return {"verts": verts, "tris": tris, "centres": centres, "instances": n}
 
 
+def _where_spec(raw):
+    """objects_overlap's where: None (not asked), or {limit, cluster (None: from the boxes)}; checked before any read."""
+    if raw is None or raw is False:
+        return None
+    if raw is True:
+        return {"limit": _WHERE_LIMIT, "cluster": None}
+    if not isinstance(raw, dict):
+        raise MifOpError("where is true or {limit, cluster}, got %r. NOTHING was measured." % (raw,))
+    bad = sorted(k for k in raw if k not in _WHERE_KEYS)
+    if bad:
+        raise MifOpError("where takes limit and cluster; %s is not one. NOTHING was measured." % ", ".join(bad))
+    limit = finite_int(raw.get("limit", _WHERE_LIMIT), "where.limit")
+    if not 1 <= limit <= 200:
+        raise MifOpError("where.limit is 1-200 sites, got %d. NOTHING was measured." % limit)
+    cluster = raw.get("cluster")
+    if cluster is not None:
+        cluster = finite_float(cluster, "where.cluster")
+        if not cluster > 0.0:
+            raise MifOpError("where.cluster is a distance above 0, got %g. NOTHING was measured." % cluster)
+    return {"limit": limit, "cluster": cluster}
+
+
+def _face_lookup(obj, geo, depsgraph, use_eval):
+    """index -> (world centre, material slot name or None) for the faces of the tree objects_overlap built: polygons of
+    the mesh (FromBMesh keeps polygon order), or triangles of an instancer's gathered geometry (no slot)."""
+    g = geo.get(obj.name)
+    if g is not None:
+        verts, tris = g["verts"], g["tris"]
+
+        def one(i):
+            t = tris[i]
+            return [sum(verts[k][j] for k in t) / 3.0 for j in range(3)], None
+        return one
+    mesh = obj.evaluated_get(depsgraph).data if use_eval else obj.data
+    mw = obj.matrix_world
+    slots = [s.material.name if s.material is not None else None for s in obj.material_slots]
+
+    def one(i):
+        p = mesh.polygons[i]
+        return list(mw @ p.center), (slots[p.material_index] if p.material_index < len(slots) else None)
+    return one
+
+
+def _contact_sites(pairs, obj_a, obj_b, geo, depsgraph, use_eval, where, box_a, box_b):
+    """WHERE THEY MEET (2026-12-11, spec L13221): a 9k-face console against a car body answered TOUCHING, 13 face pairs,
+    and nothing about where - the part to move (a housing grazing the ceiling) took a run_python BVH listing. The face
+    pairs, grouped greedily by the distance between their midpoints, most pairs first."""
+    if not pairs:
+        return {"contactSites": [], "contactSitesNote": "no reported face pairs to group into sites"}
+    diag = min(sum((hi - lo) ** 2 for lo, hi in zip(*box)) ** 0.5 for box in (box_a, box_b))
+    radius = where["cluster"] if where["cluster"] is not None else max(diag * 0.05, 1e-6)
+    fa = _face_lookup(obj_a, geo, depsgraph, use_eval)
+    fb = _face_lookup(obj_b, geo, depsgraph, use_eval)
+    sites = []
+    for ia, ib in pairs:
+        ca, ma = fa(ia)
+        cb, mb = fb(ib)
+        mid = [(ca[k] + cb[k]) * 0.5 for k in range(3)]
+        for site in sites:
+            if sum((mid[k] - site["c"][k]) ** 2 for k in range(3)) <= radius * radius:
+                site["n"] += 1
+                site["sum"] = [site["sum"][k] + mid[k] for k in range(3)]
+                break
+        else:
+            sites.append({"c": mid, "n": 1, "sum": list(mid),
+                          "first": {"aFace": ia, "aCentre": rnd(ca), "aMaterial": ma,
+                                    "bFace": ib, "bCentre": rnd(cb), "bMaterial": mb}})
+    sites.sort(key=lambda s: -s["n"])
+    rows = [dict({"centre": rnd([v / s["n"] for v in s["sum"]]), "pairs": s["n"]}, **s["first"])
+            for s in sites[:where["limit"]]]
+    return {"contactSites": rows, "contactSiteCount": len(sites), "contactCluster": round(radius, 6),
+            "contactSitesNote": "face pairs grouped within contactCluster world units of a site's first midpoint; each "
+                                "site names one pair's faces, centres (world) and material slots"}
+
+
 def _points_box(points):
     return ([min(p[i] for p in points) for i in range(3)], [max(p[i] for p in points) for i in range(3)])
 
@@ -2193,6 +2432,25 @@ def _surface_trust(obj, depsgraph, use_eval):
         bm.free()
 
 
+def _gap_verdict(tree_a, sam_a, tree_b, sam_b, tol):
+    """No reported face pairs or containment. Coincident surfaces can still meet (KP7611)."""
+    best = None
+    for own, pts, other in ((tree_a, sam_a, tree_b), (tree_b, sam_b, tree_a)):
+        for p in pts:
+            hit = other.find_nearest(p)
+            if hit[0] is None:
+                continue
+            if hit[3] == 0.0:
+                # A concave face's centre can lie off its own mesh. Require an actual
+                # point on both surfaces, before rounding the distance for the reply.
+                if own.find_nearest(p)[3] == 0.0:
+                    return "TOUCHING", 0.0
+                continue
+            if best is None or hit[3] < best:
+                best = hit[3]
+    return ("NEAR" if best is not None and best <= tol else "DISJOINT"), best
+
+
 def op_objects_overlap(params):
     """Do two objects actually intersect - asked of the GEOMETRY, not of their bounding boxes.
 
@@ -2220,8 +2478,8 @@ def op_objects_overlap(params):
 
     pairCount IS NOT A CONTACT COUNT. overlap() under-reports badly on coincident geometry: two
     identical cubes at the same location return 2 pairs rather than the 36 a caller might expect.
-    The boolean is sound and the number is not, so it is reported with that said rather than left to
-    be misread.
+    Flush faces can even return zero pairs. An exact zero distance on both surfaces still establishes
+    contact. Only positive gaps within tolerance are NEAR.
 
     params:
       a (str), b (str)      the two objects. Both must be MESH.
@@ -2232,6 +2490,14 @@ def op_objects_overlap(params):
       maxSamples (int)      cap on containment sample points per object. Default 2000.
       evaluated (bool)      use the MODIFIER RESULT rather than the base mesh. Default true - what
                             renders and what collides is the evaluated geometry.
+      where (bool | {limit, cluster})  the contact sites (2026-12-11, spec L13221): the crossing or touching face pairs
+                            grouped by distance - each site its centre, how many pairs, and one pair's faces with their
+                            centres and material slots (null for an instance's face) - most pairs first, up to limit
+                            (default 10). cluster is the grouping distance in world units (default 5% of the smaller
+                            object's box diagonal). Without face pairs (one inside the other) there are no sites
+      frames [int]          evaluate the pair at each of these frames (up to 500) and answer per frame: frames
+                            [{frame, verdict, overlapping, facePairs, gap, ambiguous?, contactSites?}], framesByVerdict,
+                            overlappingFrames, anyOverlapping; the scene's frame is put back
       instances (bool)      with evaluated: the instances an object draws (Geometry Nodes instances,
                             particles, vertex/face or collection instancing) are part of its geometry.
                             Default true. An EMPTY that instances a collection is then a valid object.
@@ -2242,6 +2508,14 @@ def op_objects_overlap(params):
     matrix (instancesIncluded counts them), and the verdict is the full one.
     """
     reject_unknown(params, _OVERLAP_KEYS, "objects_overlap")
+    if params.get("frames") is not None:
+        frames = params["frames"]
+        if (not isinstance(frames, list) or not frames or len(frames) > _OVERLAP_MAX_FRAMES
+                or any(isinstance(f, bool) or not isinstance(f, int) for f in frames)):
+            raise MifOpError("frames is a list of 1-%d whole frame numbers, got %r." % (_OVERLAP_MAX_FRAMES, frames))
+        sc = bpy.context.scene
+        rest = {k: v for k, v in params.items() if k != "frames"}
+        return overlap_frames(rest, frames, op_objects_overlap, sc.frame_set, sc.frame_current)
     pair = params.get("objects")
     if pair is not None:
         if not isinstance(pair, (list, tuple)) or len(pair) != 2:
@@ -2265,6 +2539,7 @@ def op_objects_overlap(params):
     if want_inst and not use_eval and params.get("instances") is not None:
         raise MifOpError("instances reads the evaluated scene; with evaluated false there are none to include.")
     with_inst = use_eval and want_inst
+    where = _where_spec(params.get("where"))
 
     obj_a, obj_b = get_object(a_name), get_object(b_name)
     # NO DEPSGRAPH BEFORE THE TYPE CHECK: drawn_instances evaluates only for an object that can draw instances, so a
@@ -2396,18 +2671,12 @@ def op_objects_overlap(params):
             verdict_basis = "neither test (they disagree)"
     # THE GAP, AND CONTACT WITHIN THE TOLERANCE (FOUND 2026-11-10): tolerance 0.02 answered DISJOINT for two parts
     # 0.0169 apart. A disjoint pair is measured - each sample of one to the nearest point of the other's surface, both
-    # ways - and a gap at or under the tolerance is NEAR.
+    # ways - and a positive gap at or under the tolerance is NEAR.
     gap = None
     if verdict == "DISJOINT":
-        best = None
-        for pts, tree in ((sam_a, tree_b), (sam_b, tree_a)):
-            for p in pts:
-                hit = tree.find_nearest(p)
-                if hit[0] is not None and (best is None or hit[3] < best):
-                    best = hit[3]
-        gap = best
-        if gap is not None and gap <= tol:
-            verdict = "NEAR"
+        verdict, gap = _gap_verdict(tree_a, sam_a, tree_b, sam_b, tol)
+        if verdict == "TOUCHING":
+            verdict_basis = "a sample lies on both surfaces despite no reported face pairs"
 
     # THE CHEAP TEST, REPORTED ALONGSIDE. This is the answer an AABB implementation would have
     # given, so a caller can see the disagreement rather than take it on faith that the expensive
@@ -2428,7 +2697,7 @@ def op_objects_overlap(params):
     if gap is not None:
         extra["gap"] = round(gap, 6)
         extra["gapNote"] = ("the smallest distance from either object's sampled vertices and face centers to the other's "
-                            "surface, world units; NEAR when it is at or under tolerance (%g)" % tol)
+                            "surface, world units; NEAR for positive gaps at or under tolerance (%g)" % tol)
     if verdict == "NEAR":
         extra["withinTolerance"] = True
     extra["verdictRestsOn"] = verdict_basis
@@ -2455,6 +2724,8 @@ def op_objects_overlap(params):
             "The verdict uses parity; recalculate the normals (clean_mesh) before trusting other normal-based reads."
             % ", ".join("'%s'" % w["object"] for w in winding))
 
+    if where is not None:
+        extra.update(_contact_sites(pairs, obj_a, obj_b, geo, depsgraph, use_eval, where, box_a, box_b))
     return {
         **extra,
         "ok": True,
@@ -2464,11 +2735,10 @@ def op_objects_overlap(params):
         "verdict": verdict,
         "space": "WORLD",
         "geometry": "evaluated" if use_eval else "base",
-        # A BOOLEAN-GRADE SIGNAL, NOT A CONTACT COUNT - overlap() returns 2 pairs for two identical
-        # coincident cubes rather than 36. Said here rather than left to be misread.
+        # Count only the pairs the BVH returned, even when the gap test found contact.
         "facePairs": len(pairs),
         "facePairsNote": ("the number of intersecting face pairs is unreliable - overlap() "
-                          "under-reports badly on coincident geometry. Use it as yes/no."),
+                          "can miss coincident faces. Use verdict for contact."),
         "samplesInsideOther": {"aInB": a_in, "bInA": b_in},
         "gridInsideBoth": grid_both,
         "samplesTested": {"a": len(sam_a), "b": len(sam_b), "strideA": stride_a,
@@ -3307,6 +3577,358 @@ def op_coplanar_overlaps(params):
     }
 
 
+# ------------------------------------------------------------------------------------------------------- join_step
+
+# JOIN STEP (2026-12-11, FOUND 2026-11-29): an arch cap stood 0.45 m above the roof behind it in the middle and 2-3 cm
+# below it at the ends - a hard step with a crease in the viewport, and a warped corner where the sign flipped. Only a
+# hand script comparing the two meshes' top vertices along the cap's back edge found it. This op samples the top of
+# each surface just either side of the line where they meet, and reports the step per sample, the worst, and where it
+# changes sign.
+_JOIN_KEYS = ("object", "other", "line", "vertexGroup", "samples", "offset", "side", "tolerance", "evaluated")
+_JOIN_SIDES = ("AUTO", "LEFT", "RIGHT")
+
+
+def _join_trees(objs, use_eval):
+    """World-space BVH trees for the objects, and the highest z any of them reaches."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    trees, top = [], None
+    for ob in objs:
+        tree, points = _world_bvh(ob, dg, use_eval)
+        trees.append(tree)
+        z = max((p[2] for p in points), default=None)
+        if z is not None:
+            top = z if top is None else max(top, z)
+    return trees, top
+
+
+def _join_chain(obj, group, tail):
+    """The world positions of a vertex group's vertices in edge order: one open chain, or one loop (closed true).
+    A group with a branch, a break or fewer than two vertices is refused."""
+    vg = obj.vertex_groups.get(group)
+    if vg is None:
+        raise MifOpError("'%s' has no vertex group '%s'. It has: %s. %s"
+                         % (obj.name, group, ", ".join(g.name for g in obj.vertex_groups) or "(none)", tail))
+    me = obj.data
+    inside = set()
+    for v in me.vertices:
+        for g in v.groups:
+            if g.group == vg.index and g.weight > 0.0:
+                inside.add(v.index)
+    if len(inside) < 2:
+        raise MifOpError("vertex group '%s' holds %d vertices - the line needs 2 or more along edges. %s"
+                         % (group, len(inside), tail))
+    nbr = {i: [] for i in inside}
+    for e in me.edges:
+        a, b = e.vertices
+        if a in inside and b in inside:
+            nbr[a].append(b)
+            nbr[b].append(a)
+    branch = [i for i, ns in nbr.items() if len(ns) > 2]
+    if branch:
+        raise MifOpError("vertex group '%s' branches at vertex %d (%d edges in the group) - it must be one chain of "
+                         "edges. %s" % (group, branch[0], len(nbr[branch[0]]), tail))
+    ends = sorted(i for i, ns in nbr.items() if len(ns) == 1)
+    closed = not ends
+    start = ends[0] if ends else min(inside)
+    order, seen, cur = [start], {start}, start
+    while True:
+        nxt = [i for i in nbr[cur] if i not in seen]
+        if not nxt:
+            break
+        cur = nxt[0]
+        order.append(cur)
+        seen.add(cur)
+    if len(order) != len(inside):
+        raise MifOpError("vertex group '%s' is not one chain: the edges from vertex %d reach %d of its %d vertices. %s"
+                         % (group, start, len(order), len(inside), tail))
+    mw = obj.matrix_world
+    pts = [tuple(mw[r][0] * c[0] + mw[r][1] * c[1] + mw[r][2] * c[2] + mw[r][3] for r in range(3))
+           for c in (me.vertices[i].co for i in order)]
+    if closed:
+        pts.append(pts[0])
+    return pts, closed
+
+
+def _join_samples(pts, n):
+    """n points evenly spaced by length along the polyline pts (in plan, x and y), each with its unit tangent and its
+    distance along the line. A line with no length in plan is refused by the caller (None here)."""
+    segs = []
+    for a, b in zip(pts, pts[1:]):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        ln = math.hypot(dx, dy)
+        if ln > 1e-9:
+            segs.append((a, dx / ln, dy / ln, ln))
+    total = sum(s[3] for s in segs)
+    if total <= 1e-9:
+        return None, 0.0
+    out, k, acc = [], 0, 0.0
+    for i in range(n):
+        d = total * i / (n - 1)
+        while k < len(segs) - 1 and acc + segs[k][3] < d:
+            acc += segs[k][3]
+            k += 1
+        a, tx, ty, ln = segs[k]
+        u = min(max(d - acc, 0.0), ln)
+        out.append({"at": d, "x": a[0] + tx * u, "y": a[1] + ty * u, "tx": tx, "ty": ty})
+    return out, total
+
+
+def _top_z(tree, x, y, z0):
+    hit = tree.ray_cast(mathutils.Vector((x, y, z0)), mathutils.Vector((0.0, 0.0, -1.0)))
+    return None if hit is None or hit[0] is None else float(hit[0][2])
+
+
+def op_join_step(params):
+    """The height step where one surface meets another along a line - read only.
+
+    params:
+      object (str)          the first surface (an arch cap, a curb, a lid)
+      other (str)           the surface it meets (the roof behind the cap, the road)
+      line ([[x,y,z], ...]) world points along the join, 2 or more (z is not read), or
+      vertexGroup (str)     the object's own edge chain along the join - one open chain or one loop of edges
+      samples (int)         points along the line, evenly by length (default 32, 2-2000)
+      offset (float)        how far either side of the line each surface's top is read, metres (default 0.02)
+      side (str)            AUTO (default) | LEFT | RIGHT: which side of the line (looking along it, from above) the
+                            object lies on; AUTO counts where each surface is hit and refuses a tie
+      tolerance (float)     refuse when the worst step is larger, metres
+      evaluated (bool)      the modifier result (default true) or the base mesh
+    At each sample a ray straight down reads the object's top `offset` to its side and the other's top `offset` to the
+    other side; step = object - other. Reply: rows {at, point, objectZ, otherZ, step}, worst {step, at, point},
+    meanAbsStep, signChanges (where the step crosses zero between samples: the warp) and missed (samples where a
+    surface was not under the ray).
+    """
+    reject_unknown(params, _JOIN_KEYS, "join_step")
+    tail = "NOTHING was changed (join_step only reads)."
+    obj = get_object(take(params, "object", required=True, kind=str), want_mesh=True)
+    other = get_object(take(params, "other", required=True, kind=str), want_mesh=True)
+    if other is obj:
+        raise MifOpError("other is the object itself - name the surface it meets. %s" % tail)
+    line, group = params.get("line"), params.get("vertexGroup")
+    if (line is None) == (group is None):
+        raise MifOpError("give line [[x, y, z], ...] or vertexGroup (the object's edge chain along the join), one of "
+                         "them. %s" % tail)
+    n = take_int(params, "samples", default=32)
+    if not 2 <= n <= 2000:
+        raise MifOpError("samples is 2-2000, got %d. %s" % (n, tail))
+    off = take_float(params, "offset", default=0.02)
+    if not 0.0 < off <= 10.0:
+        raise MifOpError("offset is above 0 up to 10 metres, got %g. %s" % (off, tail))
+    side = str(take(params, "side", default="AUTO", kind=str)).upper()
+    if side not in _JOIN_SIDES:
+        raise MifOpError("side is AUTO, LEFT or RIGHT, got %r. %s" % (params.get("side"), tail))
+    tol = params.get("tolerance")
+    if tol is not None:
+        tol = take_float(params, "tolerance")
+        if not tol > 0.0:
+            raise MifOpError("tolerance is above 0 metres, got %g. %s" % (tol, tail))
+    use_eval = take_bool(params, "evaluated", default=True)
+    closed = False
+    if line is not None:
+        if not isinstance(line, (list, tuple)) or len(line) < 2 or not all(
+                isinstance(p, (list, tuple)) and len(p) in (2, 3) for p in line):
+            raise MifOpError("line is a list of 2 or more [x, y, z] world points, got %r. %s" % (line, tail))
+        pts = [tuple(finite_floats(list(p), "line")) for p in line]
+    else:
+        pts, closed = _join_chain(obj, str(group), tail)
+    samples, length = _join_samples(pts, n)
+    if samples is None:
+        raise MifOpError("the line has no length seen from above (its points differ only in z). %s" % tail)
+    (t_obj, t_oth), top = _join_trees((obj, other), use_eval)
+    if top is None:
+        raise MifOpError("'%s' and '%s' have no vertices to read. %s" % (obj.name, other.name, tail))
+    z0 = top + 1.0
+    reads = []
+    for s in samples:
+        lx, ly = -s["ty"] * off, s["tx"] * off           # the left normal, looking along the line from above
+        reads.append({
+            "objL": _top_z(t_obj, s["x"] + lx, s["y"] + ly, z0), "objR": _top_z(t_obj, s["x"] - lx, s["y"] - ly, z0),
+            "othL": _top_z(t_oth, s["x"] + lx, s["y"] + ly, z0), "othR": _top_z(t_oth, s["x"] - lx, s["y"] - ly, z0)})
+    hits = {k: sum(1 for r in reads if r[k] is not None) for k in ("objL", "objR", "othL", "othR")}
+    if side == "AUTO":
+        vote = hits["objL"] - hits["objR"] + hits["othR"] - hits["othL"]
+        if vote == 0:
+            raise MifOpError("cannot tell which side of the line '%s' is on: hits left/right - object %d/%d, other "
+                             "%d/%d. Pass side LEFT or RIGHT (looking along the line from above). %s"
+                             % (obj.name, hits["objL"], hits["objR"], hits["othL"], hits["othR"], tail))
+        side_used = "LEFT" if vote > 0 else "RIGHT"
+    else:
+        side_used = side
+    ko, kt = ("objL", "othR") if side_used == "LEFT" else ("objR", "othL")
+    rows, steps = [], []
+    for s, r in zip(samples, reads):
+        a, b = r[ko], r[kt]
+        step = None if a is None or b is None else a - b
+        rows.append({"at": round(s["at"], 5), "point": [round(s["x"], 5), round(s["y"], 5)],
+                     "objectZ": None if a is None else round(a, 5), "otherZ": None if b is None else round(b, 5),
+                     "step": None if step is None else round(step, 5)})
+        if step is not None:
+            steps.append((s, step))
+    if not steps:
+        raise MifOpError("no sample read both surfaces: '%s' was under %d of %d rays on its side (%s), '%s' under %d "
+                         "on the other - the line does not run where they meet, or offset (%g m) misses them. %s"
+                         % (obj.name, hits[ko], n, side_used, other.name, hits[kt], off, tail))
+    ws, wstep = max(steps, key=lambda t: abs(t[1]))
+    flips = []
+    for (s1, a), (s2, b) in zip(steps, steps[1:]):
+        if a * b < 0.0:
+            f = abs(a) / (abs(a) + abs(b))            # where the step crosses zero, linear between the two samples
+            flips.append({"at": round(s1["at"] + (s2["at"] - s1["at"]) * f, 5), "from": round(a, 5), "to": round(b, 5)})
+    out = {"object": obj.name, "other": other.name, "side": side_used, "sideFrom": side, "offset": off,
+           "lineLength": round(length, 5), "closedLoop": closed, "samples": n, "evaluated": use_eval,
+           "rows": rows, "measured": len(steps), "missed": n - len(steps),
+           "worst": {"step": round(wstep, 5), "at": round(ws["at"], 5), "point": [round(ws["x"], 5), round(ws["y"], 5)]},
+           "meanAbsStep": round(sum(abs(t[1]) for t in steps) / len(steps), 5),
+           "signChanges": flips, "warp": bool(flips),
+           "note": ("step = the object's top minus the other's, each read %g m to its own side of the line; a sign "
+                    "change is where one surface passes through the other along the join (it reads as a warped "
+                    "corner)" % off)}
+    if out["missed"]:
+        out["warning"] = ("%d of %d samples read only one surface (or none) and have step null - the line leaves the "
+                          "join there, or offset misses a narrow surface" % (out["missed"], n))
+    if tol is not None:
+        out["tolerance"] = tol
+        if abs(wstep) > tol:
+            raise MifOpError("the step between '%s' and '%s' reaches %.4f m at %.3f m along the line (%s), past the "
+                             "tolerance %g m; mean %.4f m, %d sign change(s). %s"
+                             % (obj.name, other.name, wstep, ws["at"], out["worst"]["point"], tol, out["meanAbsStep"],
+                                len(flips), tail))
+    return out
+
+
+# CLEARANCE ALONG AN ANIMATED PATH (2026-12-11, audit): a flying camera's least distance to a scene that moves too took
+# exported actions, an offline evaluation and ray batches by hand - ray_cast has no scene-frame parameter (its `frame`
+# is a coordinate frame). camera_clearance steps the scene through the frames, evaluates every object at each, and
+# measures how close the object's origin comes to their surfaces.
+_CLEAR_KEYS = ("object", "frames", "step", "objects", "minDistance", "evaluated", "listLimit")
+_CLEAR_MAX_FRAMES = 2000
+
+
+def _clearance_aggregate(rows, min_d, limit, step=1):
+    """rows [(frame, position, [(object, distance, inside, nearest point)])] -> the reply's summary: the closest
+    approach, the frames under min_d as rows and as ranges (frames at most `step` apart join), and every frame where
+    the origin was inside a mesh."""
+    best, close, inside_frames = None, [], []
+    for frame, pos, hits in rows:
+        if not hits:
+            continue
+        name, dist, inside, near = min(hits, key=lambda h: (not h[2], h[1]))
+        if inside:
+            inside_frames.append(frame)
+        signed = -dist if inside else dist
+        if best is None or signed < best["signed"]:
+            best = {"signed": signed, "frame": frame, "object": name, "distance": round(dist, 4), "inside": inside,
+                    "at": [round(v, 4) for v in pos], "nearest": [round(v, 4) for v in near]}
+        if inside or dist < min_d:
+            close.append({"frame": frame, "object": name, "distance": round(dist, 4), "inside": inside})
+    ranges = []
+    for r in close:
+        if ranges and r["frame"] - ranges[-1][1] <= step:
+            ranges[-1][1] = r["frame"]
+        else:
+            ranges.append([r["frame"], r["frame"]])
+    if best is not None:
+        best.pop("signed")
+    return {"framesSampled": len(rows), "closest": best, "minDistance": min_d, "closeFrames": len(close),
+            "closeRanges": ranges, "close": close[:limit], "insideFrames": inside_frames[:limit],
+            "clears": not close if best is not None else None}
+
+
+def _clearance_targets(params, mover, tail):
+    names = params.get("objects")
+    if names is None:
+        skip = {mover.name} | {c.name for c in getattr(mover, "children_recursive", ())}
+        objs = [o for o in bpy.context.view_layer.objects if o.type == "MESH" and o.name not in skip
+                and o.visible_get()]
+    else:
+        if not isinstance(names, (list, tuple)) or not names or not all(isinstance(n, str) for n in names):
+            raise MifOpError("objects is a list of mesh names, got %r. %s" % (names, tail))
+        objs = [get_object(n, want_mesh=True) for n in names]
+        if any(o is mover for o in objs):
+            raise MifOpError("objects lists '%s', the object being measured from. %s" % (mover.name, tail))
+    if not objs:
+        raise MifOpError("there is no visible mesh to measure against. %s" % tail)
+    return objs
+
+
+def op_camera_clearance(params):
+    """How close an animated object - a camera by default - comes to the scene at every frame, with the scene evaluated
+    at each frame (armatures, constraints, other objects' animation), read-only: the frame is put back.
+
+    params:
+      object (str)            what moves; default the scene camera. Its world origin is the point measured from
+      frames ([start, end])   default the scene's frame range; step (int, default 1); at most 2000 frames sampled
+      objects ([str])         the meshes to measure against; default every visible mesh but the object and its children
+      minDistance (m)         a frame closer than this (or inside a mesh) is listed, default 0.5
+      evaluated (bool)        modifiers and deformation applied, default true
+      listLimit (int)         rows listed, default 50
+    The reply: closest {frame, object, distance, inside, at, nearest}, close (frames under minDistance), closeRanges
+    ([first, last] runs), insideFrames, clears, elapsedSeconds.
+    """
+    tail = "NOTHING was measured."
+    reject_unknown(params, _CLEAR_KEYS, "camera_clearance")
+    scene = bpy.context.scene
+    name = take(params, "object", default=None, kind=str)
+    mover = get_object(name) if name else scene.camera
+    if mover is None:
+        raise MifOpError("there is no scene camera; pass object. %s" % tail)
+    fr = params.get("frames")
+    if fr is None:
+        start, end = scene.frame_start, scene.frame_end
+    else:
+        if (not isinstance(fr, (list, tuple)) or len(fr) != 2 or any(isinstance(v, bool) or not isinstance(v, int)
+                                                                       for v in fr) or fr[1] < fr[0]):
+            raise MifOpError("frames is [start, end], whole frames, start <= end, got %r. %s" % (fr, tail))
+        start, end = int(fr[0]), int(fr[1])
+    step = take_int(params, "step", default=1)
+    if step < 1:
+        raise MifOpError("step is a whole number of frames, 1 or more, got %d. %s" % (step, tail))
+    frames = list(range(start, end + 1, step))
+    if frames[-1] != end:
+        frames.append(end)
+    if len(frames) > _CLEAR_MAX_FRAMES:
+        raise MifOpError("%d frames from %d to %d at step %d is past %d; pass a larger step. %s"
+                         % (len(frames), start, end, step, _CLEAR_MAX_FRAMES, tail))
+    min_d = take_float(params, "minDistance", default=0.5)
+    if not min_d > 0.0:
+        raise MifOpError("minDistance is metres above 0, got %g. %s" % (min_d, tail))
+    limit = take_int(params, "listLimit", default=50)
+    if limit < 1:
+        raise MifOpError("listLimit is 1 or more, got %d. %s" % (limit, tail))
+    use_eval = take_bool(params, "evaluated", default=True)
+    objs = _clearance_targets(params, mover, tail)
+    import time  # noqa: PLC0415 - one op times itself; the module has no other use for it
+    started = time.perf_counter()
+    before = (scene.frame_current, scene.frame_subframe)
+    rows, cache = [], {}
+    try:
+        for f in frames:
+            scene.frame_set(f)
+            dg = bpy.context.evaluated_depsgraph_get()
+            pos = (mover.evaluated_get(dg) if use_eval else mover).matrix_world.translation.copy()
+            hits = []
+            for ob in objs:
+                # A RIGID MESH KEEPS ITS TREE while its matrix does not move; anything deformed is rebuilt every frame
+                rigid = not ob.modifiers and not getattr(ob.data, "shape_keys", None)
+                key = tuple(tuple(r) for r in ob.matrix_world) if rigid else None
+                got = cache.get(ob.name)
+                if got is None or key is None or got[0] != key:
+                    got = (key, _world_bvh(ob, dg, use_eval)[0])
+                    cache[ob.name] = got
+                loc, normal, _i, dist = got[1].find_nearest(pos)
+                if loc is None:
+                    continue
+                hits.append((ob.name, dist, (pos - loc).dot(normal) < 0.0, tuple(loc)))
+            rows.append((f, tuple(pos), hits))
+    finally:
+        scene.frame_set(before[0], subframe=before[1])
+    out = _clearance_aggregate(rows, min_d, limit, step)
+    out.update({"object": mover.name, "frames": [start, end], "step": step, "objectsChecked": len(objs),
+                "evaluated": use_eval, "elapsedSeconds": round(time.perf_counter() - started, 2),
+                "note": "distance from %s's world origin to the nearest surface; inside means the origin is behind "
+                        "that surface's normal" % mover.name})
+    return out
+
+
 OPS = {
     "coplanar_overlaps": op_coplanar_overlaps,
     "ray_cast": op_ray_cast,
@@ -3319,4 +3941,6 @@ OPS = {
     "objects_overlap": op_objects_overlap,
     "mesh_crossing_report": op_mesh_crossing_report,
     "audit_placement": op_audit_placement,
+    "join_step": op_join_step,
+    "camera_clearance": op_camera_clearance,
 }

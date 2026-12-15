@@ -92,6 +92,43 @@ def materials_for(params, tail):
     return mats, "every material with a user"
 
 
+_PROCEDURAL_TEX = ("TEX_NOISE", "TEX_VORONOI", "TEX_WAVE", "TEX_MUSGRAVE", "TEX_BRICK", "TEX_CHECKER", "TEX_GRADIENT",
+                   "TEX_MAGIC", "TEX_WHITE_NOISE", "TEX_GABOR")
+
+
+def _procedural_hint(mats, what):
+    """What an image or UV check says about procedural materials, or '' when none has a procedural texture.
+
+    FOUND 4 TIMES IN THE BENCH (2026-12-10): material_texture_audit and material_uv_usage on procedural materials answered
+    only "nothing to audit", and each run tried again or gave up. The refusal stays (an empty check is not a pass); it now
+    names the procedural textures, the coordinates they read, and the route that gives these checks something to read."""
+    rows = []
+    for m in mats:
+        kinds, coords = {}, set()
+        for t in _trees(m):
+            for n in t.nodes:
+                if n.type in _PROCEDURAL_TEX:
+                    kinds[n.type[4:].title().replace("_", " ")] = kinds.get(n.type[4:].title().replace("_", " "), 0) + 1
+                    vec = n.inputs.get("Vector") if hasattr(n.inputs, "get") else None
+                    if vec is None or not vec.is_linked:
+                        coords.add("Generated (no Vector link)")
+                    else:
+                        src = vec.links[0].from_socket
+                        coords.add("%s.%s" % (src.node.name, src.name))
+        if kinds:
+            rows.append("%s (%s; reads %s)" % (m.name, ", ".join("%d %s" % (v, k) for k, v in sorted(kinds.items())),
+                                               ", ".join(sorted(coords))))
+    if not rows:
+        return ""
+    if what == "uv":
+        return (" These are procedural - %s - and read object or generated coordinates, not a UV map. Bake them to "
+                "images on a UV map (bl_bake_texture_set with bakedMaterial) and check the baked material."
+                % "; ".join(rows[:8]))
+    return (" These are procedural - %s - with no image to audit. bl_bake_texture_set with bakedMaterial bakes them to "
+            "images and a material that reads them, which this audit then checks; bl_describe_material reads the "
+            "procedural nodes as they are." % "; ".join(rows[:8]))
+
+
 def _trees(mat):
     """The material's node tree and every group tree inside it, each once."""
     if not mat.use_nodes or mat.node_tree is None:
@@ -610,8 +647,8 @@ def op_material_texture_audit(params):
                   for i in bpy.data.images if i.name not in read and i.type not in ("RENDER_RESULT", "COMPOSITING")
                   and i.source in ("FILE", "GENERATED", "SEQUENCE", "TILED", "MOVIE")]
     if not rows:
-        raise MifOpError("%s hold no Image Texture node - there is nothing to audit (an empty audit is not a pass). "
-                         "%s" % ([m.name for m in mats][:25], tail))
+        raise MifOpError("%s hold no Image Texture node - there is nothing to audit (an empty audit is not a pass).%s %s"
+                         % ([m.name for m in mats][:25], _procedural_hint(mats, "audit"), tail))
     by_check = {}
     for f in findings:
         by_check[f["check"]] = by_check.get(f["check"], 0) + 1
@@ -890,8 +927,8 @@ def op_material_uv_usage(params):
                              "map is often read by an engine, not a material)", "fix": "keep it for the engine, or "
                              "remove it"})
     if not any(r["reads"] for r in rows):
-        raise MifOpError("%s read no UV map anywhere - there is nothing to check (an empty check is not a pass). %s"
-                         % ([m.name for m in mats][:25], tail))
+        raise MifOpError("%s read no UV map anywhere - there is nothing to check (an empty check is not a pass).%s %s"
+                         % ([m.name for m in mats][:25], _procedural_hint(mats, "uv"), tail))
     counts = {}
     for f in findings:
         counts[f["check"]] = counts.get(f["check"], 0) + 1
@@ -965,9 +1002,8 @@ def op_material_preview_render(params):
     samples = take_int(params, "samples", default=16)
     if not (16 <= size <= 1024 and 1 <= samples <= 4096):
         raise MifOpError("size is 16-1024 pixels and samples 1-4096, got %r and %r. %s" % (size, samples, tail))
-    world = params.get("world", [0.5, 0.5, 0.5])
-    if not isinstance(world, (list, tuple)) or len(world) != 3:
-        raise MifOpError("world is [r, g, b], linear, got %r. %s" % (world, tail))
+    from .ops_common import rgb3   # noqa: PLC0415 - RGBA is read, alpha dropped and said in inputNotes
+    world = rgb3(params.get("world"), "world", tail, default=(0.5, 0.5, 0.5), lo=0.0, hi=None)
     wcol = finite_floats_local(world, tail)
     raw = take(params, "filepath", kind=str)
     # THE DEFAULT FILE IS THIS PROCESS'S OWN (FIXED 2026-12-02). It was mif_preview_<material>.png in the temp folder,

@@ -43,7 +43,7 @@ import math
 import bpy
 from mathutils import Matrix, Vector
 
-from .ops_common import MifOpError, finite_floats, finite_int, get_object, reject_unknown, take, take_bool, take_float, take_int
+from .ops_common import MifOpError, eevee_light_reach, finite_floats, finite_int, get_object, reject_unknown, take, take_bool, take_float, take_int
 
 _POINT_CAP = 200_000            # design choice: vertices read per object before its bounding box stands in
 _LIST_DEFAULT = 100
@@ -148,7 +148,8 @@ def frustum_row(cam_obj, obj, pts, how, scene=None, cam_matrix=None):
            "depthRange": [round(float(d.min()), 5), round(float(d.max()), 5)]}
     cuts = []
     if not front.any():
-        row.update({"status": "behind", "inFrame": False, "frameRect": None, "frameCoverage": 0.0})
+        row.update({"status": "behind", "inFrame": False, "frameRect": None, "frameCoverage": 0.0,
+                    "insideFraction": 0.0, "behind": True})
         return row
     uf, vf = u[front], v[front]
     rect = [float(uf.min()), float(vf.min()), float(uf.max()), float(vf.max())]
@@ -168,6 +169,14 @@ def frustum_row(cam_obj, obj, pts, how, scene=None, cam_matrix=None):
         cuts.append("clipEnd")
     ix0, iy0, ix1, iy1 = max(rect[0], 0.0), max(rect[1], 0.0), min(rect[2], 1.0), min(rect[3], 1.0)
     overlap = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+    # THE SHARE OF THE BOX ON THE FRAME (2026-12-11): frameCoverage is the share of the FRAME the box covers; a prop
+    # dressing a fixed shot asks the other way round - how much of the prop is in it. A box with no area (one point)
+    # is wholly in or out.
+    area = (rect[2] - rect[0]) * (rect[3] - rect[1])
+    if area > 1e-12:
+        inside_fraction = overlap / area
+    else:
+        inside_fraction = 1.0 if (0.0 <= rect[0] <= 1.0 and 0.0 <= rect[1] <= 1.0) else 0.0
     in_depth = bool(((d >= cam.clip_start) & (d <= cam.clip_end)).any())
     if overlap <= 0.0 and not crosses:
         status = "outside"
@@ -179,7 +188,13 @@ def frustum_row(cam_obj, obj, pts, how, scene=None, cam_matrix=None):
         status = "partial"
     row.update({"status": status, "inFrame": status in ("inside", "partial"), "cutBy": cuts,
                 "frameRect": [round(x, 5) for x in rect], "frameCoverage": round(overlap, 5),
-                "clippedNear": near, "clippedFar": far})
+                "insideFraction": round(0.0 if crosses and overlap <= 0.0 else inside_fraction, 5),
+                "behind": crosses, "clippedNear": near, "clippedFar": far})
+    if crosses:
+        # world_to_camera_view MIRRORS a point behind the lens through the centre, so a box straddling the camera
+        # plane read as a wrong rect (FOUND 2026-12-05); the rect is of the part in front, and the reply says so
+        row["behindNote"] = ("part of it is behind the camera plane: frameRect and insideFraction cover only the part "
+                             "in front, and the part behind is not in the picture")
     if status == "inside":
         row["marginLeft"] = round(rect[0], 5)
         row["marginRight"] = round(1.0 - rect[2], 5)
@@ -295,6 +310,51 @@ def _sight(sc, dg, cam_obj, p, depth):
     return False, hname, round((loc - start).length, 5)
 
 
+_AXES = ("X", "Y", "Z")
+
+
+def screen_axes(rot3):
+    """{right, up, forward}: the world axis each of the camera's frame directions runs closest to, its sign, the
+    direction itself and the cosine between them. rot3 is the camera's world rotation, rows indexable [i][j], whose
+    columns are the camera's X (right on the frame), Y (up) and Z (backward) in world space."""
+    out = {}
+    for name, col, sign in (("right", 0, 1.0), ("up", 1, 1.0), ("forward", 2, -1.0)):
+        v = [sign * float(rot3[i][col]) for i in range(3)]
+        n = math.sqrt(sum(c * c for c in v)) or 1.0
+        v = [c / n for c in v]
+        k = max(range(3), key=lambda i: abs(v[i]))
+        out[name] = {"axis": ("+" if v[k] >= 0 else "-") + _AXES[k], "vector": [round(c, 5) for c in v],
+                     "cosine": round(abs(v[k]), 5)}
+    return out
+
+
+def _project_objects(params, tail):
+    """objects (or object) for camera_project_points: object names, and a name that is no object but a collection
+    stands for every object in it and its children (2026-12-11). Returns (objects, {collection: count})."""
+    raw = take(params, "objects", "object")
+    if raw is None:
+        return [], {}
+    names = [raw] if isinstance(raw, str) else raw
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+        raise MifOpError("objects is a list of object or collection names. %s" % tail)
+    out, cols = [], {}
+    for n in dict.fromkeys(names):
+        o = bpy.data.objects.get(n)
+        if o is not None:
+            out.append(o)
+            continue
+        col = bpy.data.collections.get(n)
+        if col is None:
+            raise MifOpError("no object or collection named '%s'. %s" % (n, tail))
+        members = list(col.all_objects)
+        if not members:
+            raise MifOpError("collection '%s' holds no object - there is nothing to project (an empty projection is "
+                             "not a pass). %s" % (n, tail))
+        cols[n] = len(members)
+        out.extend(members)
+    return list(dict.fromkeys(out)), cols
+
+
 def op_camera_project_points(params):
     """Where world points land in a camera's image, and whether the camera sees them: frame position, pixel, depth,
     inFrame, and the first object standing between the camera and each point. Read-only.
@@ -303,7 +363,10 @@ def op_camera_project_points(params):
       camera (str)              default the scene camera
       points (list)             world positions [[x, y, z], ...], or [{"name": str, "point": [x, y, z]}, ...]
       objects (list[str])       objects whose ORIGIN is projected as a point, plus each one's box on the image from its
-                                evaluated vertices (or bounding box) - camera_frustum_check's measure
+                                evaluated vertices (or bounding box) - camera_frustum_check's measure; a collection's
+                                name stands for every object in it (2026-12-11). Each box row: pixelRect, frameRect,
+                                insideFraction (the share of the box on the frame), depthRange [nearest, farthest],
+                                cutBy, and behind (part of it behind the lens: the rect is of the part in front)
       lineOfSight (bool)        default true: cast a ray from the camera to each in-frame point
       ignore (list[str])        objects a ray passes through (glass, a helper); a point's own object is never its
                                 blocker - a hit on it is selfHidden
@@ -346,9 +409,10 @@ def op_camera_project_points(params):
             if not isinstance(it, (list, tuple)) or len(it) != 3:
                 raise MifOpError("points[%d] is [x, y, z], not %r. %s" % (i, it, tail))
             rows.append((label, finite_floats(it, "points[%d]" % i), None))
-    objs = []
+    objs, from_cols = [], {}
     if params.get("objects") is not None or params.get("object") is not None:
-        objs = [o for o in _objects(params, tail) if o is not cam_obj]
+        objs, from_cols = _project_objects(params, tail)
+        objs = [o for o in objs if o is not cam_obj]
     if not rows and not objs:
         raise MifOpError("give points or objects - there is nothing to project (an empty projection is not a "
                          "pass). %s" % tail)
@@ -408,7 +472,10 @@ def op_camera_project_points(params):
         opts, how = object_points(o, dg)
         fr = frustum_row(cam_obj, o, opts, how, sc)
         box = {"object": o.name, "status": fr["status"], "measuredOn": how, "frameRect": fr.get("frameRect"),
-               "depthRange": fr["depthRange"]}
+               "depthRange": fr["depthRange"], "insideFraction": fr["insideFraction"], "behind": fr["behind"],
+               "cutBy": fr.get("cutBy", [])}
+        if fr.get("behindNote"):
+            box["behindNote"] = fr["behindNote"]
         if fr.get("frameRect"):
             x0, y0, x1, y1 = fr["frameRect"]
             a, b = _pixel(x0, y1, sc), _pixel(x1, y0, sc)
@@ -419,7 +486,10 @@ def op_camera_project_points(params):
            "points": out_rows[:limit], "truncated": len(out_rows) > limit,
            "imageSize": [int(sc.render.resolution_x * sc.render.resolution_percentage / 100),
                          int(sc.render.resolution_y * sc.render.resolution_percentage / 100)],
-           "clipStart": round(cam.clip_start, 6), "clipEnd": round(cam.clip_end, 6)}
+           "clipStart": round(cam.clip_start, 6), "clipEnd": round(cam.clip_end, 6),
+           "screenAxes": screen_axes(cam_obj.matrix_world.to_3x3().normalized())}
+    if from_cols:
+        out["collections"] = from_cols
     if los:
         out["blockers"] = dict(sorted(blockers.items(), key=lambda kv: (-kv[1], kv[0])))
         if ignore:
@@ -1071,7 +1141,8 @@ def op_light_exposure_meter(params):
     world_gradient sky is integrated over the cosine-weighted hemisphere from world_ambient_probe's field, its
     occlusion weighted by the radiance each ray looks into; anything else is rendered (worldRenderSamples).
     replies lights [{light, type, irradiance, irradianceRgb, occludedShare, formula, ...}], world, irradiance (total,
-    luminance-weighted), illuminanceLux, exposureForMidGrey, currentExposure, predictedLinear. Read-only.
+    luminance-weighted), illuminanceLux, exposureForMidGrey, currentExposure, predictedLinear, and eeveeCutoffLights:
+    the lights whose EEVEE influence radius (each row's eeveeReach) stops short of the point. Read-only.
     """
     reject_unknown(params, LIGHT_EXPOSURE_METER_PARAMS, "light_exposure_meter")
     tail = "NOTHING was measured."
@@ -1118,6 +1189,18 @@ def op_light_exposure_meter(params):
     dg = bpy.context.evaluated_depsgraph_get()
     eps = 1e-4 * max(1.0, p.length)
     rows = [_light_row(lo, p, nrm, sc, dg, occl, n_area, eps) for lo in lights]
+    # EEVEE'S CUTOFF (1.5.6, L12838, FOUND 2026-12-05): this meter is Cycles' formulas, and it called a strip's end
+    # unoccluded at 0.82 W/m2 while EEVEE rendered it black - EEVEE skips a light past an influence radius from its
+    # centre. Each light whose radius stops short of the point says so; under EEVEE its figure is not in the render.
+    short = []
+    for lo, r in zip(lights, rows):
+        reach = eevee_light_reach(lo.data, sc)
+        if reach is None:
+            continue
+        d = (lo.matrix_world.to_translation() - p).length
+        r["eeveeReach"] = dict(reach, distanceFromCentre=round(d, 6), reaches=d <= reach["radius"])
+        if d > reach["radius"]:
+            short.append(lo.name)
     world = _world_row(sc, dg, p, nrm, k, occl, eps, wr_samples)
     total_rgb = Vector((0.0, 0.0, 0.0))
     for r in rows:
@@ -1148,6 +1231,15 @@ def op_light_exposure_meter(params):
         out["darkNote"] = "no light and no world reach this point - it renders black"
     if not world.get("measured"):
         out["worldNote"] = "the world's light is NOT in these totals: " + world.get("why", "")
+    out["eeveeCutoffLights"] = short
+    if short:
+        out["eeveeCutoffNote"] = ("%s: the point is past EEVEE's influence radius (measured from the light's centre), so "
+                                  "under EEVEE %s no light here though the totals count %s. Give a custom distance "
+                                  "(set_light customDistance). Cycles does not cull.%s"
+                                  % (", ".join(short), "they give" if len(short) > 1 else "it gives",
+                                     "them" if len(short) > 1 else "it",
+                                     "" if "EEVEE" in sc.render.engine else " This scene renders with %s."
+                                     % sc.render.engine))
     if not rows and not world.get("measured"):
         raise MifOpError("there is no light to meter: no light in the view layer (or named) and a world this meter "
                          "cannot integrate (%s). %s" % (world.get("why"), tail))

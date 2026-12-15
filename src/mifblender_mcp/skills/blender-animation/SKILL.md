@@ -31,7 +31,7 @@ Before you use a pack's tools for the first time, read that pack's traps in `TRA
 
 ## Tools
 
-Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. `mif_call('mif_enable_pack', {'pack': '<pack>'})` puts a whole pack in every later request; only do that for a pack you will use many times.
+Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. No pack needs enabling first: `mif_enable_pack` only adds a pack's tools to your own list, which rewrites the cached prompt on the next request.
 
 ### Blender: Animation & Rigging (`blender_animation`, 52 tools)
 
@@ -88,7 +88,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_transfer_weights`: Copy vertex weights from one Blender mesh onto another by proximity
 - `bl_vertex_groups_from_bones`: Make Blender vertex groups from bone weights
 
-### Blender: Motion Editing (`blender_motion`, 39 tools)
+### Blender: Motion Editing (`blender_motion`, 40 tools)
 
 - `bl_anim_action_merge`: Merge other Blender actions' curves into one action played as one take, a ...
 - `bl_anim_action_trim`: Trim a Blender action to a frame range, keys put at the ends so the motion ...
@@ -100,6 +100,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_anim_pose_diff`: Compare two Blender poses bone by bone
 - `bl_anim_rename_channels`: Rename a Blender action's channels in place
 - `bl_anim_sample`: Re-key a Blender action's curves every step frames from what they evaluate to ...
+- `bl_anim_style_report`: Measure a Blender action's animation style on an object or armature
 - `bl_bake_grease_pencil`: Bake Blender Grease Pencil objects' modifiers and animation
 - `bl_create_grease_pencil`: Create a Blender Grease Pencil object with a first layer and a stroke material ...
 - `bl_draw_grease_pencil_strokes`: Draw strokes on a Blender Grease Pencil layer at a frame

@@ -1442,8 +1442,10 @@ def _diff_specs(a, b, layout, names_a, names_b):
             if N2._norm(pa.get(key)) != N2._norm(pb.get(key)):
                 rows.append({"kind": "property", "node": name, "field": key, "a": pa.get(key), "b": pb.get(key)})
         for side in ("inputs", "outputs"):
-            va = {int(v["i"]): v.get("value") for v in ra.get(side) or []}
-            vb = {int(v["i"]): v.get("value") for v in rb.get(side) or []}
+            # a spec row given by id alone takes its index from the other side's row (spec L13925): int(v["i"]) was
+            # a KeyError on {"id": ..., "value": ...}, which build_node_graph and _check_spec accept
+            va = N2._socket_values(ra, side, rb)
+            vb = N2._socket_values(rb, side, ra)
             for i in sorted(set(va) | set(vb)):
                 if N2._norm(va.get(i)) != N2._norm(vb.get(i)):
                     rows.append({"kind": side[:-1], "node": name, "field": i, "a": va.get(i), "b": vb.get(i),

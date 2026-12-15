@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import uuid
+from typing import Literal, Optional, Union
 
 PROTOCOL = 1
 PACKAGE_NAME = "com.mifbridge.editor"
@@ -2856,9 +2857,9 @@ def uy_input_handling_set(value: str) -> dict:
     return _unity("input_handling_set", value=value)
 
 
-def uy_input_project_actions_set(asset: dict) -> dict:
+def uy_input_project_actions_set(asset: Optional[dict]) -> dict:
     "Make an .inputactions asset the project-wide actions, or clear them with NULL. Read back from InputSystem.actions and the EditorBuildSettings entry. Gated."
-    return _unity("input_project_actions_set", asset=asset)
+    return _unity("input_project_actions_set", asset=NULL if asset is None else asset)
 
 
 def uy_input_settings_get() -> dict:
@@ -2894,7 +2895,7 @@ def _cm_ref(v):
     return NULL if v == "none" else v
 
 
-def uy_cinemachine_camera_set(target: dict, follow: dict = None, lookAt: dict = None, settings: dict = None, list: bool = None, evaluate: bool = None) -> dict:
+def uy_cinemachine_camera_set(target: dict, follow: Union[dict, Literal["none"]] = None, lookAt: Union[dict, Literal["none"]] = None, settings: dict = None, list: bool = None, evaluate: bool = None) -> dict:
     "Change an existing Cinemachine camera or manager: follow and lookAt ({path|id}, or \"none\" to clear) and its own fields by C# name in settings (Priority.Value, OutputChannel, Lens.FieldOfView...), each read back, then solved once. list:true answers every settable name."
     return _unity("cinemachine_camera_set", target=target, follow=_cm_ref(follow), lookAt=_cm_ref(lookAt), settings=settings, list=list, evaluate=evaluate)
 
@@ -3715,7 +3716,7 @@ def mif_send_to_unity(objects: list, name: str = None, textures: bool = True) ->
     steps = ["bl_export_mesh"]
     out = {"ok": True, "project": where["project"], "folder": folder, "file": fbx, "asset": "Assets/_Mif/%s/%s.fbx" % (name, name),
            "exported": [o.get("name") for o in sent.get("exported") or []], "axis": sent.get("axis")}
-    for k in ("hullsLeftOut", "lodRenamedForFile", "lodWarning", "rigNote", "transformsKept"):
+    for k in ("hullsLeftOut", "lodRenamedForFile", "lodWarning", "rigNote", "transformsKept", "overwrote", "replaced", "replacedBytes", "replacedModified"):
         if sent.get(k) is not None:
             out[k] = sent[k]
     if textures:
@@ -3780,16 +3781,30 @@ def mif_send_to_unity(objects: list, name: str = None, textures: bool = True) ->
             problems.append("the root's rotation is %s, not 0" % (q,))
         if any(abs(float(s.get(k, 9)) - 1) > 1e-4 for k in "xyz"):
             problems.append("the root's scale is %s, not 1" % (s,))
-    height = sent.get("writtenHeight") or {}
-    row = next((o for o in sent.get("exported") or [] if o.get("name") == height.get("object")), None)
-    if len(out["exported"]) == 1 and row and row.get("isIdentityTransform"):
+    # Blender reports the tallest object's world height. A Unity mesh extent is local to one mesh.
+    import math
+    height = sent.get("writtenHeight")
+    expected = height.get("heightBU") if isinstance(height, dict) else None
+    if len(out["exported"]) != 1:
+        back["heightNotJudged"] = "the height comparison needs one exported mesh"
+    elif (not isinstance(height, dict) or not height.get("object") or height["object"] != out["exported"][0]
+          or type(expected) not in (int, float) or not math.isfinite(expected) or expected < 0):
+        back["heightNotJudged"] = "Blender supplied no matching mesh height"
+    elif sent["exported"][0].get("isIdentityTransform") is not True:
+        back["heightNotJudged"] = "local mesh bounds require an identity transform for this comparison"
+    else:
+        row = sent["exported"][0]
         box = uy_get_property({"asset": out["asset"], "subAsset": row["name"], "subAssetType": "Mesh"}, "m_LocalAABB.m_Extent")
         extent = box.get("value") if box.get("ok") is not False else None
         back["meshExtent"] = extent
-        if extent is None or abs(2 * float(extent.get("y", 0)) - float(height.get("heightBU", 0))) > 1e-3:
+        y = extent.get("y") if isinstance(extent, dict) else None
+        if type(y) not in (int, float) or not math.isfinite(y) or y < 0 or abs(2 * y - expected) > 1e-3:
             problems.append("the mesh's height in Unity is not Blender's %s: extent %s (%s)"
                             % (height.get("heightBU"), extent, box.get("error")))
-    out.update(steps=steps, readBack=back, verified=not problems)
+    partial = "heightNotJudged" in back or "rotationNotJudged" in back
+    out.update(steps=steps, readBack=back, verified=not problems and not partial)
+    if partial:
+        out["partial"] = True
     if problems:
         return dict(out, ok=False, error="; ".join(problems), leftBehind=folder)
     return out

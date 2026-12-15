@@ -90,20 +90,27 @@ def _fcurves(holder):
     # on location[2] listed the first object's location[0]), so a layered action is read through its slot there too.
     if hasattr(act, "fcurves") and not (slot is not None and len(getattr(act, "layers", ()))):
         return list(act.fcurves)
+    return slot_fcurves(act, slot)
+
+
+def slot_fcurves(act, slot):
+    """The curves of `slot` in a layered action. ANOTHER SLOT'S CURVES ARE NEVER ITS OWN (2026-12-11, audit): a strip
+    with no channelbag for this slot - the second object of a shared action, keyed nothing yet - answered every other
+    slot's curves, and the writers that call this (retime, keyframe edits) then changed the FIRST object's animation.
+    A strip is read whole only when there is no slot to ask for (no slot assigned, or a build without channelbag())."""
     out = []
     for layer in getattr(act, "layers", ()):
         for strip in getattr(layer, "strips", ()):
-            cb = None
-            if hasattr(strip, "channelbag") and slot is not None:
-                try:
-                    cb = strip.channelbag(slot)
-                except (RuntimeError, TypeError):
-                    cb = None
-            if cb is None:
+            if slot is None or not hasattr(strip, "channelbag"):
                 for maybe in getattr(strip, "channelbags", ()):
                     out.extend(getattr(maybe, "fcurves", ()))
                 continue
-            out.extend(getattr(cb, "fcurves", ()))
+            try:
+                cb = strip.channelbag(slot)
+            except (RuntimeError, TypeError):
+                cb = None
+            if cb is not None:
+                out.extend(getattr(cb, "fcurves", ()))
     return out
 
 
@@ -200,9 +207,27 @@ def _anim_subject(params, op_name, tail="NOTHING was changed.", tree_target_only
     if sub is not None:
         return sub
     if params.get("target") is not None and tree_target_only:
-        raise MifOpError("target here takes world, material or node_group (with datablock); an object's own curves are "
-                         "found on the object, its data and its shape keys without one. %s" % tail)
+        # THE KEY WRITERS' SPELLING IS TAKEN TOO (2026-12-11, found 2026-12-10): anim_insert_keys_bulk keyed
+        # '["glow"]' only with target "object" and delete_keyframe refused that same target, so one curve needed two
+        # spellings. object / data / shape_keys name a holder that must exist; the curve is still found by its path
+        # on the object, its data or its shape keys, as without a target.
+        raw = params.get("target")
+        want = raw.strip().lower() if isinstance(raw, str) else None
+        if want not in _HOLDER_TARGETS:
+            raise MifOpError("target here takes object, data or shape_keys (the object's own curves, found on all "
+                             "three without one), or world, material or node_group (with datablock). %s" % tail)
+        params.pop("target", None)
+        obj = get_object(take(params, "object", "name", required=True))
+        if _HOLDER_TARGETS[want] == "data" and obj.data is None:
+            raise MifOpError("target data was given but '%s' has no data datablock. %s" % (obj.name, tail))
+        if _HOLDER_TARGETS[want] == "shape_keys" and _shape_key_block(obj) is None:
+            raise MifOpError("target shape_keys was given but '%s' has no shape keys. %s" % (obj.name, tail))
+        return obj
     return get_object(take(params, "object", "name", required=True))
+
+
+_HOLDER_TARGETS = {"object": "object", "obj": "object", "data": "data", "datablock": "data",
+                   "shape_keys": "shape_keys", "shapekeys": "shape_keys", "keys": "shape_keys"}
 
 
 def _tree_in_use(sub):
@@ -296,6 +321,24 @@ def _key_tree_value(params, sub, frame, interp):
     }
 
 
+def _bare_custom_key(data_path):
+    """'["t"]' or "['t']" -> 't': a path that is one custom-property subscript and nothing else; otherwise None."""
+    p = (data_path or "").strip()
+    if len(p) >= 5 and p[0] == "[" and p[-1] == "]" and p[1] == p[-2] and p[1] in "\"'":
+        key = p[2:-2]
+        if key and p[1] not in key:
+            return key
+    return None
+
+
+def _has_id_key(idb, key):
+    """True when an ID (object or data) holds a custom property named key."""
+    try:
+        return key in idb.keys()
+    except (AttributeError, TypeError):
+        return False
+
+
 def _resolve_target(obj, data_path, explicit):
     """The datablock that OWNS data_path, and why - so a refusal can say which one it tried."""
     if explicit:
@@ -314,6 +357,17 @@ def _resolve_target(obj, data_path, explicit):
             return _shape_key_block(obj), "shape keys (explicit)"
         raise MifOpError("unknown target '%s' - use 'object', 'data' or 'shape_keys'. NOTHING was keyed."
                          % explicit)
+    # A BARE CUSTOM PROPERTY, '["t"]' (2026-12-11, found 2026-12-10): the root below is the text before the first
+    # bracket, so this path parsed to an empty name and was refused with "neither 'X' nor its data has ''", while
+    # target "object" keyed it. It names a custom property: the object's when it has one by that name, else its data's,
+    # and the object's when neither has it yet (where target "object" puts it).
+    sub = _bare_custom_key(data_path)
+    if sub is not None:
+        if _has_id_key(obj, sub):
+            return obj, "object (custom property '%s')" % sub
+        if obj.data is not None and _has_id_key(obj.data, sub):
+            return obj.data, "data (custom property '%s' is on the %s datablock)" % (sub, type(obj.data).__name__)
+        return obj, "object (custom property '%s', on neither the object nor its data yet)" % sub
     root = data_path.split(".")[0].split("[")[0]
     # key_blocks LIVES ON THE MESH'S KEY DATABLOCK, not on the mesh: routed there as the channels below are.
     if root == "key_blocks" and _shape_key_block(obj) is not None:
@@ -2667,6 +2721,9 @@ def op_assign_action(params):
         if len(getattr(act, "slots", [])) and bound is None:
             raise MifOpError("assigned '%s' to '%s' but no slot is bound, so it animates nothing. Do "
                              "not trust this state." % (act.name, obj.name))
+    # isolate mutes the other tracks FIRST, so the re-evaluation below poses from this action alone (2026-12-11: it
+    # muted them after the re-evaluation, and a render straight after still showed the strips' pose).
+    nla_warn, isolated = _nla_leak(obj, act, bound, isolate)
     # re-evaluate at the CURRENT frame: without this the depsgraph keeps the previous action's pose
     # until the frame moves, and a render or pose read straight after the switch shows the old one
     try:
@@ -2675,7 +2732,6 @@ def op_assign_action(params):
         sc.frame_set(sc.frame_current, subframe=sc.frame_subframe)
     except Exception:
         pass
-    nla_warn, isolated = _nla_leak(obj, act, bound, isolate)
     out = {
         "object": obj.name,
         "action": act.name,
@@ -2784,16 +2840,22 @@ def _nla_leak(obj, act, slot, isolate):
             "channels": ["%s[%d]" % c for c in rows[:40]]}, None
 
 
+def _xform(m):
+    """(location, rotation, scale) of a world matrix: what bake_to_keyframes compares before and after. SCALE IS PART OF
+    THE MOTION (2026-12-11, audit): the check read location and rotation only, so a bake that lost a scale animation -
+    visualKeying off over a constraint or driver that scales - still answered motionPreserved true."""
+    return m.to_translation().copy(), m.to_quaternion().copy(), m.to_scale().copy()
+
+
 def _sample_world(obj, frames):
-    """Evaluated world matrices at frames, as (loc, quat) pairs. The measurement bake_to_keyframes
+    """Evaluated world matrices at frames, as (loc, quat, scale) triples. The measurement bake_to_keyframes
     is judged by - see its docstring for why a key COUNT is not one."""
     sc = bpy.context.scene
     out = []
     for f in frames:
         sc.frame_set(int(f))
         dg = bpy.context.evaluated_depsgraph_get()
-        mw = obj.evaluated_get(dg).matrix_world
-        out.append((mw.to_translation().copy(), mw.to_quaternion().copy()))
+        out.append(_xform(obj.evaluated_get(dg).matrix_world))
     return out
 
 
@@ -2810,7 +2872,7 @@ def _sample_bones(obj, frames):
         row = {}
         for pb in ev.pose.bones:
             m = ev.matrix_world @ pb.matrix
-            row[pb.name] = (m.to_translation().copy(), m.to_quaternion().copy())
+            row[pb.name] = _xform(m)
         out.append(row)
     return out
 
@@ -2865,25 +2927,27 @@ def _sample_many(objs, f0, f1, probes):
         for o in objs:
             ev = o.evaluated_get(dg)
             mw = ev.matrix_world
-            world[o.name].append((mw.to_translation().copy(), mw.to_quaternion().copy()))
+            world[o.name].append(_xform(mw))
             if o.name in bones:
                 row = {}
                 for pb in ev.pose.bones:
                     m = ev.matrix_world @ pb.matrix
-                    row[pb.name] = (m.to_translation().copy(), m.to_quaternion().copy())
+                    row[pb.name] = _xform(m)
                 bones[o.name].append(row)
     return world, bones
 
 
 def _max_errors(before, after):
-    pos = rot = 0.0
-    for (lb, qb), (la, qa) in zip(before, after):
+    """The largest position, rotation (radians) and scale (per axis) differences between two _xform samplings."""
+    pos = rot = scl = 0.0
+    for (lb, qb, sb), (la, qa, sa) in zip(before, after):
         pos = max(pos, (la - lb).length)
+        scl = max(scl, max(abs(a - b) for a, b in zip(sa, sb)))
         try:
             rot = max(rot, qb.rotation_difference(qa).angle)
         except (AttributeError, ValueError):
             pass
-    return pos, rot
+    return pos, rot, scl
 
 
 def _bake_many(objs, params, f0, f1, step, visual, clear_constraints, clear_parents, remove_rigid, probes, sim_reply):
@@ -2933,23 +2997,23 @@ def _bake_many(objs, params, f0, f1, step, visual, clear_constraints, clear_pare
     for o in objs:
         keys = sum(len(fc.keyframe_points) for fc in _fcurves(o))
         total += keys
-        pos, rot = _max_errors(before[o.name], after[o.name])
-        bpos = brot = 0.0
+        pos, rot, scl = _max_errors(before[o.name], after[o.name])
+        bpos = brot = bscl = 0.0
         for rb, ra in zip(bones_before.get(o.name, ()), bones_after.get(o.name, ())):
             for n, pair in rb.items():
                 if n in ra:
-                    p2, r2 = _max_errors([pair], [ra[n]])
-                    bpos, brot = max(bpos, p2), max(brot, r2)
+                    p2, r2, s2 = _max_errors([pair], [ra[n]])
+                    bpos, brot, bscl = max(bpos, p2), max(brot, r2), max(bscl, s2)
         rigid_after = getattr(o, "rigid_body", None) is not None
         row = {"object": o.name, "keyframeTotal": keys, "maxPositionError": round(float(pos), 6),
-               "maxRotationErrorRadians": round(float(rot), 6),
-               "motionPreserved": keys > 0 and max(pos, rot, bpos, brot) < 1e-3,
+               "maxRotationErrorRadians": round(float(rot), 6), "maxScaleError": round(float(scl), 6),
+               "motionPreserved": keys > 0 and max(pos, rot, scl, bpos, brot, bscl) < 1e-3,
                "hadConstraints": had[o.name][0], "constraintsAfter": len(o.constraints),
                "hadRigidBody": had[o.name][1], "rigidBodyAfter": rigid_after,
                "hadParent": had[o.name][2], "parentAfter": o.parent.name if o.parent else None}
         if o.name in bones_before:
             row.update({"maxBonePositionError": round(float(bpos), 6),
-                        "maxBoneRotationErrorRadians": round(float(brot), 6)})
+                        "maxBoneRotationErrorRadians": round(float(brot), 6), "maxBoneScaleError": round(float(bscl), 6)})
         if remove_rigid and had[o.name][1] and rigid_after:
             row["removeRigidBodyWarning"] = "its rigid body is still there" + (
                 ": %s" % rb_errors[o.name] if o.name in rb_errors else "")
@@ -2964,6 +3028,7 @@ def _bake_many(objs, params, f0, f1, step, visual, clear_constraints, clear_pare
            "allMotionPreserved": not lost, "motionLost": lost[:limit] or None, "objectsWithoutKeys": unkeyed[:limit] or None,
            "worstPositionError": max(r["maxPositionError"] for r in rows),
            "worstRotationErrorRadians": max(r["maxRotationErrorRadians"] for r in rows),
+           "worstScaleError": max(r["maxScaleError"] for r in rows),
            "objects": rows[:limit], "listed": min(limit, len(rows)),
            "bakeTypes": ["OBJECT", "POSE"] if armatures else ["OBJECT"],
            "sampleNote": ("measured in one pass over the range in frame order, before and after, so an unbaked "
@@ -3114,28 +3179,17 @@ def op_bake_to_keyframes(params):
     finally:
         sc.frame_set(started_on)
 
-    max_pos = 0.0
-    max_rot = 0.0
-    for (lb, qb), (la, qa) in zip(before, after):
-        max_pos = max(max_pos, (la - lb).length)
-        try:
-            max_rot = max(max_rot, qb.rotation_difference(qa).angle)
-        except (AttributeError, ValueError):
-            pass
-    bone_pos = 0.0
-    bone_rot = 0.0
+    max_pos, max_rot, max_scl = _max_errors(before, after)
+    bone_pos = bone_rot = bone_scl = 0.0
     worst_bone = None
     for rb, ra in zip(bones_before, bones_after):
-        for name, (lb, qb) in rb.items():
+        for name, pair in rb.items():
             if name not in ra:
                 continue
-            la, qa = ra[name]
-            if (la - lb).length > bone_pos:
-                bone_pos, worst_bone = (la - lb).length, name
-            try:
-                bone_rot = max(bone_rot, qb.rotation_difference(qa).angle)
-            except (AttributeError, ValueError):
-                pass
+            p2, r2, s2 = _max_errors([pair], [ra[name]])
+            if p2 > bone_pos:
+                bone_pos, worst_bone = p2, name
+            bone_rot, bone_scl = max(bone_rot, r2), max(bone_scl, s2)
 
     out = {
         "object": obj.name,
@@ -3151,7 +3205,8 @@ def op_bake_to_keyframes(params):
         # what a key count cannot see.
         "maxPositionError": round(float(max_pos), 6),
         "maxRotationErrorRadians": round(float(max_rot), 6),
-        "motionPreserved": max_pos < 1e-3 and max_rot < 1e-3 and bone_pos < 1e-3 and bone_rot < 1e-3,
+        "maxScaleError": round(float(max_scl), 6),
+        "motionPreserved": max(max_pos, max_rot, max_scl, bone_pos, bone_rot, bone_scl) < 1e-3,
         "bakeTypes": ["OBJECT", "POSE"] if is_armature else ["OBJECT"],
         "hadConstraints": had_constraints,
         "hadRigidBody": had_rigid,
@@ -3175,6 +3230,7 @@ def op_bake_to_keyframes(params):
             "bonesBaked": len(obj.pose.bones),
             "maxBonePositionError": round(float(bone_pos), 6),
             "maxBoneRotationErrorRadians": round(float(bone_rot), 6),
+            "maxBoneScaleError": round(float(bone_scl), 6),
             "worstBone": worst_bone,
             "hadBoneConstraints": had_bone_constraints,
             "boneConstraintsAfter": sum(len(pb.constraints) for pb in obj.pose.bones),

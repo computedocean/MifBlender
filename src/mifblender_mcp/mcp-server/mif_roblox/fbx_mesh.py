@@ -110,6 +110,7 @@ class Scene:
         self.meshes = []          # [{name, modelId, world, positions (file world), polygons [[vertex index]], ...}]
         self.textures = []        # [{name, sha256}] embedded images (Video Content)
         self.material_textures = {}   # material name -> [{property, texture, fileName, relativeFilename, embedded bytes}]
+        self.material_props = {}      # material name -> {Properties70 name: [numbers]} (colours, factors, shininess)
         self.bones = []           # [{name, world (file world 4x4 at bind), parent}]
         self.notes = []
 
@@ -221,6 +222,10 @@ def _load(path, data):
             geoms[oid] = n
         elif n["name"] == "Material":
             materials[oid] = name
+            # the material's numbers (DiffuseColor, EmissiveFactor ...): a recolour changes what Studio builds
+            sc.material_props[name] = {k: [float(v) for v in vals] for k, vals in _p70(n).items()
+                                       if vals and all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                                                       for v in vals)}
         elif n["name"] == "Deformer" and kind == "Skin":
             skins[oid] = name
         elif n["name"] == "Deformer" and kind == "Cluster":
@@ -466,7 +471,20 @@ def mesh_hash(sc, digits=6):
         h.update(_pack("q", r(v for row in b["world"] for v in row)))
     for t in sc.textures:
         h.update(b"TEX\x00" + t["sha256"].encode("ascii"))
-    return h.hexdigest()
+    # WHICH IMAGE FEEDS WHICH PROPERTY, AND THE MATERIALS' NUMBERS (deep audit mcp#23, 2026-12-11): material names and
+    # image bytes were hashed apart, so rebinding a map (colour to emissive) or recolouring a material read as an
+    # unchanged mesh and was not uploaded. Each binding - material, property, texture and the image's own bytes or the
+    # file it names - and each material's numeric properties are hashed; "mh2:" marks the new shape, so a hash stored by
+    # the old one never matches it (a file it named unchanged is uploaded once more, never the other way round).
+    for mat in sorted(sc.material_textures):
+        for t in sorted(sc.material_textures[mat], key=lambda t: (str(t.get("property")), str(t.get("texture")))):
+            img = (hashlib.sha256(t["embedded"]).hexdigest() if t.get("embedded")
+                   else str(t.get("relativeFilename") or t.get("fileName") or ""))
+            h.update(("BIND\x00%s\x00%s\x00%s\x00%s" % (mat, t.get("property"), t.get("texture"), img)).encode("utf-8"))
+    for mat in sorted(sc.material_props):
+        for k in sorted(sc.material_props[mat]):
+            h.update(("MATP\x00%s\x00%s\x00" % (mat, k)).encode("utf-8") + _pack("q", r(sc.material_props[mat][k])))
+    return "mh2:" + h.hexdigest()
 
 
 def skinned_size_check(sc):

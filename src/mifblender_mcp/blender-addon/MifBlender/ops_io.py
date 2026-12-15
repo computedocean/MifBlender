@@ -676,7 +676,10 @@ def op_export_scene(params):
                                      against its RNA on this build (2026-10-06)
       stlAscii (bool)                an .stl only: true writes text STL, false (the exporters' default) binary
       .3mf (2026-11-29)              written by ops_print.export_3mf in millimetres, one object per mesh; takes
-                                     objects / selectedOnly, applyModifiers (default true) and overwrite
+                                     objects / selectedOnly, applyModifiers (default true), overwrite and optionally
+                                     exporterOptions.slotToFilament (zero-based slot strings to one-based filament
+                                     numbers). The map requests paint_color and slic3rpe:mmu_segmentation on each
+                                     triangle. Material slots supply base colours even without a filament map.
       bvh (dict)                     a .bvh (1.3): object names the armature; frameStart / frameEnd (default the
                                      scene's); bvh {rotateMode, scale, rootTransformOnly}. The written file's joints
                                      and frames are read back.

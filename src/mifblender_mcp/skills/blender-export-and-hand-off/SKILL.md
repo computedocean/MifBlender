@@ -33,7 +33,7 @@ Before you use a pack's tools for the first time, read that pack's traps in `TRA
 
 ## Tools
 
-Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. `mif_call('mif_enable_pack', {'pack': '<pack>'})` puts a whole pack in every later request; only do that for a pack you will use many times.
+Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. No pack needs enabling first: `mif_enable_pack` only adds a pack's tools to your own list, which rewrites the cached prompt on the next request.
 
 ### Blender: Engine Hand-off Checks (`blender_engine_checks`, 9 tools)
 

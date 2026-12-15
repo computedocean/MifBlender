@@ -13,14 +13,14 @@ These are the Blender builds with a recorded test run. Nothing else is claimed.
 
 | Blender build | Status | The record |
 |---|---|---|
-| 3.6.23 | Tested | 507 suites: 505 passed, 2 skipped, none failed |
-| 4.2.17 LTS | Tested | 507 suites: 505 passed, 2 skipped, none failed |
-| 4.4.0 | Tested | 507 suites: 505 passed, 2 skipped, none failed |
-| 5.0.1 | Tested | 507 suites: 505 passed, 2 skipped, none failed |
-| 5.2.1 LTS | Tested | 507 suites: 505 passed, 2 skipped, none failed |
-| 5.3.0 | Tested | 507 suites: 505 passed, 2 skipped, none failed |
+| 3.6.23 | Tested | 573 suites: 571 passed, 2 skipped, none failed |
+| 4.2.17 LTS | Tested | 573 suites: 571 passed, 2 skipped, none failed |
+| 4.4.0 | Tested | 573 suites: 571 passed, 2 skipped, none failed |
+| 5.0.1 | Tested | 573 suites: 571 passed, 2 skipped, none failed |
+| 5.2.1 LTS | Tested | 573 suites: 571 passed, 2 skipped, none failed |
+| 5.3.0 | Tested | 573 suites: 571 passed, 2 skipped, none failed |
 
-Every row comes from one sweep: the suite records stamped with add-on commit 1628be958, recorded on 7 December 2026, on Windows. That is 3,042 suite runs, the same 507 suites on each build. The add-on's folder is the same at the commit MifBlender 1.5.3 was built from. Each row was counted by the suite's exit code. LTS marks Blender's long-term support releases; Blender reports the label as part of its version, and the builds above are written as Blender reported them.
+The records are from 14 and 15 December 2026, on Windows, in three steps. First a full sweep ran the same 573 suites on each build at add-on commit b791e33f4, 3,438 suite runs in all. Then four small fixes went into the add-on, at commit 5a35c404e. At that commit all 573 suites ran again on 5.3.0. On the other five builds only the 36 suites those fixes reach ran again, so there the other 537 results are from the full sweep. Last came a round of fixes to worn metal, to colors given with an alpha and to replacing a mesh, and MifBlender 1.5.6 is the commit that holds them, 932aaf033. At that commit 31 suites chosen to cover those fixes, one of them new, ran on all six builds, 186 runs with none failing. The full set wasn't run again after that round, so the counts in the table are from the first two steps. A few suites failed while the PC was busy with other work and passed when they were run again by themselves; the table counts that later run. Each row was counted by the suite's exit code. LTS marks Blender's long-term support releases; Blender reports the label as part of its version, and the builds above are written as Blender reported them.
 
 The same two suites skipped on every build, on purpose, and a skip isn't counted as a pass. One opens Blender windows on the desktop, so it runs only when a person asks for it, and a sweep never does. The other checks that Python is refused while the add-on's run-Python switch is off. The sweep runs with that switch on, because another suite needs it, so that check skips and says so rather than pass a security gate it didn't test.
 
@@ -42,7 +42,7 @@ A table like that is only worth what's behind it, so here is how each part works
 
 **One fresh Blender per suite.** The test runner starts a new Blender, with no window and with factory settings, for each suite, and waits for a real answer from the add-on before it runs anything. It starts Blender with factory settings and loads the add-on from the source folder, so a run always tests the source as it stands.
 
-**Each result is stamped.** A result row records the version Blender itself reported, and the exact commit of the add-on it ran against. A row counts toward a release only when its stamp matches the add-on being released. Any change to the add-on's folder, even to a text file in it, makes every row stale until the run is repeated. That's deliberate.
+**Each result is stamped.** A result row records the version Blender itself reported, and the exact commit of the add-on it ran against. A row counts toward a release only when its stamp matches the add-on being released. Any change to the add-on's folder, even to a text file in it, makes every row stale until the run is repeated. That's deliberate. Version 1.5.6 is an exception made by the author: after its last two rounds of fixes only the suites chosen to cover them were repeated, as the note under the table says.
 
 **A pass has to mean something.** Chapter 3's rules were written from this test suite's own failures. Three examples from the Blender side: a check whose own timeout satisfied it, so four "passes" were the test giving up; a suite that chose its branch from one program's settings and then tested another program's; and a set of hand-off checks that were green on six engine versions with no Blender on the port at all.
 

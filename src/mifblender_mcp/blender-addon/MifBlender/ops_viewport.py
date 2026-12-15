@@ -21,7 +21,8 @@ from .ops_common import (MifOpError, check_axis_dict, finite_floats, get_object,
                          take, take_bool, take_float)
 
 _SHADE_KEYS = {"shading", "mode", "studioLight", "useSceneLights", "useSceneWorld",
-               "showOverlays", "showGizmos", "colorType", "showXray", "showCavity", "showGrid", "overlay"}
+               "showOverlays", "showGizmos", "colorType", "showXray", "showCavity", "showGrid", "overlay",
+               "compositor"}
 # THE OVERLAY'S OWN SETTINGS (2026-11-29), by RNA name on View3DOverlay. The master switch and the grid already have
 # their names here, so the overlay dict does not take them a second time.
 _OVERLAY_DENY = {"show_overlays": "showOverlays is the overlays' master switch",
@@ -32,7 +33,7 @@ _OVERLAY_DENY = {"show_overlays": "showOverlays is the overlays' master switch",
 # object plus all:true is a contradiction the caller can express, and the object silently
 # won. Omitting object is the way to say it, and a caller who sends all now gets a refusal
 # instead of agreement.
-_FRAME_KEYS = {"object", "name", "camera"}
+_FRAME_KEYS = {"object", "name", "camera", "fit", "allViews"}
 # No "target" alias for focus. It was accepted and no tool sent it, which param_reach
 # correctly called unreachable - and a second name for the same thing is not worth a
 # baseline entry. One name, one meaning.
@@ -76,12 +77,21 @@ def op_set_viewport_shading(params):
                             each checked against its type and range before any write, read back in `overlay`.
                             NEEDS A WINDOW: refused in a background Blender (blender -b), where no viewport draws
                             (2026-11-29)
+      compositor            the viewport compositor, shading.use_compositor: DISABLED | CAMERA | ALWAYS (this
+                            build's list, read off the RNA) - the scene's compositor run live in the viewport.
+                            NEEDS A WINDOW, like overlay (2026-12-11)
     """
     reject_unknown(params, _SHADE_KEYS, "set_viewport_shading")
     overlay_raw = params.get("overlay")
     if overlay_raw is not None and bpy.app.background:
         raise MifOpError("set_viewport_shading overlay needs a window: this Blender runs in background mode "
                          "(blender -b), where no viewport draws an overlay. NOTHING was changed.")
+    # THE VIEWPORT COMPOSITOR (2026-12-11, FOUND 2026-11-29): View3DShading.use_compositor is on 3.6.23-5.2.1 and no op
+    # wrote it; set_compositing takes the scene's device and precision. Like overlay it draws only in a window.
+    comp = params.get("compositor")
+    if comp is not None and bpy.app.background:
+        raise MifOpError("set_viewport_shading compositor needs a window: this Blender runs in background mode "
+                         "(blender -b), where no viewport runs the compositor. NOTHING was changed.")
     spaces = _view3d_spaces()
     if not spaces:
         raise MifOpError("there is no 3D viewport in this Blender - a background/headless session "
@@ -125,6 +135,16 @@ def op_set_viewport_shading(params):
     # {shading: WIREFRAME, showOverlays: "flase"} switched the first viewport to wireframe and refused. studioLight
     # cannot be checked in advance - Blender validates it on assignment - so every viewport is snapshotted, and a
     # refused light puts back all of them; it used to leave the first one changed and the rest not.
+    if comp is not None:
+        comp = str(take(params, "compositor", kind=str)).upper()
+        _crna = spaces[0][1].shading.bl_rna.properties.get("use_compositor")
+        if _crna is None:
+            raise MifOpError("compositor: this Blender %s has no viewport compositor (View3DShading.use_compositor). "
+                             "NOTHING was changed." % bpy.app.version_string)
+        _callowed = {e.identifier for e in getattr(_crna, "enum_items", ())}
+        if _callowed and comp not in _callowed:
+            raise MifOpError("compositor must be one of %s, got '%s'. NOTHING was changed."
+                             % (", ".join(sorted(_callowed)), comp))
     flags = {k: take_bool(params, k, default=True) for k in ("useSceneLights", "useSceneWorld", "showOverlays",
                                                              "showGizmos", "showXray", "showCavity", "showGrid") if k in params}
     sl = take(params, "studioLight", default=None, kind=str)
@@ -138,7 +158,8 @@ def op_set_viewport_shading(params):
         overlay_plan = [(k, _rna_check(ov0, k, v, "overlay", "NOTHING was changed.", _OVERLAY_DENY))
                         for k, v in overlay_raw.items()]
     shade_attrs = ("type", "use_scene_lights", "use_scene_lights_render", "use_scene_world",
-                   "use_scene_world_render", "studio_light", "color_type", "show_xray", "show_cavity")
+                   "use_scene_world_render", "studio_light", "color_type", "show_xray", "show_cavity",
+                   "use_compositor")
     snapshot = [(sp, {a: getattr(sp.shading, a) for a in shade_attrs if hasattr(sp.shading, a)},
                  sp.overlay.show_overlays, sp.show_gizmo, (sp.overlay.show_floor, sp.overlay.show_ortho_grid))
                 for _area, sp in spaces]
@@ -171,6 +192,8 @@ def op_set_viewport_shading(params):
                 sh.show_xray = flags["showXray"]
             if "showCavity" in flags:
                 sh.show_cavity = flags["showCavity"]
+            if comp is not None:
+                sh.use_compositor = comp
             if "showOverlays" in flags:
                 sp.overlay.show_overlays = flags["showOverlays"]
             if "showGizmos" in flags:
@@ -221,6 +244,7 @@ def op_set_viewport_shading(params):
         "studioLight": getattr(now, "studio_light", None),
         "showXray": bool(getattr(now, "show_xray", False)),
         "showCavity": bool(getattr(now, "show_cavity", False)),
+        "compositor": getattr(now, "use_compositor", None),
         # true when either grid shows: the floor (perspective) or the orthographic grid; both are written together
         "showGrid": bool(spaces[0][1].overlay.show_floor or spaces[0][1].overlay.show_ortho_grid),
         **({"overlay": {k: _rna_value(spaces[0][1].overlay, k) for k, _v in overlay_plan}} if overlay_plan else {}),
@@ -288,11 +312,67 @@ def _view_readback(r3d, sp):
     }
 
 
+def _look_through_camera(spaces, cam_ask, fit, all_views):
+    """frame_viewport camera: every check first, then the scene camera, the views' perspective and the fit."""
+    scene = bpy.context.scene
+    cam = scene.camera
+    if isinstance(cam_ask, str):
+        cam = bpy.data.objects.get(cam_ask)
+        if cam is None or cam.type != "CAMERA":
+            known = [o.name for o in bpy.data.objects if o.type == "CAMERA"][:25]
+            raise MifOpError("camera '%s' is %s. Cameras: %s. NOTHING was changed."
+                             % (cam_ask, "not a camera object" if cam is not None else "not an object",
+                                ", ".join(known) or "(none)"))
+    if cam is None:
+        raise MifOpError("there is no scene camera to look through. NOTHING was changed.")
+    views = spaces if all_views else spaces[:1]
+    regions = []
+    for area, sp in views:
+        region = next((r for r in area.regions if r.type == "WINDOW"), None)
+        if fit and region is None:
+            raise MifOpError("a 3D view has no WINDOW region to fit the camera into. NOTHING was changed.")
+        regions.append((area, sp, region))
+    before = scene.camera.name if scene.camera is not None else None
+    # COMMIT. Nothing below refuses: a failed fit is reported per view, the camera view is already set.
+    if scene.camera is not cam:
+        scene.camera = cam
+    fitted, misses = 0, []
+    for area, sp, region in regions:
+        sp.region_3d.view_perspective = "CAMERA"
+        if fit:
+            try:
+                with bpy.context.temp_override(area=area, region=region, space_data=sp, screen=bpy.context.screen,
+                                               scene=scene):
+                    bpy.ops.view3d.view_center_camera()
+                fitted += 1
+            except RuntimeError as exc:
+                misses.append(str(exc).strip()[:160])
+    sp0 = regions[0][1]
+    out = dict(_view_readback(sp0.region_3d, sp0), view="CAMERA", camera=scene.camera.name,
+               views=len(regions), viewsInCamera=sum(1 for _a, sp, _r in regions
+                                                    if sp.region_3d.view_perspective == "CAMERA"))
+    if before != scene.camera.name:
+        out["cameraBefore"] = before
+    if fit:
+        out["fitted"] = fitted
+        if misses:
+            out["fitErrors"] = misses
+    return out
+
+
 def op_frame_viewport(params):
     """Point the viewport at something - the whole scene, one object, or through the camera.
 
     Framing is not cosmetic when somebody is watching: a build that happens off-screen is a build
     nobody can see happen.
+
+    params:
+      object (str)        frame this object (view_selected); none frames every object (view_all)
+      camera (bool | str) look through the scene camera - or, given a camera object's name, make it the scene camera
+                          first (the reply's cameraBefore is the one it replaced)
+      fit (bool)          with camera: fit the camera's frame to the view (View > Cameras > Frame Camera Bounds)
+      allViews (bool)     with camera: every 3D view in the window, not only the first
+    (2026-12-11: putting a review session's views through a named camera took a startup script.)
     """
     reject_unknown(params, _FRAME_KEYS, "frame_viewport")
     spaces = _view3d_spaces()
@@ -300,11 +380,15 @@ def op_frame_viewport(params):
         raise MifOpError("there is no 3D viewport in this Blender. NOTHING was changed.")
     area, sp = spaces[0]
 
-    if take_bool(params, "camera", default=False):
-        if bpy.context.scene.camera is None:
-            raise MifOpError("there is no scene camera to look through. NOTHING was changed.")
-        sp.region_3d.view_perspective = "CAMERA"
-        return dict(_view_readback(sp.region_3d, sp), view="CAMERA", camera=bpy.context.scene.camera.name)
+    cam_ask = params.get("camera")
+    if cam_ask is not None and not isinstance(cam_ask, (bool, str)):
+        raise MifOpError("camera is true or a camera object's name, got %r. NOTHING was changed." % (cam_ask,))
+    if not cam_ask and (params.get("fit") is not None or params.get("allViews") is not None):
+        raise MifOpError("fit and allViews act on the camera view; pass camera true or a camera's name. NOTHING was "
+                         "changed.")
+    if cam_ask:
+        return _look_through_camera(spaces, cam_ask, take_bool(params, "fit", default=False),
+                                    take_bool(params, "allViews", default=False))
 
     name = take(params, "object", "name", default=None, kind=str)
     region = next((r for r in area.regions if r.type == "WINDOW"), None)

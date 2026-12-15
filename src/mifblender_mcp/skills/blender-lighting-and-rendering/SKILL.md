@@ -33,12 +33,13 @@ Before you use a pack's tools for the first time, read that pack's traps in `TRA
 
 ## Tools
 
-Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. `mif_call('mif_enable_pack', {'pack': '<pack>'})` puts a whole pack in every later request; only do that for a pack you will use many times.
+Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. No pack needs enabling first: `mif_enable_pack` only adds a pack's tools to your own list, which rewrites the cached prompt on the next request.
 
-### Blender: Lights, Cameras & World (`blender_lighting`, 42 tools)
+### Blender: Lights, Cameras & World (`blender_lighting`, 43 tools)
 
 - `bl_aim_object`: Point a Blender object's local -Z axis
 - `bl_bake_light_probe`: Bake EEVEE's light probe cache
+- `bl_camera_clearance`: Measure how close an animated Blender object
 - `bl_camera_frame_object`: Move a Blender camera so objects fit its frame with a margin, keeping its view ...
 - `bl_camera_frustum_check`: Say where each object sits in a Blender camera's view
 - `bl_camera_occlusion_report`: Cast rays from a Blender camera to points on a subject

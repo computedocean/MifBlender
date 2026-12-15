@@ -32,6 +32,7 @@ import math
 import os
 import time
 import zipfile
+from collections import Counter
 
 import bmesh
 import bpy
@@ -314,6 +315,9 @@ def parse_print_ready(raw):
     return {"minVolumeMm3": float(mv)}
 
 
+_PRINT_PAIR_CAP = 50
+
+
 def print_ready_report(obj, spec):
     """Will a slicer take this mesh? Watertight, manifold, not crossing itself, facing out, no stray parts.
 
@@ -331,7 +335,15 @@ def print_ready_report(obj, spec):
         loose_verts = [v.index for v in bm.verts if not v.link_edges]
         flipped_edges = [e.index for e in bm.edges if len(e.link_faces) == 2 and not e.is_contiguous]
         degenerate = [f.index for f in bm.faces if f.calc_area() <= 1e-12]
-        crossings = _crossing_face_pairs(bm)
+        # THE PAIRS, NOT ONLY THE COUNT (2026-12-11, spec L12683): selfIntersections answered 18, then 10, then 2 on a shell
+        # being reshaped and named no face, so finding them took a BVH query in run_python. Up to _PRINT_PAIR_CAP pairs,
+        # each with the two faces and the midpoint of their centres in mm (world), and a truncated flag past the cap.
+        crossing_list = _crossing_face_pairs(bm, want_list=True)
+        crossings = len(crossing_list) if crossing_list is not None else None
+        crossing_rows = []
+        for a, b in (crossing_list or [])[:_PRINT_PAIR_CAP]:
+            ca, cb = bm.faces[a].calc_center_median(), bm.faces[b].calc_center_median()
+            crossing_rows.append({"faces": [a, b], "centerMm": _r([(ca[k] + cb[k]) * 0.5 * mpu for k in range(3)])})
         parts = []
         for group in face_islands(bm):
             faces = [bm.faces[i] for i in group]
@@ -370,7 +382,8 @@ def print_ready_report(obj, spec):
            "flip that part's faces", [p["firstFace"] for p in inside_out])
     if crossings:
         reason("selfIntersections", crossings, "pairs of faces that pass through each other - the slicer's inside "
-               "and outside disagree there", "boolean_op UNION the crossing parts, or remesh_mesh VOXEL a copy")
+               "and outside disagree there", "boolean_op UNION the crossing parts, or remesh_mesh VOXEL a copy",
+               [r["faces"] for r in crossing_rows])
     reason("degenerateFaces", len(degenerate), "faces with no area", "clean_mesh (merge by distance)", degenerate)
     tiny = [p for p in parts if p["volumeMm3"] is not None and p["volumeMm3"] < spec["minVolumeMm3"]]
     reason("tinyParts", len(tiny), "closed parts under %g mm3 - flecks a slicer prints as blobs or drops"
@@ -383,6 +396,8 @@ def print_ready_report(obj, spec):
         notes.append("self-intersections not counted: more faces than the crossing check reads")
     return {"sliceable": not reasons, "reasons": reasons, "reasonCount": len(reasons), "parts": parts[:100],
             "partCount": len(parts), "mmPerUnit": round(mpu, 6), "selfIntersectingFacePairs": crossings,
+            **({"selfIntersectingPairs": crossing_rows,
+                "selfIntersectingPairsTruncated": crossings > len(crossing_rows)} if crossings else {}),
             "notes": notes, "next": [{"when": "the walls must be thick enough for the nozzle",
                                       "call": "print_wall_thickness", "args": {"object": obj.name}},
                                      {"when": "the model must print without too much support",
@@ -2362,12 +2377,43 @@ def op_print_motion(params):
 # ------------------------------------------------------------------------------------------------------------ 3MF
 
 _3MF_KEYS = ("file", "filepath", "path", "objects", "object", "name", "selectedOnly", "applyModifiers", "overwrite",
-             "replaceExisting")
+             "replaceExisting", "exporterOptions")
 _3MF_NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 
 
 def _xml_attr(s):
     return (str(s).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def _3mf_filaments(params):
+    options = take(params, "exporterOptions", default={}, kind=dict)
+    if not options:
+        return {}
+    mapping = options.get("slotToFilament")
+    if set(options) != {"slotToFilament"} or not isinstance(mapping, dict) or not mapping:
+        raise MifOpError('3MF exporterOptions takes slotToFilament, e.g. {"0": 1, "1": 2}. NOTHING was written.')
+    out = {}
+    for key, value in mapping.items():
+        if (not isinstance(key, str) or not key.isascii() or not key.isdecimal()
+                or len(key) > 1 and key.startswith("0") or type(value) is not int or value < 1):
+            raise MifOpError("slotToFilament maps zero-based slot numbers to positive integer filaments. "
+                             "Got %r: %r. NOTHING was written." % (key, value))
+        out[key] = value
+    return out
+
+
+def _3mf_base(mat, index):
+    from .ops_matcheck import srgb8  # noqa: PLC0415
+    from .ops_material import _principled_of  # noqa: PLC0415
+    node = _principled_of(mat)
+    base = node.inputs.get("Base Color") if node else None
+    if base and not base.is_linked:
+        rgb = base.default_value
+    else:
+        rgb = mat.diffuse_color if mat else (0.8, 0.8, 0.8)
+    name = mat.name if mat else "Slot %d" % index
+    color = "#%02X%02X%02X" % tuple(round(srgb8(v)) for v in rgb[:3])
+    return '<base name="%s" displaycolor="%s"/>' % (_xml_attr(name), color)
 
 
 def export_3mf(params, path, raw):
@@ -2381,7 +2427,10 @@ def export_3mf(params, path, raw):
     extra = sorted(k for k in params if k not in _3MF_KEYS)
     if extra:
         raise MifOpError("%s are other formats' options; a .3mf takes objects or selectedOnly, applyModifiers (default "
-                         "true) and overwrite. %s" % (extra, tail))
+                         "true), overwrite and exporterOptions.slotToFilament. %s" % (extra, tail))
+    filaments = _3mf_filaments(params)
+    counts = Counter()
+    palettes = []
     names = take(params, "objects", "object", "name")
     if isinstance(names, str):
         names = [names]
@@ -2418,6 +2467,8 @@ def export_3mf(params, path, raw):
             verts = [(m @ v.co) * mpu for v in me.vertices]
             flip = m.determinant() < 0.0
             tris = [tuple(t.vertices) for t in me.loop_triangles]
+            slots = [t.material_index for t in me.loop_triangles]
+            materials = [s.material for s in src.material_slots]
         finally:
             src.to_mesh_clear()
         if not tris:
@@ -2428,15 +2479,37 @@ def export_3mf(params, path, raw):
                 lo_all[k] = min(lo_all[k], v[k])
                 hi_all[k] = max(hi_all[k], v[k])
         vx = "".join('<vertex x="%.6f" y="%.6f" z="%.6f"/>' % (v[0], v[1], v[2]) for v in verts)
-        tx = "".join('<triangle v1="%d" v2="%d" v3="%d"/>' % ((a, c, b) if flip else (a, b, c)) for a, b, c in tris)
-        body.append('<object id="%d" name="%s" type="model"><mesh><vertices>%s</vertices><triangles>%s</triangles>'
-                    '</mesh></object>' % (oid, _xml_attr(o.name), vx, tx))
+        props = ""
+        attributes = {}
+        if materials or filaments:
+            pid = len(meshes) + oid
+            props = ' pid="%d" pindex="0"' % pid
+            bases = "".join(_3mf_base(mat, i) for i, mat in enumerate(materials or [None]))
+            palettes.append('<basematerials id="%d">%s</basematerials>' % (pid, bases))
+            for slot, count in Counter(slots).items():
+                if not 0 <= slot < max(len(materials), 1):
+                    raise MifOpError("%s has a triangle with invalid material slot %d. %s" % (o.name, slot, tail))
+                attr = ' pid="%d" p1="%d"' % (pid, slot)
+                if filaments:
+                    if str(slot) not in filaments:
+                        raise MifOpError("slotToFilament is missing slot %d on %s. %s" % (slot, o.name, tail))
+                    n = filaments[str(slot)]
+                    code = "4" if n == 1 else "8" if n == 2 else "%XC" % (n - 3)
+                    attr += ' paint_color="%s" slic3rpe:mmu_segmentation="%s"' % (code, code)
+                    counts[str(n)] += count
+                attributes[slot] = attr
+        tx = "".join('<triangle v1="%d" v2="%d" v3="%d"%s/>' %
+                     (((a, c, b) if flip else (a, b, c)) + (attributes.get(slot, ""),))
+                     for (a, b, c), slot in zip(tris, slots))
+        body.append('<object id="%d" name="%s" type="model"%s><mesh><vertices>%s</vertices><triangles>%s</triangles>'
+                    '</mesh></object>' % (oid, _xml_attr(o.name), props, vx, tx))
         rows.append({"id": oid, "object": o.name, "vertices": len(verts), "triangles": len(tris)})
     if not rows:
         raise MifOpError("every mesh in scope has no faces. %s" % tail)
-    model = ('<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="%s">'
+    paint_ns = ' xmlns:slic3rpe="http://schemas.slic3r.org/3mf/2017/06"' if filaments else ""
+    model = ('<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="%s"%s>'
              '<metadata name="Application">MifBlender</metadata><resources>%s</resources><build>%s</build></model>'
-             % (_3MF_NS, "".join(body), "".join('<item objectid="%d"/>' % r["id"] for r in rows)))
+             % (_3MF_NS, paint_ns, "".join(palettes + body), "".join('<item objectid="%d"/>' % r["id"] for r in rows)))
     ctypes = ('<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/'
               'content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.'
               'relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-'
@@ -2470,6 +2543,8 @@ def export_3mf(params, path, raw):
            "sizeMm": _r([hi_all[k] - lo_all[k] for k in range(3)], 4), "boundsMinMm": _r(lo_all, 4),
            "boundsMaxMm": _r(hi_all, 4), "parts": names_in, "modifiersApplied": apply_mods,
            "seconds": round(time.time() - started, 3)}
+    if filaments:
+        out["trianglesPerFilament"] = dict(counts)
     if read_tris != sum(r["triangles"] for r in rows) or read_verts != sum(r["vertices"] for r in rows):
         raise MifOpError("the 3MF at %s reads back %d triangles and %d vertices, not the %d and %d written."
                          % (path, read_tris, read_verts, sum(r["triangles"] for r in rows),

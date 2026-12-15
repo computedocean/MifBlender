@@ -42,7 +42,9 @@ import time
 import zlib
 from typing import Any, Literal
 
-from mcp.server.fastmcp import FastMCP
+# THE SDK THROUGH ONE MODULE (1.5.6): FastMCP on mcp 1.x, MCPServer on 2.x, and every private read of either. A name
+# that moves in a third SDK costs the one feature that reads it, said once on stderr, never the import.
+import mif_mcp_compat as _sdk
 from pydantic import ConfigDict, with_config
 # typing_extensions, not typing: pydantic refuses typing.TypedDict on Python before 3.12, and the SDK runs on 3.10 up
 from typing_extensions import Required, TypedDict
@@ -58,8 +60,11 @@ try:
 except ImportError:  # an SDK that moved it: the server still runs, and says what it could not declare
     NotificationOptions = None
 
-# A TypedDict parameter whose op refuses an unknown key is declared _closed: pydantic's default DROPS an unknown key
-# before the call, so a misspelt optional key would vanish silently instead of reaching the op's own refusal.
+# A TypedDict parameter is declared _closed: pydantic's default DROPS an unknown key before the call, so a misspelt
+# optional key would vanish silently instead of reaching the op's own refusal. EVERY ONE SINCE 1.5.6 (FOUND 2026-12-10):
+# 104 row and option types were still open - a typo inside a bl_anim_insert_keys_bulk row was dropped, and the call ran
+# without it. A key the type does not declare never reached the backend anyway, so closing refuses only what was
+# already lost; a dev test UR7305 fails a TypedDict left open.
 _closed = with_config(ConfigDict(extra="forbid"))
 
 # THE SHAPES INSIDE A UNION (spec 1.5, F109; FOUND 2026-11-26): 33 tools took `dict | list` or `bool | dict`, so the
@@ -68,6 +73,32 @@ _closed = with_config(ConfigDict(extra="forbid"))
 # object form is dict[str, float] - every key reaches that refusal by name, where a TypedDict would drop "X" in silence.
 # bl_boolean_op's cleanup is the same: its op refuses a key outside angle, minFaceArea and ngons by name (ops_create).
 _Vec = dict[str, float] | list[float]
+
+
+# Both silhouette_stats group forms are accepted. The add-on checks selectors during advisory
+# review so a bad selector can still be reported alongside the beauty render.
+@_closed
+class _StillReview(TypedDict, total=False):
+    groups: dict | list[dict]
+    ground: str
+
+
+@_closed
+class _BatchReview(_StillReview, total=False):
+    grazingLight: str
+
+
+@_closed
+class _ForestFloor(TypedDict, total=False):
+    roles: Required[dict[str, Literal["grass", "moss", "litter", "plant"]]]
+    trees: list[str | list[float]]
+    rocks: list[str | list[float]]
+    timber: list[str | list[float]]
+    clearings: list[str | list[float]]
+    traffic: list[str | list[float]]
+    wet: list[str | list[float]]
+    families: list[str | list[float]]
+    groundAttribute: str
 
 
 # An agent given by its size rather than its SupportedAgents name (MifBridgeSpatial.cpp, the agent reader).
@@ -86,6 +117,13 @@ class _RigSweep(TypedDict, total=False):
 class _NamedPoint(TypedDict, total=False):
     name: str
     point: Required[list[float]]
+
+
+# bl_collision_hull_check's exempt (ops_media4._hull_exempt refuses any other key, and an empty one, by name).
+@_closed
+class _HullExempt(TypedDict, total=False):
+    slots: list[int]
+    materials: list[str]
 
 
 @_closed
@@ -157,7 +195,7 @@ def _agent_tag() -> str:
     name = AGENT
     if not name:
         try:
-            name = mcp.get_context().session.client_params.clientInfo.name or ""
+            name = _sdk.client_name(_sdk.current_context(mcp))
         except Exception:  # noqa: BLE001 - outside a request, or an SDK that moved it: no tag, never a failed call
             name = ""
     return "".join(ch for ch in str(name) if " " <= ch <= "~").strip()[:32]
@@ -293,6 +331,8 @@ _GENERATIVE = _env_generative()
 #                  cannot be polled and it must not be cut off half-applied.
 BLENDER_CONNECT_TIMEOUT = _envf("MIF_BLENDER_CONNECT_TIMEOUT", 3.0)
 BLENDER_PROBE_TIMEOUT = _envf("MIF_BLENDER_PROBE_TIMEOUT", 5.0)
+_BL_ADDON_JOB_TIMEOUT = 150.0   # MifBlender server.DEFAULT_JOB_TIMEOUT: a windowed Blender's main-thread wait per call
+_BL_JOB_HEADROOM = 30.0         # the add-on gives up this long before the read, so its reply arrives (see _blender)
 BLENDER_TIMEOUT = _envf("MIF_BLENDER_TIMEOUT", 180.0)
 
 DEBUG = False
@@ -325,7 +365,7 @@ import re as _re
 _DESC_BUDGET = 240
 
 
-def _slim_schema(node, names_map=False):
+def _slim_schema(node, names_map=False, required=False):
     if isinstance(node, dict):
         if names_map:
             return {k: _slim_schema(v) for k, v in node.items()}
@@ -339,9 +379,14 @@ def _slim_schema(node, names_map=False):
             # ~22k chars, measured 2026-12-03. A false (refuse unknown keys) or a value schema is kept.
             if k == "additionalProperties" and v is True:
                 continue
-            out[k] = _slim_schema(v, names_map=(k in ("properties", "$defs", "definitions")))
+            if k == "properties" and isinstance(v, dict):
+                # A required nullable argument has no omission equivalent (Unity clears project actions with null).
+                keys = node.get("required") or []
+                out[k] = {name: _slim_schema(prop, required=name in keys) for name, prop in v.items()}
+            else:
+                out[k] = _slim_schema(v, names_map=(k in ("$defs", "definitions")))
         alts = out.get("anyOf")
-        if isinstance(alts, list) and len(alts) == 2 and {"type": "null"} in alts:
+        if not required and isinstance(alts, list) and len(alts) == 2 and {"type": "null"} in alts:
             other = alts[0] if alts[1] == {"type": "null"} else alts[1]
             if isinstance(other, dict):
                 merged = {k: v for k, v in out.items() if k != "anyOf"}
@@ -382,6 +427,10 @@ def _lead(name: str, desc: str) -> str:
         return desc
     m = _FIRST_SENTENCE.match(desc)
     lead = " ".join((m.group(1) if m else desc).split())
+    # Use the same first clause as gen_blender_skills for the three design builders. Their
+    # full descriptions and option notes remain available through the usual help pointer.
+    if name in ("bl_build_tree", "bl_build_plant", "bl_build_rock") and " - " in lead:
+        lead = lead.split(" - ", 1)[0] + "..."
     if len(lead) > _DESC_BUDGET - 45:
         # AT A CLAUSE, NOT MID-WORD: "... outside the depsgr..." told an agent less than "... outside the view
         # layer...". The last clause break past 60% of the room, else the last space.
@@ -391,6 +440,37 @@ def _lead(name: str, desc: str) -> str:
             cut = room.rfind(" ")
         lead = (room[:cut] if cut > 0 else room).rstrip(" ,;-.") + "..."
     return "%s Full notes: mif_help('%s')." % (lead, name)
+
+
+def _blender_schema(schema):
+    """Inline single-use TypedDicts in a fresh slim schema. Keep shared definitions and references with siblings."""
+    out = _slim_schema(schema)
+    defs = out.get("$defs")
+    if not defs:
+        return out
+
+    refs = {}
+
+    def collect(node):
+        if isinstance(node, list):
+            for value in node:
+                collect(value)
+        elif isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str):
+                refs.setdefault(ref, []).append(node)
+            for value in node.values():
+                collect(value)
+
+    collect(out)
+    for name in list(defs):
+        uses = refs.get("#/$defs/" + name, [])
+        if len(uses) == 1 and len(uses[0]) == 1:
+            uses[0].clear()
+            uses[0].update(defs.pop(name))
+    if not defs:
+        del out["$defs"]
+    return out
 
 
 def _compact_blocks(blocks):
@@ -435,6 +515,11 @@ def _read_only_tools():
 
 
 _READ_ONLY_TOOLS = _read_only_tools()
+# The three always-loaded tools call no backend by a literal name, so gen_tool_access.py leaves them unmarked; their
+# access is known here (audit 2026-12-10 D-04). find_tools reads this server's own list and nothing outside it.
+# mif_call and run_python run whatever they are handed: MCP's defaults (not read-only, destructive, open world) are
+# already what they are, so they carry no hint and spend no characters on every request.
+_ALWAYS_LOAD_HINTS = {"find_tools": {"readOnlyHint": True, "openWorldHint": False}}
 
 
 def _served_description(name: str, desc: str) -> str:
@@ -486,7 +571,7 @@ def _off_the_loop(tool):
         pass
 
 
-class _SlimFastMCP(FastMCP):
+class _SlimFastMCP(_sdk.ServerBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # THE HANDSHAKE MUST ADMIT THE TOOL LIST CAN CHANGE, because since tool packs (2026-09-11) it
@@ -501,37 +586,59 @@ class _SlimFastMCP(FastMCP):
         # WRAPPED, NOT COPIED: create_initialization_options still builds everything else exactly as
         # the SDK does; only the one flag changes. Private SDK state, read defensively like
         # call_tool's _tool_manager below - a renamed attribute costs the declaration, not the server.
-        low = getattr(self, "_mcp_server", None)
+        low = _sdk.lowlevel(self)          # _mcp_server on 1.x, _lowlevel_server on 2.x
         make = getattr(low, "create_initialization_options", None)
         if NotificationOptions is None or make is None:
             print("[mif] could not declare tools.listChanged - mif_enable_pack's refresh may be ignored",
                   file=sys.stderr)
             return
 
-        def _declare_tools_changed(notification_options=None, experimental_capabilities=None):
+        def _declare_tools_changed(notification_options=None, experimental_capabilities=None, **more):
             opts = notification_options or NotificationOptions()
             opts.tools_changed = True
-            return make(notification_options=opts, experimental_capabilities=experimental_capabilities)
+            # **more: 2.x added `extensions`; whatever a later SDK adds is passed through, not dropped
+            return make(notification_options=opts, experimental_capabilities=experimental_capabilities, **more)
 
         low.create_initialization_options = _declare_tools_changed
 
     async def list_tools(self):
         out = []
         for t in await super().list_tools():
-            update = {"description": _served_description(t.name, t.description or ""),
-                      "inputSchema": _slim_schema(t.inputSchema or {})}
-            if t.name in _ALWAYS_LOAD:
-                update["meta"] = dict(t.meta or {}, **{"anthropic/alwaysLoad": True})
-            if t.name in _READ_ONLY_TOOLS and ToolAnnotations is not None:
-                update["annotations"] = ToolAnnotations(readOnlyHint=True)
-            out.append(t.model_copy(update=update))
+            # inputSchema on 1.x, input_schema on 2.x: _sdk names the field, so the slimmed schema is the one sent
+            if t.name in _ALWAYS_LOAD_HINTS and ToolAnnotations is not None:
+                annotations = ToolAnnotations(**_ALWAYS_LOAD_HINTS[t.name])
+            elif t.name in _READ_ONLY_TOOLS and ToolAnnotations is not None:
+                annotations = ToolAnnotations(readOnlyHint=True)
+            else:
+                annotations = None
+            out.append(_sdk.with_fields(
+                t, description=_served_description(t.name, t.description or ""),
+                schema=(_blender_schema if t.name.startswith("bl_") else _slim_schema)(_sdk.schema_of(t)),
+                meta=dict(t.meta or {}, **{"anthropic/alwaysLoad": True}) if t.name in _ALWAYS_LOAD else None,
+                annotations=annotations))
         return out
 
     # RESULTS, TOO - and these are paid on every CALL, not every turn. FastMCP serialises a dict result
     # with json.dumps(indent=2) and ASCII-escapes anything non-ASCII; measured on 60 real result records,
     # compact JSON is 85% of that size. Same data, re-serialised: the JSON text is parsed and dumped
     # compactly with non-ASCII kept as characters. Anything that is not JSON passes through untouched.
-    async def call_tool(self, name, arguments):
+    async def call_tool(self, name, arguments, context=None):
+        # mcp 2.x hands the request's Context in (there is no get_context() there): bound for this call, so the tools
+        # and helpers that ask _sdk.current_context read it; 1.x passes none and keeps its own.
+        if context is None:
+            return await self._call_tool(name, arguments, None)
+        token = _sdk.bind_context(context)
+        try:
+            return await self._call_tool(name, arguments, context)
+        except ValueError as exc:
+            refusal = _sdk.as_refusal(exc)
+            if refusal is exc:
+                raise
+            raise refusal from None
+        finally:
+            _sdk.unbind_context(token)
+
+    async def _call_tool(self, name, arguments, context):
         # Pydantic's default model policy ignores extra fields. For an MCP write tool that turns a
         # typo into a successful call with Blender/Unreal defaults: width=0.0005 accidentally sent
         # beside settings used to add a Bevel at Blender's 0.1 default and report ok:true. Validate
@@ -540,7 +647,7 @@ class _SlimFastMCP(FastMCP):
         # and a FastMCP upgrade that renamed either would otherwise raise AttributeError on EVERY tool call - the
         # whole server down to protect one check. So the check is skipped instead, and said so once on stderr
         # (stdout carries the JSON-RPC stream).
-        tools = getattr(getattr(self, "_tool_manager", None), "_tools", None)
+        tools = _sdk.registry(self)
         if isinstance(tools, dict):
             tool = tools.get(name)
         else:
@@ -573,10 +680,12 @@ class _SlimFastMCP(FastMCP):
             raise ValueError(_unknown_params_refusal(name, unknown, accepted, required=schema.get("required") or (),
                                                      given=arguments)[0])
         if controls and tool is not None:
-            ctx = self.get_context()
+            ctx = context if context is not None else _sdk.current_context(self)
             raw = await _rc_run(name, controls, lambda: self._tool_manager.call_tool(
                 name, arguments, context=ctx, convert_result=False), ctx)
             result = tool.fn_metadata.convert_result(raw)
+        elif context is not None:
+            result = await super().call_tool(name, arguments, context)
         else:
             result = await super().call_tool(name, arguments)
         # THE PROJECT'S MODE, ONCE: a short note on the first reply from a project whose mode is not chosen yet, and the
@@ -590,18 +699,18 @@ class _SlimFastMCP(FastMCP):
             note = "\n".join(n for n in (_deprecation_note(name, deprecated), note) if n)
         if changed:
             try:
-                await self.get_context().session.send_tool_list_changed()
+                await _sdk.current_context(self).session.send_tool_list_changed()
             except Exception:  # noqa: BLE001 - a client that cannot be told still gets the refusals
                 pass
-        if isinstance(result, tuple) and result and isinstance(result[0], (list, tuple)):
-            return (_compact_blocks(_with_pictures(name, arguments, list(result[0])) + _note_blocks(note)),) + tuple(result[1:])
-        if isinstance(result, (list, tuple)):
-            return _compact_blocks(_with_pictures(name, arguments, list(result)) + _note_blocks(note))
-        return result
+        # blocks or (blocks, structured) on 1.x, a CallToolResult on 2.x: the same compact and picture pass on its blocks
+        blocks, rebuild = _sdk.result_blocks(result)
+        if rebuild is None:
+            return result
+        return rebuild(_compact_blocks(_with_pictures(name, arguments, blocks) + _note_blocks(note)))
 
 mcp = _SlimFastMCP(
     "mifblender",
-    instructions="MifBlender drives a LIVE Blender through the MifBlender add-on (the bl_* tools).\n0. At first only find_tools, mif_call and run_python are loaded. Call any tool you cannot see through mif_call: mif_call('mif_help', {'tool': '<tool>'}), mif_call('bl_describe_op', {'op': '<op>'}), mif_call('bl_undo', {'steps': 1}).\n1. A description says what a tool does and how to call it; mif_help with brief true gives its call shape alone, without brief its traps - read those before a destructive step new to you, or after a refusal you do not understand.\n2. FAILURE IS THE PRESENCE OF `error`, NEVER THE ABSENCE OF `ok`: ok:true can carry warnings, notes, partial results or a measured zero.\n3. TOOLS COME IN PACKS; a tool you cannot see is not missing. find_tools(<words>) finds it and its pack; mif_call('<tool>', {...}) calls any tool with its rules. mif_call('mif_enable_pack', {'pack': p}) puts a whole pack in every later request; mif_help with the pack's name has its rules.\n4. TYPED TOOLS FIRST: before writing bpy, find_tools(<what you are doing>). A typed tool checks its input and reads the result back; run_python does neither and is for what no typed tool covers.\n5. THE BOOK: before the first step of a kind of work new this session (modelling, materials/UV/baking, rigging, animation, lighting, geometry nodes, physics, rendering, export), mif_call('bl_book', {'query': '<what you are building>'}) and follow it. It is local and free: never ask the user first.\nbl_describe_op gives the add-on's real parameters, which outrank this server; bl_status says which Blender answered.",
+    instructions="MifBlender drives a LIVE Blender through the MifBlender add-on (the bl_* tools).\n0. At first only find_tools, mif_call and run_python are loaded. Call any tool you cannot see through mif_call: mif_call('mif_help', {'tool': '<tool>'}), mif_call('bl_describe_op', {'op': '<op>'}), mif_call('bl_undo', {'steps': 1}).\n1. A description says what a tool does and how to call it; mif_help with brief true gives its call shape alone, without brief its traps - read those before a destructive step new to you, or after a refusal you do not understand.\n2. FAILURE IS THE PRESENCE OF `error`, NEVER THE ABSENCE OF `ok`: ok:true can carry warnings, notes, partial results or a measured zero.\n3. TOOLS COME IN PACKS; a tool you cannot see is not missing. find_tools(<words>) finds it and its pack; mif_call('<tool>', {...}) calls any tool with its rules, with no pack enabled first. mif_enable_pack only adds a pack's tools to your own list, which rewrites the cached prompt; mif_help with the pack's name has its rules.\n4. TYPED TOOLS FIRST: before writing bpy, find_tools(<what you are doing>). A typed tool checks its input and reads the result back; run_python does neither and is for what no typed tool covers.\n5. THE BOOK: before the first step of a kind of work new this session (modelling, materials/UV/baking, rigging, animation, lighting, geometry nodes, physics, rendering, export), mif_call('bl_book', {'query': '<what you are building>'}) and follow it. It is local and free: never ask the user first.\nbl_describe_op gives the add-on's real parameters, which outrank this server; bl_status says which Blender answered.",
 )
 
 # ---------------------------------------------------------------------------
@@ -619,12 +728,42 @@ _TOOL_HELP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tool
 _TOOL_HELP_CACHE = None
 
 
+# Additional parameter notes live with the signatures. Keep these in on-demand help, outside the
+# descriptions sent on every turn. The packaged server filters the sidecar to its own tools.
+_BARK_HELP = ("Pass bark={} for packed bark maps. Set barkTileMeters for the tile size in metres and "
+              "textureFolder inside bark to export PNGs instead.")
+_DESIGN_HELP = {
+    "bl_build_tree": (
+        "For preset='conifer', growth_stage selects young, mature, old, wind-bent, suppressed, open-grown or snag. "
+        "Override crown_base_ratio (0.05-0.9), whorl_spacing (0.1-5 m), branch_mortality (0-1), leader_damage "
+        "(fraction of height lost, 0-0.5) and crown_asymmetry (0-1) toward light_azimuth (degrees from +X to +Y). "
+        "With gameReady output, card_profile='forest' uses four atlas tiles and envelope_blend (0-1) blends card "
+        "normals toward the crown. " + _BARK_HELP),
+    "bl_build_plant": "For bushes and hedges only. " + _BARK_HELP,
+    "bl_create_material": "With surface_preset='pineBark' you can generate tiled textures. " + _BARK_HELP,
+    "bl_build_rock": ("For gameReady output, export_preset='baked' bakes colour, normal and roughness for any "
+                      "rock kind. Supply texture_folder and leave bake unset or true."),
+    "bl_object_scatter": ("Use forest_floor to bias placement. Map each source to grass, plant, litter or moss "
+                          "in roles. Supply trees, rocks, timber, clearings, traffic, wet or families as lists of "
+                          "object names or [x,y,radius]. A new groundAttribute stores the ground tint."),
+    "bl_render_still": ("Pass review_asset={} for exposure and repetition warnings. Add silhouette groups and "
+                        "an optional ground group name for framing, obstruction and ground edge checks."),
+    "bl_render_batch": ("Pass review_asset={} for beauty with warnings and seven diagnostic renders per view. "
+                        "Use sheet for a contact sheet and set grazingLight inside review_asset for a ninth pass."),
+}
+
+
 def _tool_help():
     global _TOOL_HELP_CACHE
     if _TOOL_HELP_CACHE is None:
         try:
             with open(_TOOL_HELP_PATH, "r", encoding="utf-8") as fh:
-                _TOOL_HELP_CACHE = json.load(fh)
+                notes = json.load(fh)
+            for name, extra in _DESIGN_HELP.items():
+                if name in notes:
+                    first, sep, rest = notes[name].partition("\n\n")
+                    notes[name] = first + " " + extra + sep + rest
+            _TOOL_HELP_CACHE = notes
         except Exception as exc:  # noqa: BLE001
             _TOOL_HELP_CACHE = {"__error__": str(exc)}
     return _TOOL_HELP_CACHE
@@ -674,6 +813,24 @@ def _log(*args):
     # NEVER write to stdout: it carries the MCP stdio JSON-RPC stream.
     if DEBUG:
         print("[mif-bridge]", *args, file=sys.stderr, flush=True)
+
+
+def _mcp_runtime():
+    """{mcpSdk, python} - which MCP SDK and Python this server runs on (1.5.6, spec L13546). A distribution package takes
+    its mcp range from requirements.txt, so a bug report from one needs the SDK it actually started on; the start line
+    on stderr and bl_status both carry it. mcpSdk is None when the installed distribution's metadata cannot be read."""
+    try:
+        from importlib.metadata import version as _dist_version              # noqa: PLC0415
+        sdk = _dist_version("mcp")
+    except Exception:                                                      # noqa: BLE001
+        sdk = None
+    return {"mcpSdk": sdk, "python": "%d.%d.%d" % sys.version_info[:3]}
+
+
+def _start_line():
+    rt = _mcp_runtime()
+    return "[mif-bridge] MCP server starting: mcp SDK %s, Python %s, %s" % (
+        rt["mcpSdk"] or "(version unreadable)", rt["python"], _SERVER_PATH)
 
 
 # --------------------------------------------------------------------------
@@ -904,6 +1061,17 @@ def _hs_sibling_addon():
         return None, None
 
 
+def _hs_extension_ops(data):
+    """The op names the ping's extensionApi attributes to registered extensions (providers[].ops), as a set."""
+    api = data.get("extensionApi") if isinstance(data, dict) else None
+    names = set()
+    for prov in (api.get("providers") if isinstance(api, dict) else None) or ():
+        for op in (prov.get("ops") if isinstance(prov, dict) else None) or ():
+            if isinstance(op, str):
+                names.add(op)
+    return names
+
+
 def _hs_blender_from_ping(data):
     """Record the Blender verdict from a ping reply (the add-on's ping already carries every field the handshake reads)."""
     if not isinstance(data, dict) or not data.get("pong"):
@@ -913,7 +1081,14 @@ def _hs_blender_from_ping(data):
     #. Until 2026-10-11 every current add-on
     # was called OLDER, missing "batch", on the first Blender reply of every session (found live on 5.0.1).
     ops = list(ops) + [o for o in _HS_BL_DISPATCHED if o not in ops]
-    diff = _hs_compare(_hs_my_surface()["blender"], ops, False)
+    # AN EXTENSION'S OPS ARE NOT THE ADD-ON'S SURFACE (audit X-25, 2026-12-11). A separate add-on that registers ops
+    # (MifBlender/extensions.py) puts them in the same op table the ping lists, so one third-party op made a matching
+    # add-on look newer and this server "OLDER". The ping names them under extensionApi.providers; they are left out
+    # of the comparison and reported apart as extensionOps. A built-in's name cannot be registered, so none is lost.
+    ext_ops = _hs_extension_ops(data)
+    mine = _hs_my_surface()["blender"]
+    ops = [o for o in ops if o not in ext_ops or o in mine]
+    diff = _hs_compare(mine, ops, False)
     try:
         proto = int(data.get("protocolVersion") or 0)
     except (TypeError, ValueError):
@@ -926,6 +1101,8 @@ def _hs_blender_from_ping(data):
                       "siblingAddonVersion": sib_version, "siblingSourceHash": sib_hash,
                       "sameSourceAsSibling": (data.get("sourceHash") == sib_hash) if sib_hash and data.get("sourceHash")
                       else None, "connection": _BL_CONNECTS})
+    if ext_ops:
+        rec["extensionOps"] = sorted(ext_ops)
     _HS["blender"] = rec
     _HS_DUE.discard("blender")
     return rec
@@ -946,6 +1123,60 @@ def _hs_seen_blender(op, data):
         _HS_DUE.discard("blender")
     elif (_HS.get("blender") or {}).get("connection") != _BL_CONNECTS:
         _HS_DUE.add("blender")
+
+_BL_UNKNOWN_KEYS = _re.compile(r"unknown param\(s\) ([A-Za-z0-9_, ]+)\.")
+_SIBLING_TEXT = {}                               # sibling add-on source hash -> its .py text joined, for _bl_version_gap
+
+
+def _sibling_addon_text():
+    _v, h = _hs_sibling_addon()
+    if not h:
+        return ""
+    if h not in _SIBLING_TEXT:
+        parts = []
+        try:
+            for f in sorted(f for f in os.listdir(_SIBLING_ADDON) if f.endswith(".py")):
+                with open(os.path.join(_SIBLING_ADDON, f), "r", encoding="utf-8", errors="replace") as fh:
+                    parts.append(fh.read())
+        except OSError:
+            return ""
+        _SIBLING_TEXT.clear()
+        _SIBLING_TEXT[h] = "\n".join(parts)
+    return _SIBLING_TEXT[h]
+
+
+def _bl_version_gap(op, data):
+    """An add-on's unknown-key refusal, said as the version gap it is (1.5.6, spec L12902).
+
+    FOUND 2026-12-05 and 12-06: an older add-on refused `camera` (bl_render_still) and `nameContains` (bl_list_objects)
+    as "unknown param(s)", while this server offered both and the handshake had already found the add-on older. The
+    refusal now names the connected add-on's version and the one beside this server, and which refused keys that one
+    takes, so the fix (update the add-on) is in the reply. Only while the handshake's verdict is that the add-on is
+    older or from another build: with the two in agreement an unknown key is the caller's own. Never raises."""
+    try:
+        err = data.get("error") if isinstance(data, dict) else None
+        rec = _HS.get("blender") or {}
+        if not isinstance(err, str) or rec.get("verdict") not in ("plugin", "diverged"):
+            return data
+        m = _BL_UNKNOWN_KEYS.search(err)
+        if not m:
+            return data
+        keys = [k.strip() for k in m.group(1).split(",") if k.strip()]
+        sib_version = rec.get("siblingAddonVersion")
+        sib = ".".join(str(v) for v in sib_version) if isinstance(sib_version, (list, tuple)) else None
+        text = _sibling_addon_text()
+        newer = [k for k in keys if '"%s"' % k in text]
+        gap = {"addon": rec.get("addonBuilt"), "serverAddon": sib, "keys": keys, "takenByServerAddon": newer,
+               "addonPath": rec.get("addonPath")}
+        line = (" - VERSION GAP: this add-on is %s and the add-on beside this MCP server is %s%s. %s" % (
+            gap["addon"] or "older (no version)", sib or "newer",
+            (", which takes %s" % ", ".join(newer)) if newer else "",
+            "Update the add-on Blender loads (%s) to %s and restart Blender; until then leave %s out." % (
+                gap["addonPath"] or "its add-ons folder", sib or "this server's release",
+                ", ".join(newer or keys))))
+        return dict(data, error=err + line, versionGap=gap)
+    except Exception:                                                      # noqa: BLE001
+        return data
 
 
 def _handshake_after_call():
@@ -1037,6 +1268,30 @@ _UE_BUCKETS_FOR = {}          # base url -> the editor instance (X-Mif-Instance)
 _UE_BUCKETS_WANTED = set()
 
 
+def _rid_file_marks(body, _limit=32):
+    """(path, size, mtime_ns) of every existing file a call's parameters name, in order - part of the replay key below.
+    FOUND 2026-12-06: import_asset of an FBX re-exported 146 s after a timed-out import (6,334,316 -> 6,287,340 bytes)
+    reused the timed-out call's id, because the key was the arguments alone, and replayed the FIRST import's result as a
+    success; the re-import never ran. A call that reads a disk file keys on the file as it is now, so a changed file is a
+    new call and an unchanged one still replays. Strings that are not paths to a file cost one stat each, at most 32."""
+    marks, stack, seen = [], [body], 0
+    while stack and seen < _limit:
+        v = stack.pop()
+        if isinstance(v, dict):
+            stack.extend(v[k] for k in sorted(v, key=str, reverse=True))
+        elif isinstance(v, (list, tuple)):
+            stack.extend(reversed(v))
+        elif isinstance(v, str) and 2 < len(v) < 1024 and ("/" in v or "\\" in v) and "\n" not in v:
+            seen += 1
+            try:
+                st = os.stat(v)
+            except (OSError, ValueError):
+                continue
+            if not os.path.isdir(v):
+                marks.append((v, st.st_size, st.st_mtime_ns))
+    return tuple(marks)
+
+
 def _ue_buckets_after_call():
     """Read every endpoint's bucket and write-gate flag once, after the first call an editor answered (the project-mode
     read's pattern): one self_audit, so a later timeout can say whether the call that timed out writes."""
@@ -1085,26 +1340,34 @@ _BL_INFLIGHT = None
 # (MifBlender/reqids.py, bounded at 1024 records, 1 MiB per reply and 16 MiB in all), answers a repeat of the id with the
 # first reply (replayed:true), requestRunning or requestIdConflict without running anything, and request_status reads a
 # record. After a read timeout this wrapper remembers (port, op, params) -> id, so the identical call made again reuses
-# the id and replays instead of running twice; any answer clears it, so the next identical call is a new call. An add-on
+# the id and replays instead of running twice; any answer but requestRunning clears it, so the next identical call is a
+# new call. An add-on
 # older than this ignores the key, so the repeat runs (the timeout reply says so).
 _BL_RID_PREFIX = "mcpbl-"
 _BL_RID_TIMED_OUT = {}      # (port, op, canonical params) -> (request id, time.monotonic() of the timeout)
 _BL_RID_PORT = {}           # request id -> the Blender port it went to, so request_status asks that Blender
 
 
-def _bl_rid_key(op, body):
+def _bl_rid_key(op, body, params_json=None):
+    """(port, op, a digest of the params) - the identity of one call. THE PARAMS TEXT IS THE ONE THE FRAME SENDS (audit
+    A-04, 2026-12-10): the key was a second json.dumps of the whole body with sort_keys, kept in memory as text, which
+    undid half of the serialise-once fix (a 63 MB create_mesh body paid 1.2 s more). _blender passes the text it already
+    made; a call's keys come in its wrapper's fixed order, so the same call gives the same text."""
+    import hashlib
     try:
-        return (BLENDER_PORT, op, json.dumps(body, sort_keys=True, default=str))
+        text = params_json if params_json is not None else json.dumps(body, sort_keys=True, default=str)
     except (TypeError, ValueError):
         return None
+    # the files it names as they are now (_rid_file_marks, lane 2): a re-exported file is a new call, never a replay
+    return (BLENDER_PORT, op, hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest(), _rid_file_marks(body))
 
 
-def _bl_request_id_for(op, body):
+def _bl_request_id_for(op, body, params_json=None):
     """The requestId for this Blender call: the timed-out call's id when this is the identical call made again within the
     add-on's keep window, else a fresh one. request_status itself carries none (reading a record makes none)."""
     if op == "request_status":
         return None, None
-    key = _bl_rid_key(op, body)
+    key = _bl_rid_key(op, body, params_json)
     held = _BL_RID_TIMED_OUT.get(key) if key else None
     if held and time.monotonic() - held[1] < _RID_KEEP_SECONDS:
         return held[0], key
@@ -1244,6 +1507,16 @@ def _bl_listener_row(r, probe=None):
             row["note"] = "another process answers on this port (pid %s)" % probe.get("pid")
         elif "pong" not in probe:
             row["note"] = str(probe.get("error"))[:160]
+            if probe.get("step") == "connect" and r.get("alive", _bl_pid_alive(r.get("pid"))):
+                # A LIVE PROCESS WITH NO LISTENER (1.5.6, found 2026-12-04) is not "nothing that answers": say so, and
+                # why its accept loop ended when the add-on wrote it (listening false, loopEnded).
+                row["holdsNoListener"] = True
+                row["note"] = ("pid %s is running but holds no listener on :%s%s - restart its server (or that Blender)"
+                               % (r.get("pid"), r.get("port"), ("; its accept loop ended: %s" % r.get("loopEnded"))
+                                                               if r.get("loopEnded") else ""))
+    if r.get("listening") is False:
+        row["listening"] = False
+        row["loopEnded"] = r.get("loopEnded")
     row["current"] = r.get("port") == BLENDER_PORT
     return row
 
@@ -1440,14 +1713,18 @@ def _blender(op: str, /, _timeout: float = None, _lock_timeout: float = None, _j
         # so an add-on that does not read it ignores it: every MifBlender reads only endpoint, params,
         # token and readBack from the frame.
         frame["agent"] = agent
+    if _job_timeout is None and _timeout is not None and _timeout - _BL_JOB_HEADROOM > _BL_ADDON_JOB_TIMEOUT:
+        # A LONG READ ASKS FOR A LONG JOB WAIT (2026-12-11, 1.5.6). 42 calls read for 300-3600 s and sent no jobTimeout,
+        # so a windowed Blender answered "timed out" at its 150 s default while a bake, render or settle ran on (audit
+        # X-24 found the VAT pair). Derived here, for every caller, rather than call by call: the add-on waits the read
+        # less the same 30 s headroom its DEFAULT_JOB_TIMEOUT keeps under MIF_BLENDER_TIMEOUT, so it still answers
+        # first. A call that passes _job_timeout keeps its own. test_blender_request_ids RQ7221.
+        _job_timeout = float(_timeout) - _BL_JOB_HEADROOM
     if _job_timeout is not None:
         # an interactive Blender's main-thread wait for THIS call (the add-on's jobTimeout, default 150 s): a call known
         # to be long sends one under its own read timeout, so the add-on does not answer "timed out" while it works
         frame["jobTimeout"] = float(_job_timeout)
     read_timeout = BLENDER_TIMEOUT if _timeout is None else _timeout
-    rid, rid_key = _bl_request_id_for(op, body)
-    if rid:
-        frame["requestId"] = rid
     _log("bl->", op, body)
     # THE CALLER'S DEADLINE (1.4, FOUND 2026-11-07): the wall-clock second this call stops waiting for its reply. A
     # background Blender serves one request at a time, so a request can sit in its accept backlog behind another
@@ -1463,6 +1740,9 @@ def _blender(op: str, /, _timeout: float = None, _lock_timeout: float = None, _j
         params_json = json.dumps(body)
     except (TypeError, ValueError) as exc:
         return {"ok": False, "error": f"params for Blender op '{op}' are not JSON-serialisable: {exc}"}
+    rid, rid_key = _bl_request_id_for(op, body, params_json)        # keyed on the text just made, not a second dump
+    if rid:
+        frame["requestId"] = rid
 
     def _encode(fr):
         head = json.dumps({k: v for k, v in fr.items() if k != "params"})
@@ -1550,6 +1830,9 @@ def _blender(op: str, /, _timeout: float = None, _lock_timeout: float = None, _j
                     f"Blender transport error on '{op}': {exc}. The connection was dropped; the next "
                     "call reconnects. Check Blender's system console for an addon traceback." + _bl_death_note(op, exc))}
             if not _bl_token_refused(data):
+                # Record the address while the transport lock still pins it (L13007).
+                if isinstance(data, dict) and data.get("ok") is True and (op != "ping" or data.get("pong")):
+                    _BL_ANSWERED[(BLENDER_HOST, BLENDER_PORT)] = time.monotonic()
                 break
             tried.append(BLENDER_TOKEN)
             nxt = next((t for t in _bl_tokens() if t not in tried), None)
@@ -1565,7 +1848,10 @@ def _blender(op: str, /, _timeout: float = None, _lock_timeout: float = None, _j
         _BL_LOCK.release()
 
     if rid_key:
-        _BL_RID_TIMED_OUT.pop(rid_key, None)    # answered (first reply, replay or refusal): the next identical call is new
+        if isinstance(data, dict) and data.get("requestRunning"):
+            _bl_rid_timed_out(rid, rid_key)     # not an answer: the retry it asks for must reuse the id (audit X-5)
+        else:
+            _BL_RID_TIMED_OUT.pop(rid_key, None)    # answered (first reply, replay or refusal): the next identical call is new
     if not isinstance(data, dict):
         return {"ok": False, "error": f"Blender returned a non-object response for '{op}': {data!r:.300}"}
     if _bl_job_timed_out(data):
@@ -1586,6 +1872,7 @@ def _blender(op: str, /, _timeout: float = None, _lock_timeout: float = None, _j
         _BL_TOKEN_NOTE["pending"] = None
     _bl_mode_seen(op, data)            # the open .blend's mode: read once per file (_project_mode_after_call)
     _hs_seen_blender(op, data)         # the version handshake: a ping is read in place, a fresh socket makes it due
+    data = _bl_version_gap(op, data)   # an older add-on's unknown-key refusal names both versions (L12902)
     _gen_license_after(op, body, data)  # the license block: which models this call ran, and their terms
     _note_failed_call("blender", op, body, data)     # mif_report_draft drafts from these
     return data
@@ -1629,18 +1916,18 @@ def _source_of(fn) -> str:
 _OP_PARAM_CONFLICTS = {}
 
 
-def _op_param_names(backend: str, op: str) -> dict:
+def _op_param_names(backend: str, op: str, tool: str = None) -> dict:
     """{tool parameter: backend key} for the tool that wraps `op` - the tool named `op` for Unreal, `bl_<op>` for
-    Blender - read off every call that tool makes to its transport for `op`, merged. A parameter two calls send under
-    different keys maps to neither (_OP_PARAM_CONFLICTS names it). Empty when there is no such tool, or its source
-    cannot be read."""
-    key = (backend, op)
+    Blender, or `tool` when one is named (a bl_ tool whose name is not its op's) - read off every call that tool makes
+    to its transport for `op`, merged. A parameter two calls send under different keys maps to neither
+    (_OP_PARAM_CONFLICTS names it). Empty when there is no such tool, or its source cannot be read."""
+    key = (backend, op) if tool is None else (backend, op, tool)
     if key in _OP_PARAM_NAMES:
         return _OP_PARAM_NAMES[key]
     import ast
     import textwrap
     names = {}
-    tool = ("bl_" + op) if backend == "blender" else op
+    tool = tool or (("bl_" + op) if backend == "blender" else op)
     fn = globals().get(tool) or _UNLOADED.get(tool)
     try:
         node = ast.parse(textwrap.dedent(_source_of(fn))).body[0]
@@ -1764,12 +2051,53 @@ def _hoist_batch_notes(res):
 _BATCH_RESULTS = (None, "", "all", "errors")
 
 
+# THE WORDS A CALLER USES FOR THE TWO MODES (1.5.6, found 2026-12-14 in a builder's run): results='full' was refused and
+# cost a call. A word that plainly means one of them is read as it, and the reply says so (resultsNote); anything else
+# is still refused, naming the nearest mode.
+_BATCH_RESULTS_WORDS = {"full": "all", "every": "all", "everything": "all", "verbose": "all", "complete": "all",
+                        "detailed": "all", "details": "all", "error": "errors", "failed": "errors",
+                        "failures": "errors", "failure": "errors", "errors_only": "errors", "failed_only": "errors"}
+
+
+def _batch_results_read(results):
+    """(the results mode, a note when a word was read as a mode, else None) for batch/bl_batch."""
+    word = results.strip().lower() if isinstance(results, str) else results
+    if isinstance(word, str) and word in _BATCH_RESULTS_WORDS:
+        mode = _BATCH_RESULTS_WORDS[word]
+        return mode, "results %r was read as %r - the modes are 'all' (the default) and 'errors'" % (results, mode)
+    if isinstance(word, str) and word in ("all", "errors"):
+        return word, None
+    return results, None
+
+
+def _with_results_note(reply, note):
+    return dict(reply, resultsNote=note) if note and isinstance(reply, dict) else reply
+
+
 def _batch_results_refusal(results):
     """The refusal for a `results` value batch/bl_batch does not know, or None - given before anything runs."""
     if results in _BATCH_RESULTS:
         return None
-    return {"ok": False, "endpoint": "batch",
-            "error": "results must be 'all' (the default) or 'errors', got %r. NOTHING was run." % (results,)}
+    near = difflib.get_close_matches(str(results).lower(), ["all", "errors"] + list(_BATCH_RESULTS_WORDS), n=1,
+                                     cutoff=0.5)
+    mean = (_BATCH_RESULTS_WORDS.get(near[0], near[0]) if near else None)
+    return {"ok": False, "endpoint": "batch", "didYouMean": mean,
+            "error": "results must be 'all' (the default) or 'errors', got %r.%s NOTHING was run."
+                     % (results, (" Did you mean %r?" % mean) if mean else "")}
+
+
+def _committed_batch_rows(res):
+    """The op rows of a committed dry-run batch ({previewId} of a dryRun), or None for any other reply.
+
+    A DRY-RUN COMMIT NESTS ITS ROWS (FOUND 2026-12-07): the add-on answers {result: {results: [{index, op, result}]},
+    changes: [...]}, the rows one level down and with no `ok` - every op of a commit succeeded, or the commit rolled all
+    of them back. Read only at the top level, results='errors' and the size cut both passed 1500 ops' read-backs through
+    whole, about 140k characters."""
+    if not isinstance(res, dict) or res.get("results") is not None or res.get("committed") is not True:
+        return None
+    body = res.get("result")
+    rows = body.get("results") if isinstance(body, dict) else None
+    return rows if isinstance(rows, list) else None
 
 
 def _errors_only(res):
@@ -1783,9 +2111,30 @@ def _errors_only(res):
                "nothingWritten": bool(res.get("nothingWritten") or res.get("dryRun") or res.get("capped"))}
         if res.get("previewId"):
             row["previewId"] = res.get("previewId")
-        return dict(res, results=[row], resultsOmitted=0,
-                    resultsOmittedNote="results='errors': the batch itself was refused and ran no op; its refusal is "
-                                       "the one row.")
+        # "RAN NO OP" ONLY WHEN THAT IS KNOWN (audit mcp#20, 2026-12-11): a timeout or a lost socket also ends here with
+        # no rows, and there the batch MAY have run - saying it ran nothing invited the same batch again, run twice.
+        if row["nothingWritten"] and not res.get("outcomeUnknown"):
+            note = "results='errors': the batch itself was refused and ran no op; its refusal is the one row."
+        elif res.get("outcomeUnknown"):
+            note = ("results='errors': no per-op results came back and the batch's OUTCOME IS UNKNOWN - it may have run "
+                    "some or all of its ops. Read its requestId's status before sending it again; the error is the one "
+                    "row.")
+        else:
+            note = ("results='errors': no per-op results came back, so which ops ran is not known; the error is the one "
+                    "row.")
+        return dict(res, results=[row], resultsOmitted=0, resultsOmittedNote=note)
+    nested = _committed_batch_rows(res)
+    if nested is not None:
+        kept = [{"index": r.get("index"), "op": r.get("op"), "ok": True} for r in nested if isinstance(r, dict)]
+        out = dict(res, result=dict(res["result"], results=kept), resultsOmitted=len(kept))
+        if isinstance(res.get("changes"), list):
+            out["changes"] = None
+            out["changesOmitted"] = len(res["changes"])
+        out["resultsOmittedNote"] = ("results='errors' on a committed preview: every op succeeded (a failure rolls the "
+                                     "whole commit back), so each is listed without its read-back and the per-change "
+                                     "rows are counted in changesOmitted. Leave results at its default when you need "
+                                     "them.")
+        return out
     if not isinstance(rows, list):
         return res
     kept, omitted = [], 0
@@ -1803,12 +2152,19 @@ def _errors_only(res):
     return out
 
 
+# A committed preview's per-change rows kept when its reply is cut to fit; changesTotal still counts them all.
+_COMMIT_CHANGES_SHOWN = 50
+
+
 def _fit_batch_reply(res):
     """A batch reply (bl_batch's or batch's) that fits a client: repeated notes said once (_hoist_batch_notes), then
     untouched when it is under _BATCH_SHOW_CHARS, else with each succeeded op cut to its scalar fields and the cut
     said, in resultsCut and resultsCutNote."""
     res = _hoist_batch_notes(res)
     rows = res.get("results") if isinstance(res, dict) else None
+    nested = _committed_batch_rows(res)
+    if nested is not None:
+        rows = [dict(r, ok=True) if isinstance(r, dict) else r for r in nested]
     if not isinstance(rows, list):
         return res
     size = len(json.dumps(res, separators=(",", ":"), ensure_ascii=False, default=str))
@@ -1843,7 +2199,14 @@ def _fit_batch_reply(res):
             cut += 1
         else:
             kept.append(row)
-    out = dict(res, results=kept)
+    if nested is not None:
+        out = dict(res, result=dict(res["result"], results=kept))
+        changes = res.get("changes")
+        if isinstance(changes, list) and len(changes) > _COMMIT_CHANGES_SHOWN:
+            out["changes"] = changes[:_COMMIT_CHANGES_SHOWN]
+            out["changesShown"] = _COMMIT_CHANGES_SHOWN
+    else:
+        out = dict(res, results=kept)
     out["resultsCut"] = cut
     out["resultsCutNote"] = ("the full reply was %d characters, more than a client shows (Claude Code refuses a tool "
                              "result over 25,000 tokens), so each op that succeeded keeps only its names, counts and "
@@ -1929,7 +2292,17 @@ _TOOL_SPELLINGS = {
     # ONE ALIAS SET PER CONCEPT (2026-12-04): these tools' own key for a frame range or a file is a word the generic
     # rule treats as alias-only (_BL_SPELLING_GROUPS), so the set's other spellings are mapped to it here.
     "bl_set_frame_range": {"frame_start": "start", "start_frame": "start", "first": "start",
-                          "frame_end": "end", "end_frame": "end", "last": "end"},
+                          "frame_end": "end", "end_frame": "end", "last": "end",
+                          "frameStart": "start", "frameEnd": "end"},
+    # THE ADD-ON'S OWN SECOND SPELLING (FOUND 2026-12-03): bl_describe_op listed sources and newName in acceptedKeys -
+    # the add-on takes them - and the tool refused them. The tool now takes them for its own key, and describe_op's
+    # toolKey names that key (_describe_tool_keys).
+    "bl_join_objects": {"sources": "objects"},
+    "bl_set_material_slots": {"materials": "slots"},
+    "bl_list_group_nodes": {"tree": "group"},
+    # our own test runs: kind (bl_create_primitive's word for what it makes) guessed for a light's type
+    "bl_create_light": {"kind": "type"},
+    "bl_rename_object": {"newName": "to", "new_name": "to"},
     "bl_bake_physics": {"frame_start": "start", "start_frame": "start", "first": "start",
                        "frame_end": "end", "end_frame": "end", "last": "end"},
     "bl_step_simulation": {"frame_start": "start", "start_frame": "start", "first": "start",
@@ -2107,8 +2480,8 @@ def _schema_of(name: str) -> dict:
     if fn is None:
         return {}
     try:
-        from mcp.server.fastmcp.tools.base import Tool as _FastTool
-        return _FastTool.from_function(fn).parameters or {}
+        _FastTool = _sdk.tool_class()
+        return (_FastTool.from_function(fn).parameters or {}) if _FastTool is not None else {}
     except Exception:  # noqa: BLE001 - a row without types is still a row
         return {}
 
@@ -2153,12 +2526,51 @@ def _schema_example(name: str, param: str, prop) -> str:
         return m.group(1)
     if isinstance(prop, dict) and prop.get("default") is not None:
         return json.dumps(prop["default"], default=str)
+    return _type_example(prop)
+
+
+def _type_example(prop) -> str:
+    """An example value built from a parameter's schema type alone."""
     kind = _schema_type(prop).split("|")[0]
     items = _schema_type((prop or {}).get("items") or next((p.get("items") for p in (prop or {}).get("anyOf") or []
                                                             if isinstance(p, dict) and p.get("items")), None) or {})
     return {"string": '"..."', "integer": "1", "number": "0.5", "boolean": "true", "object": '{"...": ...}',
             "array": {"string": '["..."]', "integer": "[1, 2]", "number": "[0.0, 0.0, 0.0]"}.get(items, "[...]")
             }.get(kind, "...")
+
+
+def _nested_schema(schema, path: str):
+    """The JSON schema of the field at path (where.insideOf.meshes, keys[0].dataPath) inside a tool's schema, through
+    $ref, anyOf and array items; None when the path leads nowhere."""
+    defs = (schema or {}).get("$defs") or {}
+
+    def solid(node):
+        for _ in range(8):
+            if not isinstance(node, dict):
+                return None
+            if "$ref" in node:
+                node = defs.get(str(node["$ref"]).rsplit("/", 1)[-1])
+                continue
+            branches = [b for b in node.get("anyOf") or [] if isinstance(b, dict) and b.get("type") != "null"]
+            if branches and "type" not in node:
+                node = branches[0] if len(branches) == 1 else next(
+                    (b for b in branches if "$ref" in b or b.get("properties")), branches[0])
+                continue
+            return node
+        return None
+
+    node = {"properties": (schema or {}).get("properties") or {}}
+    for part in _re.findall(r"[^.\[\]]+", path or ""):
+        node = solid(node)
+        if node is None:
+            return None
+        if part.isdigit():
+            node = node.get("items")
+        else:
+            node = (node.get("properties") or {}).get(part)
+        if node is None:
+            return None
+    return solid(node) or node
 
 
 def _type_refusal_text(name: str, schema, problems) -> str:
@@ -2175,6 +2587,28 @@ def _type_refusal_text(name: str, schema, problems) -> str:
             parts.append(row)
             continue
         took = _schema_type(prop) + (", required" if param in required else "")
+        if msg.startswith(param + ".") or msg.startswith(param + "["):
+            # A FIELD INSIDE THE PARAMETER IS DESCRIBED BY ITS OWN TYPE (FOUND 2026-12-06): where.insideOf.meshes "should
+            # be a valid list" was followed by "- it takes object, e.g. where={...}", the parameter's own type, so a
+            # caller who sent a list for where was then refused "should be a valid dictionary". Each nested clause now
+            # names the field's type and an example of it, then what the parameter itself is.
+            def kind(node):
+                keys = list(((node or {}).get("properties") or {}))
+                return _schema_type(node) + (" {%s%s}" % (", ".join(keys[:12]), ", ..." if len(keys) > 12 else "")
+                                             if keys else "")
+            clauses = []
+            for one in msg.split(" / "):
+                path, _, why = one.partition(": ")
+                sub = _nested_schema(schema, path)
+                if sub is not None:
+                    clauses.append("%s: %s - %s takes %s, e.g. %s" % (path, why, path, kind(sub), _type_example(sub)))
+                    continue
+                parent = path.rpartition(".")[0]
+                up = _nested_schema(schema, parent) if parent else None
+                clauses.append("%s: %s - %s takes only %s" % (path, why, parent, kind(up)) if up is not None else one)
+            parts.append("%s (%s itself is %s, e.g. %s=%s)" % ("; ".join(clauses), param, took, param,
+                                                                 _schema_example(name, param, prop)))
+            continue
         if msg.startswith("Field required"):
             parts.append("%s is missing (%s), e.g. %s=%s" % (param, took, param, _schema_example(name, param, prop)))
         else:
@@ -2234,6 +2668,24 @@ def _wrap_lone_strings(schema, args: dict) -> dict:
 
 
 _TOOL_VERBS = {"bl", "get", "set", "read", "show", "do", "make"}
+# GUESSED NAMES SEEN IN USE, and the tools that do that job (1.5.6, found 2026-12-14 in a builder's run: mif_help on
+# bl_add_node, bl_link_nodes and bl_uv_audit answered bl_add_hook, bl_add_bones and bl_uv_pack among the five, and missed
+# bl_build_node_graph and bl_uv_overlap_report). Each entry leads its guess's answer; a name not registered is skipped.
+_TOOL_GUESSES = {
+    "bl_add_node": ("bl_add_group_node", "bl_build_node_graph"),
+    "bl_add_nodes": ("bl_build_node_graph", "bl_add_group_node"),
+    "bl_link_nodes": ("bl_link_group_nodes", "bl_build_node_graph"),
+    "bl_connect_nodes": ("bl_link_group_nodes", "bl_build_node_graph"),
+    "bl_uv_audit": ("bl_uv_info", "bl_uv_overlap_report"),
+    "bl_uv_check": ("bl_uv_info", "bl_uv_overlap_report"),
+}
+# The words a guess uses where the tool names say another (a guess's word matches a name token through these), and the
+# verbs that say what is done rather than to what - the noun decides the nearest tools when the verb is generic.
+_GUESS_WORDS = {"audit": ("info", "report", "check", "stats", "quality"), "check": ("audit", "report", "info", "quality"),
+                "inspect": ("info", "report"), "nodes": ("node",), "node": ("nodes",), "connect": ("link",),
+                "stats": ("info", "report"), "info": ("stats", "report")}
+_GUESS_VERBS = {"add", "link", "create", "remove", "delete", "list", "apply", "build", "new", "edit", "connect",
+                "insert", "assign", "audit", "check", "inspect", "info", "report"}
 
 
 def _closest_tools(name: str, known) -> list:
@@ -2245,13 +2697,33 @@ def _closest_tools(name: str, known) -> list:
     if not isinstance(name, str) or not name:
         return []
     side = [k for k in known if k.startswith("bl_") == name.startswith("bl_")] or known
-    out = list(difflib.get_close_matches(name, side, n=3, cutoff=0.8))
+    have = set(known)
+    out = [k for k in _TOOL_GUESSES.get(name.lower(), ()) if k in have]
+    out += [k for k in difflib.get_close_matches(name, side, n=3, cutoff=0.8) if k not in out]
+    if not name.startswith("bl_"):
+        # A BLENDER OP NAMED WITHOUT ITS PREFIX: apply_transforms was answered with Unreal tools.
+        # The bl_ tools that name nearly matches lead when they match at least as well as the unprefixed ones.
+        bl_near = difflib.get_close_matches("bl_" + name, [k for k in known if k.startswith("bl_")], n=3, cutoff=0.8)
+
+        def score(k, guess):
+            return difflib.SequenceMatcher(None, guess, k).ratio()
+        if bl_near and (not out or score(bl_near[0], "bl_" + name) >= score(out[0], name)):
+            out = bl_near + [k for k in out if k not in bl_near]
+            side = [k for k in known if k.startswith("bl_")]
     words = [w for w in name.lower().split("_") if w and w not in _TOOL_VERBS]
     if words:
         def rank(k):          # a tool that leads with the guess's word, then the shorter name
             toks = [t for t in k.split("_") if t not in _TOOL_VERBS]
             return (toks.index(words[0]) if words[0] in toks else 99, len(k))
+
+        def has(word, toks):  # the word itself, or what the tool names call it (_GUESS_WORDS)
+            return word in toks or any(w in toks for w in _GUESS_WORDS.get(word, ()))
         out += sorted((k for k in side if set(words) <= set(k.split("_")) and k not in out), key=rank)
+        out += sorted((k for k in side if all(has(w, k.split("_")) for w in words) and k not in out), key=rank)
+        # THE NOUN BEFORE THE VERB: bl_add_node's nearest tools are the node tools, not every bl_add_ tool
+        nouns = [w for w in words if w not in _GUESS_VERBS]
+        if nouns and nouns != words:
+            out += sorted((k for k in side if all(has(w, k.split("_")) for w in nouns) and k not in out), key=rank)
         out += sorted((k for k in side if words[0] in k.split("_") and k not in out), key=rank)
     return out[:5]
 
@@ -2345,8 +2817,11 @@ def _unknown_params_refusal(name: str, unknown, params, required=None, given=Non
     params = sorted(params)
     given = set(given or ())
     missing = [r for r in (required or ()) if r in params and r not in given]
+    primitive_material = name == "bl_create_primitive" and "material" in unknown
     ask = {}
     for k in unknown:
+        if primitive_material and k == "material":
+            continue  # A separate operation, even when the missing-key fallback would suggest kind.
         meant = [m for m in _MEANING_WORDS.get(k if isinstance(k, str) else "", ()) if m in params]
         if not meant and isinstance(k, str) and k.lower() != k:
             meant = [m for m in _MEANING_WORDS.get(k.lower(), ()) if m in params]
@@ -2358,6 +2833,11 @@ def _unknown_params_refusal(name: str, unknown, params, required=None, given=Non
     error = "%s received unknown parameter(s): %s." % (name, ", ".join(unknown))
     if ask:
         error += " Did you mean: %s?" % "; ".join("%s -> %s" % (k, " or ".join(v)) for k, v in ask.items())
+    if name == "bl_file_info" and any(k in unknown for k in ("path", "filepath", "file_path", "file")):
+        error += " bl_file_info reads only the open .blend file."
+    if primitive_material:
+        error += (" Create the primitive without material, then call bl_set_material_slots"
+                  " with object set to the returned name and slots=[material_name].")
     error += " Accepted parameters: %s" % (", ".join(params) or "(none)")
     return error, ask
 
@@ -2430,6 +2910,7 @@ def _preview_commit_refusal(preview_id, **request):
                      "previewed - to change it, preview again with dry_run=True. Nothing was sent." % ", ".join(given)}
 
 
+@_closed
 class _TimeRemap(TypedDict, total=False):
     """bl_set_frame_range time_remap: Blender's Time Stretching pair, whole frames 1-900 each."""
     old: int
@@ -2490,8 +2971,8 @@ def _handshake_version():
 
 # Private SDK state, read defensively like _SlimFastMCP.__init__: the offline suites import this module with mcp
 # stubbed, where there is no low-level server, and a missing attribute must cost the handshake version, not the import.
-if _handshake_version() and getattr(mcp, "_mcp_server", None) is not None:
-    mcp._mcp_server.version = _handshake_version()
+if _handshake_version() and (getattr(mcp, "_mcp_server", None) or getattr(mcp, "_lowlevel_server", None)) is not None:
+    _sdk.lowlevel(mcp).version = _handshake_version()
 
 _FIND_STOP = {"a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "with", "from", "into", "by", "at",
               "my", "some", "this", "that", "tool", "tools"}
@@ -2507,6 +2988,32 @@ _FIND_SYNONYMS = {
 }
 
 
+# ONE WORD, TWO SPELLINGS (audit D-11, 2026-12-10): find_tools("modeling") returned 0 - the corpus says modelling,
+# model and modeller - and color/colour, meter/metre, center/centre split the tools the same way, so a search in the
+# other spelling found half or none. Each word is also searched in its other spelling; the modelling pair also as
+# "model", the word the tools' names use.
+_FIND_SPELLINGS = {}
+for _us, _uk in (("modeling", "modelling"), ("modeler", "modeller"), ("color", "colour"), ("meter", "metre"),
+                 ("center", "centre"), ("gray", "grey"), ("behavior", "behaviour"), ("normalize", "normalise"),
+                 ("optimize", "optimise"), ("organize", "organise"), ("analyze", "analyse"), ("liter", "litre"),
+                 ("fiber", "fibre"), ("aluminum", "aluminium"), ("favorite", "favourite"), ("visualize", "visualise"),
+                 ("randomize", "randomise"), ("symmetrize", "symmetrise"), ("catalog", "catalogue")):
+    _FIND_SPELLINGS.setdefault(_us, []).append(_uk)
+    _FIND_SPELLINGS.setdefault(_uk, []).append(_us)
+for _w in ("modeling", "modelling"):
+    _FIND_SPELLINGS[_w].append("model")
+
+
+def _find_spellings(text):
+    """text in each other spelling _FIND_SPELLINGS knows, word by word - [] when it has none."""
+    out = []
+    low = (text or "").lower()
+    for word, twins in _FIND_SPELLINGS.items():
+        if _re.search(r"\b%s" % word, low):
+            out += [_re.sub(r"\b%s" % word, t, low) for t in twins]
+    return [o for o in dict.fromkeys(out) if o != low]
+
+
 # QUESTIONS WHOSE WORDS ARE NOT IN THE ANSWERING TOOL'S NAME OR DESCRIPTION, found 2026-10-11: an agent driving a game
 # in Play-in-Editor asked for "bone world positions" and "a screenshot of what the player sees", got nothing it
 # recognised, and fell back to run_python - read_component_pose and capture_viewport{world:"pie"} answer both. A row
@@ -2515,7 +3022,16 @@ _FIND_SYNONYMS = {
 # their stems (_find_forms).
 _ROAD_TOOLS = ("bl_build_road", "bl_road_report", "sweep_section_along_spline", "solve_spline_junctions",
                "lay_lane_graph", "audit_road_network")
+_DETAIL_TOOLS = ("bl_bevel_edges", "bl_inset_faces", "bl_extrude_mesh", "bl_object_array", "bl_spin_mesh")
 _FIND_INTENTS = (
+    # A CREATURE'S BODY IS ONE sdf_union (FOUND 2026-12-08 from a user's session): told "typed calls only", an agent built
+    # three creatures from tapered curve tubes (16 loose pieces), remeshed them into lumpy bodies with gaps at the joints
+    # and said MifBlender could not do it - find_tools('creature body') answered nothing, and nothing led it to the op
+    # that fuses limbs into a body. A humanoid on a skeleton is build_body.
+    ((), ("creature", "monster", "beast", "animal", "critter"), False, ("bl_sdf_union", "bl_build_body")),
+    ((), ("limb",), False, ("bl_sdf_union", "bl_build_body")),
+    (("organic",), ("body", "shape", "form", "limb", "trunk", "blob", "torso"), False, ("bl_sdf_union",)),
+    (("body",), ("humanoid", "human", "person"), False, ("bl_build_body", "bl_sdf_union")),
     # A BLUEPRINT GRAPH IS BUILT IN ONE batch (2026-12-03, a benchmark run): "blueprint function graph node" listed twelve
     # graph tools and not batch, and the run then made 24 single calls (create_function, add_variable_get, four
     # add_function_call, nine connect_pins...) where one batch with refs does the graph and its compile.
@@ -2543,6 +3059,21 @@ _FIND_INTENTS = (
     # A MATERIAL'S GLOW IS A KEY, NOT A TOOL (FOUND 2026-11-09): "emission" found no material tool, since the keys sit in
     # bl_set_material_properties' parameters as emissive and emissive_strength (_FIND_KEYS names them on the row)
     ((), ("emission", "emissive", "glow", "emit", "emitting"), False, ("bl_set_material_properties",)),
+    # EDGE WEAR IS A BAKE (1.5.6, spec L13586; FOUND 2026-12-08: "edge wear" and "worn metal" found only
+    # bl_add_procedural_texture, whose noise reads as speckle on metal)
+    (("edge",), ("wear", "worn", "weathered", "chipped", "scratched"), False, ("bl_bake_worn_metal",)),
+    (("metal",), ("worn", "wear", "weathered", "rust", "rusty", "chipped", "scratched", "aged"), False,
+     ("bl_bake_worn_metal",)),
+    # CHIPPED PAINT IS THE SAME BAKE (1.5.6, found 2026-12-14: "worn paint" found only bl_add_procedural_texture, and a
+    # builder that was never told the tool's name built its wear by hand)
+    (("paint",), ("worn", "wear", "weathered", "chipped", "chip", "chips", "scratched", "aged", "peeling", "flaking"),
+     False, ("bl_bake_worn_metal",)),
+    ((), ("chipped", "chipping", "weathering"), False, ("bl_bake_worn_metal",)),
+    # PANEL LINES ARE ONE CALL (1.5.6): grooves, swages and fins round a part are bl_hard_surface_detail; a builder cut
+    # them into raw mesh data instead (found 2026-12-14)
+    ((), ("groove", "grooves", "swage", "swages", "grooved"), False, ("bl_hard_surface_detail",)),
+    (("panel",), ("line", "lines", "seam", "seams", "cut", "cuts", "detail"), False, ("bl_hard_surface_detail",)),
+    (("hard",), ("surface",), False, ("bl_hard_surface_detail",)),
     # A BUNDLE OF CABLES IS A TUBE WITH STRANDS (FOUND 2026-11-09: find_tools('braid') found nothing)
     ((), ("braid", "bundle", "strand", "cables", "wires", "rope"), False, ("bl_build_tube",)),
     (("sleeve",), ("cable", "wire", "tube", "hose", "braid"), False, ("bl_build_tube",)),   # a cable sleeve, not a garment's
@@ -2553,6 +3084,18 @@ _FIND_INTENTS = (
     # A ROAD IS ASKED FOR IN A ROAD'S WORDS (FOUND 2026-11-27): "driveway", "street" and "parking lot" found nothing and
     # "path" 252 tools without the road builder in the first 8. Track and path are a road only beside a word of driving
     # (a sequencer's track and a file's path are not); the Unreal spline road tools follow the Blender ones.
+    # SECONDARY DETAIL IS ASKED FOR BY WHAT IT IS (2026-12-11, FOUND 2026-12-08): cold builds ended on flat boxes and
+    # bare cans while plain-Python builds added ribs, flanges, bolts and fluting, and find_tools("bolt"), ("greeble"),
+    # ("knurl"), ("flute"), ("coil") and ("secondary detail") returned nothing. Plain "detail" is not a row: a level of
+    # detail is an LOD, a panel is a widget, a seam is a UV seam. bl_build_rib is not here: it grows a garment's cuff
+    # or hem band off an open loop. mesh_quality game_ready's blockOut names the same tools per part.
+    ((), ("bolt", "bolts", "rivet", "flute", "fluted", "fluting", "knurl", "knurled", "ribbed"), False,
+     ("bl_object_array",)),
+    ((), ("coil", "flange"), False, ("bl_spin_mesh",)),
+    ((), ("greeble",), False, ("bl_inset_faces", "bl_extrude_mesh")),
+    ((), ("bolt", "bolts", "rivet", "greeble", "knurl", "knurled", "flute", "fluted", "fluting", "flange", "ribbed",
+          "coil", "chamfer"), False, _DETAIL_TOOLS),
+    (("secondary",), ("detail", "details", "detailing"), False, _DETAIL_TOOLS),
     ((), ("road", "street", "driveway", "lane", "parking", "apron", "roadway", "highway", "carpark"), False, _ROAD_TOOLS),
     (("track",), ("race", "racing", "circuit", "car", "kart", "drive", "driving", "rally"), False, _ROAD_TOOLS),
     (("path",), ("car", "drive", "driving", "vehicle", "traffic", "race", "racing", "parking", "dirt", "gravel"), False,
@@ -2576,6 +3119,13 @@ _FIND_KEYS = (
     (("braid", "bundle", "sleeve", "strand", "cables", "wires", "rope"), "bl_build_tube",
      "strands (a count, or [{radius, offset, angle}]) with twist (turns per metre) lays the cables round one path as one "
      "object; smooth_path=True curves it through the points; ends FLAT, ROUND or OPEN"),
+    (("bolt", "bolts", "rivet"), "bl_object_array",
+     "a ring of bolts: model one bolt, then pattern='CIRCLE' with count, radius and axis round the part"),
+    (("coil", "flange"), "bl_spin_mesh", "spin a rim's edges for a flange; advance turns the spin into a screw: a coil"),
+    (("flute", "fluted", "fluting", "ribbed", "knurl", "knurled"), "bl_object_array",
+     "one groove or rib, then pattern='CIRCLE' round a grip or a barrel (count, radius, axis)"),
+    (("greeble",), "bl_inset_faces",
+     "inset faces (thickness, depth), then bl_extrude_mesh them in or out: panel lines, seams, raised plates"),
 )
 _FIND_INTENT_GAME = ("player", "game", "pie", "play")   # what "needs the game" means: the game, not the editor
 
@@ -2598,7 +3148,7 @@ def _find_intent_tools(words):
 def _find_forms(word):
     """A query word, its plain-English stems ("edges" -> "edge", "bodies" -> "body") and the tools' own verbs for it."""
     out = set()
-    for w in (word,) + _FIND_SYNONYMS.get(word, ()):
+    for w in (word,) + _FIND_SYNONYMS.get(word, ()) + tuple(_FIND_SPELLINGS.get(word, ())):
         out.add(w)
         for suffix, repl in (("ies", "y"), ("es", ""), ("s", ""), ("ing", ""), ("ed", "")):
             if w.endswith(suffix) and len(w) - len(suffix) >= 3:
@@ -2619,6 +3169,12 @@ def _find_rank(q, words, name, desc):
         return (0,)
     if q in d:
         return (1,)
+    # the query in its other spelling (_FIND_SPELLINGS), just after its own, as whole words ("model" not viewmodel)
+    twins = [_re.compile(r"(?<![a-z])%s(?![a-z])" % _re.escape(t)) for t in _find_spellings(q)]
+    if any(t.search(n.replace("_", " ")) for t in twins):
+        return (0, 1)
+    if any(t.search(d) for t in twins):
+        return (1, 1)
     if len(words) < 2:
         return None
     in_name = 0
@@ -2628,7 +3184,11 @@ def _find_rank(q, words, name, desc):
             in_name += 1
         elif not any(f in d for f in forms):
             return None
-    return (2, -in_name)
+    # THE QUERY'S VERB IN THE NAME BREAKS A TIE (FOUND 2026-12-04 rewiring a material): "remove node from group" had
+    # bl_add_group_node, bl_link_group_nodes and bl_list_node_groups - two words in the name each - ahead of
+    # bl_remove_node, which has the verb asked for. The first word that is not the bl prefix is the verb.
+    verb = next((w for w in words if w != "bl"), None)
+    return (2, -in_name, 0 if verb and any(f in n for f in _find_forms(verb)) else 1)
 
 
 def _find_partial(words, name, desc):
@@ -2861,20 +3421,77 @@ def _port_accepts(host, port, timeout=0.3):
         s.close()
 
 
+_BL_ANSWERED = {}  # (host, port) -> monotonic time of the last successful Blender call
+
+
+def _bl_recent_answer(now):
+    last = _BL_ANSWERED.get((BLENDER_HOST, BLENDER_PORT))
+    return last is not None and now - last < 60.0
+
+
+def _availability_cached(now):
+    state = _AVAIL_STATE["now"]
+    if state is None or now - _AVAIL_STATE["at"] >= _AVAIL_TTL:
+        return False
+    bl = state["blender"]
+    if bl["at"] != "%s:%s" % (BLENDER_HOST, BLENDER_PORT):
+        return False
+    # A fresh reply supersedes a cached failure. A cached fallback must
+    # expire with the reply, even if discovery ran a second before expiry.
+    if not bl["connected"]:
+        return not _bl_recent_answer(now)
+    return not bl.get("recent") or _bl_recent_answer(now)
+
+
+def _blender_probe_state():
+    """{"connected", "at", ...} for Blender, as find_tools reports it: busy counts as up (see below). The free
+    MifBlender server's own _backends_now (blender_mcp_prune OVERRIDES) calls this too, so both answer alike."""
+    bl = {"connected": False, "at": "%s:%s" % (BLENDER_HOST, BLENDER_PORT)}
+    # BLENDER BUSY IS BLENDER UP (FOUND 2026-12-10 on 1.5.4): two find_tools calls said "not answering" and marked every
+    # bl_ tool unavailable while Blender owned the port and answered the calls just before and after. A ping that
+    # arrives while an op runs is answered by the add-on's sentry thread - {ok, busy, busyWith}, no pong - or not sent
+    # at all because this server's own transport is held by that op; both mean Blender is alive, and an agent reads
+    # "unavailable" as a reason to stop. A dropped connection (the next call reconnects) is asked once more, and a
+    # port that did not accept within 0.3 s gets one longer try, before Blender is called down.
+    if _port_accepts(BLENDER_HOST, BLENDER_PORT) or _port_accepts(BLENDER_HOST, BLENDER_PORT, timeout=1.5):
+        res = None
+        for _ in range(2):
+            res = _blender("ping", _timeout=BLENDER_PROBE_TIMEOUT, _lock_timeout=BLENDER_PROBE_TIMEOUT)
+            if not isinstance(res, dict) or res.get("pong") or res.get("busy") or res.get("outcomeUnknown") \
+                    or str(res.get("error") or "").startswith("did not send 'ping'"):
+                break
+        busy = isinstance(res, dict) and not res.get("pong") and (
+            (res.get("ok") is not False and res.get("busy")) or res.get("outcomeUnknown")
+            or str(res.get("error") or "").startswith("did not send 'ping'"))
+        if busy:
+            # alive and working: its tools are available, and the line says what it is doing
+            other = res.get("busyWith") or (_BL_INFLIGHT[0] if _BL_INFLIGHT else None)
+            bl.update(connected=True, busy=True, busyWith=other,
+                      blenderVersion=(_AVAIL_STATE.get("now") or {}).get("blender", {}).get("blenderVersion"))
+        elif isinstance(res, dict) and res.get("pong"):
+            # ping answers blenderVersion as a LIST ([5, 2, 1]) and blenderVersionString as text; every reader here wants
+            # text. The list read as "[5, 2, 1]" in find_tools' `now` line and matched no version in mif_roadmap, so a bl_*
+            # step was never grounded by the running Blender (test_blender_roadmap_gates RG130).
+            ver = res.get("blenderVersionString") or res.get("blenderVersion")
+            bl.update(connected=True, blenderVersion=".".join(str(v) for v in ver) if isinstance(ver, list) else ver)
+        else:
+            bl["note"] = "something listens there and did not answer a ping twice: %s" % (
+                str((res or {}).get("error") if isinstance(res, dict) else res)[:120])
+    if not bl["connected"] and _bl_recent_answer(time.monotonic()):
+        bl.update(connected=True, recent=True)
+    return bl
+
+
 def _backends_now():
     """{"unreal": {...}, "blender": {...}}: Unreal is never connected here; Blender's answer is reused for _AVAIL_TTL
     seconds, and a port nothing listens on is not pinged."""
     now = time.monotonic()
-    if _AVAIL_STATE["now"] is not None and now - _AVAIL_STATE["at"] < _AVAIL_TTL:
+    if _availability_cached(now):
         return _AVAIL_STATE["now"]
     ue = {"connected": False, "at": "not part of MifBlender"}
-    bl = {"connected": False, "at": "%s:%s" % (BLENDER_HOST, BLENDER_PORT)}
-    if _port_accepts(BLENDER_HOST, BLENDER_PORT):
-        res = _blender("ping", _timeout=BLENDER_PROBE_TIMEOUT, _lock_timeout=BLENDER_PROBE_TIMEOUT)
-        if isinstance(res, dict) and res.get("pong"):
-            bl.update(connected=True, blenderVersion=res.get("blenderVersion"))
+    bl = _blender_probe_state()       # server.py's own probe: a busy Blender is up (found 2026-12-10 on this server)
     state = {"unreal": ue, "blender": bl}
-    _AVAIL_STATE.update(at=now, now=state)
+    _AVAIL_STATE.update(at=now if bl["connected"] else now - _AVAIL_TTL + 2.0, now=state)
     return state
 
 
@@ -2918,9 +3535,14 @@ def _backends_line(state):
     out = {"unreal": ("connected, UE %s%s" % (ue.get("engineVersion") or "?",
                                               ", %s" % ue["project"] if ue.get("project") else ""))
            if ue.get("connected") else "not answering at %s" % ue["at"],
-           "blender": ("connected, Blender %s" % (bl.get("blenderVersion") or "?")) if bl.get("connected")
-           else "not answering at %s" % bl["at"]}
+           "blender": ("connected, Blender %s%s" % (bl.get("blenderVersion") or "?",
+                                                    ", busy running %s" % bl["busyWith"] if bl.get("busyWith")
+                                                    else ", busy" if bl.get("busy") else ""))
+           if bl.get("connected") else "not answering at %s%s" % (bl["at"], " (%s)" % bl["note"]
+                                                                   if bl.get("note") else "")}
     hs = _HS.get("unreal") or {}
+    if bl.get("recent"):
+        out["blender"] = "recent reply at %s (within 60 s), current probe failed" % bl["at"]
     if ue.get("connected") and hs.get("verdict"):
         out["unrealPlugin"] = "%s older (version handshake): %d endpoint(s) this server calls are missing there" % (
             "the plugin is" if hs["verdict"] == "plugin" else "this server is" if hs["verdict"] == "server"
@@ -2938,7 +3560,7 @@ def find_tools(keyword: str = "", limit: int = 15, query: str = "") -> dict:
     # agents calling find_tools(query=...) by the deferred-tool habit. Unlike the refused `backend` parameter,
     # this one fixes a name clients really send. keyword wins when both are given; neither is refused by name.
     keyword = keyword or query
-    index = _find_pack_index(keyword)
+    index = _find_pack_index(keyword, limit)
     if index is not None:
         return index
     out = _find_tools(keyword, limit, True)
@@ -2986,9 +3608,55 @@ def _find_present_tools():
     return present, registered
 
 
-def _find_pack_index(keyword):
+def _find_call_shape(tool):
+    """Parameter names and required subset, without registering or building models for held-back tools."""
+    schema = getattr(tool, "parameters", None)
+    if isinstance(schema, dict):
+        return list(schema.get("properties") or {}), list(schema.get("required") or [])
+    import inspect
+    try:
+        params = inspect.signature(tool).parameters
+    except (TypeError, ValueError):
+        return [], []
+    names = [k for k, p in params.items() if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]
+    return names, [k for k in names if params[k].default is inspect.Parameter.empty]
+
+
+def _find_all_page(offset, limit):
+    """Every tool, a page at a time (spec L13547): find_tools('*@<offset>', limit). Sorted by name, so a page is the
+    same on every call; rows give name, summary, pack, loaded and required. total is the whole count, and next is the keyword for
+    the following page (none on the last). THE CURSOR IS IN THE KEYWORD, like pack:<id> and backend:, because
+    find_tools is always loaded: an offset parameter would cost every client on every request."""
+    present, registered = _find_present_tools()
+    names = sorted(present)
+    limit = max(1, min(int(limit or 15), 200))
+    if offset > len(names):
+        return {"error": "offset %d is past the end: there are %d tools - find_tools('*@0') starts again"
+                % (offset, len(names))}
+    try:
+        loaded = {t.name: t for t in mcp._tool_manager.list_tools()}
+    except Exception:  # noqa: BLE001 - a row without its summary is still a row
+        loaded = {}
+    rows = []
+    for name in names[offset:offset + limit]:
+        tool = loaded.get(name)
+        desc = tool.description if tool else getattr(_UNLOADED.get(name), "__doc__", "")
+        _, required = _find_call_shape(tool or _UNLOADED.get(name))
+        rows.append({"name": name, "summary": _find_summary(name, desc or ""), "pack": _tool_pack(name),
+                     "loaded": name in registered, "required": required})
+    end = offset + len(rows)
+    out = {"ok": True, "total": len(names), "offset": offset, "count": len(rows), "results": rows}
+    if end < len(names):
+        out["next"] = "*@%d" % end
+    return out
+
+
+def _find_pack_index(keyword, limit=15):
     """find_tools' answer for a listing request, or None when keyword is an ordinary search."""
     q = (keyword or "").strip().lower()
+    page = _re.fullmatch(r"\*@(\d+)", q)
+    if page:
+        return _find_all_page(int(page.group(1)), limit)
     one_pack = _re.fullmatch(r"pack:(\S*)", q)
     word = q if (q in _FIND_INDEX_WORDS or (q in _FIND_BACKENDS and q != "any")) else None
     if word is None and not one_pack:
@@ -3024,8 +3692,9 @@ def _find_pack_index(keyword):
     if not listed:
         return None   # a backend this server has no pack for: an ordinary search answers it
     out = {"ok": True, "tools": len(seen) if code else len(present), "packs": "; ".join(listed),
-           "next": "find_tools('<words>') to search, or find_tools('pack:<id>') for one pack's tool names; "
-                   "mif_call calls any tool by name, loaded or not"}
+           "next": "find_tools('<words>') to search, find_tools('pack:<id>') for one pack's tool names, or "
+                   "find_tools('*@0', limit=50) to page through every tool; mif_call calls any tool by name, loaded "
+                   "or not"}
     if not code and present - seen:
         out["notInAPack"] = len(present - seen)
     if code:
@@ -3088,18 +3757,40 @@ def _held_prefix_word(q, of):
 # while the one editor running was Unity's - 10 to 13 searches a Unity task. When a Unity editor is registered live and
 # neither Unreal nor Blender answers, a search that names no backend covers Unity's tools as well as the neutral ones.
 # Only find_tools itself asks (probe): a ranking-only caller still asks no backend anything.
-def _only_unity_live():
+_FIND_REFRESH = threading.Lock()
+
+
+def _find_state():
+    """Use the shared availability cache. Never join a network probe from discovery."""
+    now = time.monotonic()
+    if _availability_cached(now):
+        return _AVAIL_STATE["now"]
+
+    def refresh():
+        try:
+            _backends_now()
+        finally:
+            _FIND_REFRESH.release()
+
+    if _FIND_REFRESH.acquire(False):
+        threading.Thread(target=refresh, daemon=True).start()
+    if _availability_cached(time.monotonic()):
+        return _AVAIL_STATE["now"]
+    bl = {"at": "%s:%s" % (BLENDER_HOST, BLENDER_PORT), "connected": None}
+    if _bl_recent_answer(now):
+        bl.update(connected=True, recent=True)
+    return {"blender": bl, "unreal": {"at": BASE, "connected": None}, "pending": True}
+
+
+def _unity_registered():
     try:
-        import unity_backend    # beside this file; a server without it has no Unity session to find
-        if not unity_backend.list_instances():
-            return False
-    except Exception:  # noqa: BLE001 - a registry that cannot be read is not a live editor
+        import unity_backend
+        return bool(unity_backend.list_instances())
+    except Exception:  # noqa: BLE001 - a missing backend has no live registry
         return False
-    now = _backends_now()
-    return not (now["unreal"].get("connected") or now["blender"].get("connected"))
 
 
-def _find_backend_scope(q, probe=False):
+def _find_backend_scope(q, probe=False, state=None):
     """(the query with any backend words taken out, a predicate over tool names or None, a refusal or None). Before any of this, a server with no Unity pack answers exactly as it always did."""
     packs = _packs() or {}
     of = {}
@@ -3123,7 +3814,8 @@ def _find_backend_scope(q, probe=False):
         q2, want = _held_prefix_word(q, of)
         q = q2 or q
     elif _UNITY_SESSION["only"] or (probe and not _UNITY_SESSION["on"] and any(b == "unity" for b in of.values())
-                                    and _only_unity_live()):
+                                    and state and not state.get("pending") and _unity_registered()
+                                    and not any(state[b]["connected"] for b in ("blender", "unreal"))):
         want = "unity"
     else:
         want = "any" if _UNITY_SESSION["on"] else None
@@ -3146,7 +3838,16 @@ def _find_tools(keyword, limit=15, probe=False):
     q = (keyword or "").strip().lower()
     if not q:
         return {"ok": False, "error": "keyword is required - a substring to search tool names/descriptions for."}
-    q, in_scope, refused = _find_backend_scope(q, probe and _SERVING)
+    probe = probe and _SERVING
+    state = _find_state() if probe else None
+    # Recognize names before scope handling can strip a held backend's prefix.
+    names = list(dict.fromkeys(part.strip() for part in q.split(",")))
+    exact = ({name: i for i, name in enumerate(names)}
+             if all(names) and set(names) <= _find_present_tools()[0] else {})
+    if exact:
+        in_scope, refused = exact.__contains__, None
+    else:
+        q, in_scope, refused = _find_backend_scope(q, probe, state)
     if refused:
         return refused
     if not q:
@@ -3162,11 +3863,19 @@ def _find_tools(keyword, limit=15, probe=False):
     # counted); and when nothing does, the answer says how many tools each word finds alone.
     words = [w for w in _re.split(r"[\s_\-/,.;:]+", q) if w and w not in _FIND_STOP]
     pinned = _find_intent_tools(words)
+    # A TOOL NAME THAT IS NO TOOL (1.5.6, found 2026-12-14): find_tools('bl_add_node') ranked Unreal graph tools beside
+    # the node tools; it now leads with the tools mif_help and mif_call name for that guess, and says so (didYouMean).
+    did_you_mean = None
+    if not exact and _re.fullmatch(r"[a-z][a-z0-9]*(_[a-z0-9]+)+", (keyword or "").strip().lower()):
+        did_you_mean = _closest_tools((keyword or "").strip().lower(), _find_present_tools()[0]) or None
+        pinned = (did_you_mean or []) + [t for t in pinned if t not in (did_you_mean or [])]
 
     # A TOOL'S OWN NAME, typed as words ("audit road network"), still comes before what a word pins
     q_name = "_".join(words) if len(words) > 1 else None
 
     def _rank(name, desc):
+        if exact:
+            return (exact[name],)
         if q_name and q_name in name.lower():
             return (-2,)
         return (-1, pinned.index(name)) if name in pinned else _find_rank(q, words, name, desc)
@@ -3179,25 +3888,15 @@ def _find_tools(keyword, limit=15, probe=False):
             continue   # the search tool itself is never the point; a gen tool is not offered while generation is off
         if in_scope and not in_scope(t.name):
             continue
-        candidates.append((name, desc, t, False, None))
+        candidates.append((name, desc, False, None))
         rank = _rank(name, desc)
         if rank is None:
             continue
-        try:
-            params = list((t.parameters or {}).get("properties", {}).keys())
-        except Exception:
-            params = []
-        row = {
-            "name": name,
-            "summary": _find_summary(name, desc),
-            "params": params,
-        }
-        ranked.append((rank, row))
+        ranked.append((rank, {"name": name, "summary": _find_summary(name, desc)}))
 
     # HELD-BACK TOOLS ARE STILL FOUND. With MIF_TOOL_PACKS limiting what is loaded, a tool that is not
     # registered would otherwise be invisible here - an agent searching "material" in a world-only
-    # session would conclude no such tool exists. They come back with loaded:false and the pack that
-    # carries them, so the next step is mif_enable_pack rather than a wrong conclusion.
+    # session would conclude no such tool exists. They come back with loaded:false and their pack.
     pack_of = {}
     for pid, p in (_packs() or {}).items():
         if pid != "__error__":
@@ -3209,15 +3908,12 @@ def _find_tools(keyword, limit=15, probe=False):
         if in_scope and not in_scope(name):
             continue
         desc = getattr(fn, "__doc__", "") or ""
-        candidates.append((name, desc, fn, True, pack_of.get(name)))
+        candidates.append((name, desc, True, pack_of.get(name)))
         rank = _rank(name, desc)
         if rank is None:
             continue
-        code = getattr(fn, "__code__", None)
-        row = {"name": name, "summary": _find_summary(name, desc),
-               "params": list(code.co_varnames[:code.co_argcount]) if code else [],
-               "loaded": False, "pack": pack_of.get(name)}
-        ranked.append((rank, row))
+        ranked.append((rank, {"name": name, "summary": _find_summary(name, desc),
+                              "loaded": False, "pack": pack_of.get(name)}))
 
     # TIES GO TO THE NAMES THAT CARRY THE WORDS. "blender mesh" is in the description of 77 tools, all rank (1,), and
     # they came back alphabetically from bl_add_cloth (benchmark round ten: every A3 run asked it at limit 40); within a
@@ -3234,29 +3930,33 @@ def _find_tools(keyword, limit=15, probe=False):
     partial = False
     # A PINNED TOOL (_FIND_INTENTS) IS NOT A MATCH OF EVERY WORD: the partial fallback still runs after it.
     pinned_kept = [kr for kr in kept if kr[0][0] == -1]
-    if len(pinned_kept) == len(kept) and len(words) > 1:
+    if not exact and len(pinned_kept) == len(kept) and len(words) > 1:
         uniq = list(dict.fromkeys(words))
         scored = []
-        for name, desc, obj, is_held, pack in candidates:
+        for name, desc, is_held, pack in candidates:
             key = _find_partial(uniq, name, desc)
             if key is None or name in pinned:
                 continue
+            row = {"name": name, "summary": _find_summary(name, desc), "matched": -key[0]}
             if is_held:
-                code = getattr(obj, "__code__", None)
-                row = {"name": name, "summary": _find_summary(name, desc),
-                       "params": list(code.co_varnames[:code.co_argcount]) if code else [],
-                       "loaded": False, "pack": pack}
-            else:
-                try:
-                    params = list((obj.parameters or {}).get("properties", {}).keys())
-                except Exception:
-                    params = []
-                row = {"name": name, "summary": _find_summary(name, desc), "params": params}
-            row["matched"] = -key[0]
+                row.update(loaded=False, pack=pack)
             scored.append((key, row))
         scored = sorted(scored, key=lambda kr: (kr[0], kr[1]["name"]))
         partial = bool(scored)
         kept = pinned_kept + scored
+    if probe and not exact:
+        # Stable partition before truncation. Keep offline tools and either-backend tools usable.
+        unity = _unity_registered() if any(row["name"].startswith("uy_") for _, row in kept) else False
+
+        def offline(hit):
+            name = hit[1]["name"]
+            if name.startswith("uy_"):
+                return not unity
+            needs = _tool_needs(name, hit[1].get("summary", ""))[0]
+            down = [state[b]["connected"] is False for b in needs]
+            return all(down) if name in _TOOL_NEEDS_EITHER else any(down)
+
+        kept.sort(key=offline)
     results = [row for _, row in kept][:max(1, limit)]
     forms = set()
     for w in words:
@@ -3265,22 +3965,27 @@ def _find_tools(keyword, limit=15, probe=False):
         for some, tool_name, use in _FIND_KEYS:
             if row["name"] == tool_name and row["name"] in pinned and any(w in forms for w in some):
                 row["use"] = use
-    # PAST THE FIRST _FIND_FULL_ROWS A ROW IS ITS NAME. A broad search at limit 40 was 14,737 characters, every row a
-    # summary and its parameters, and it stayed in context for the rest of the run: Benchmark round ten's Python-off
-    # arm asked limit 30 or more in most runs, and those answers were replayed as 1.5 million tokens over A3, A5, A8 and
-    # X1. The best-ranked rows keep everything; the rest are names to pick from,
-    # with what a held-back one needs (loaded, pack) - mif_help('<tool>') or a narrower search gives the rest.
-    for row in results[_FIND_FULL_ROWS:]:
-        for key in ("summary", "params"):
-            row.pop(key, None)
-    # WHAT EACH FULL ROW NEEDS, AND WHETHER IT CAN RUN NOW (_backends_now above): `needs` names the backends, and a row
-    # that cannot run here says why in `unavailable`. Names-only rows stay names.
-    probe = probe and _SERVING
-    state = _backends_now() if probe else None
-    descs = {t.name: t.description or "" for t in tools}
+    # Only inspect the hits that survived ranking. Beyond the first 15, keep just the name,
+    # required arguments and routing metadata to bound the cost of broad searches.
+    loaded = {t.name: t for t in tools}
+    for i, row in enumerate(results):
+        name = row["name"]
+        params, row["required"] = _find_call_shape(loaded.get(name) or _UNLOADED.get(name))
+        if i < _FIND_FULL_ROWS:
+            row["params"] = params
+            if exact:
+                shape = _help_signature(name)
+                if shape is not None:
+                    row["call"] = shape[0]
+        else:
+            row.pop("summary", None)
+    # Only full rows carry backend availability.
     for row in (results[:_FIND_FULL_ROWS] if probe else ()):
-        desc = descs.get(row["name"]) or getattr(_UNLOADED.get(row["name"]), "__doc__", "") or ""
+        tool = loaded.get(row["name"])
+        desc = (tool.description if tool else getattr(_UNLOADED.get(row["name"]), "__doc__", "")) or ""
         needs, optional, why = _tool_unavailable(row["name"], desc, state)
+        if any(state[b]["connected"] is None for b in needs):
+            why = None
         if needs:
             row["needs"] = " or ".join(needs) if row["name"] in _TOOL_NEEDS_EITHER else "+".join(needs)
         elif optional:
@@ -3299,25 +4004,29 @@ def _find_tools(keyword, limit=15, probe=False):
         "matched": len(kept),
         "results": results,
     }
+    if did_you_mean:
+        out["didYouMean"] = did_you_mean
+        out["didYouMeanNote"] = "no tool is named %r; the nearest tools lead the rows" % keyword
     if probe:
         out["now"] = _backends_line(state)
+        if state.get("pending"):
+            out["now"] = {b: "recent reply, checking" if state[b].get("recent") else "checking"
+                          for b in ("unreal", "blender")}
     held = [r for r in results if r.get("loaded") is False]
     if held:
         out["notLoaded"] = len(held)
         out["enable"] = sorted({r["pack"] for r in held if r.get("pack")})
-        loads, _ = _expand_packs(out["enable"])
-        if loads != out["enable"]:
-            out["enableLoads"] = loads
         # SAID ONCE, SHORTLY: this note rides on every find_tools reply with a held-back tool - ~330 characters each
         # time until 2026-09-22.
         # mif_call LEADS: enabling a pack for a few of its tools costs every later
         # request the whole pack's names, and round nine's agents enabled `systems` and called through mif_call anyway.
-        # mif_enable_pack as the mif_call that reaches it: on the lean default it is no tool of the client's (2.15).
-        out["enableNote"] = ("%d not loaded: mif_call(tool, args) calls one, loading nothing, with its rules; "
-                             "mif_call('mif_enable_pack', {'pack': <one of enable>}) puts the whole pack%s in every "
-                             "later request."
-                             % (len(held), " (and what it requires: enableLoads)" if loads != out["enable"] else ""))
-    hint = _find_pack_hint(words)
+        # 2026-12-09: "puts the whole pack in every later request" still read as an offer; every cold Haiku minigun run
+        # enabled two packs and called through mif_call anyway, and each enable cost a request with no cache read
+        # (02090e0b2; audit 2026-12-10 D-05). The instructions' rule 2 says the same since 2026-12-11. SHORT SINCE
+        # 2026-12-11 (audit T-06): the note and enableLoads (what an enable would also load) were 214+ characters of
+        # enable text on every such reply; with no enable advised, the count and the call are all it needs to say.
+        out["enableNote"] = "%d not loaded: call with mif_call(tool, args), nothing to enable first." % len(held)
+    hint = None if exact else _find_pack_hint(words)
     if hint:
         out["packs"] = hint
     if len(results) > _FIND_FULL_ROWS:
@@ -3447,6 +4156,21 @@ _PYTHON_TYPED_ROUTES = (
     (r"\.material_index\s*=(?!=)", "bl_assign_material_to_faces", "assigns faces to a slot and counts them back"),
     (r"\.(energy|spot_size|shadow_soft_size)\s*=(?!=)", "bl_set_light", "sets the light and reads it back"),
     (r"\.(lens|sensor_width|ortho_scale|clip_start|clip_end)\s*=(?!=)", "bl_set_camera", "sets the lens and reads it back"),
+    # A SOLID OF REVOLUTION BY HAND: runs wrote the revolve as bmesh in run_python, rings of
+    # cos/sin round an axis, and never found bl_build_lathe. Blender's own spin and screw, and the words such a script
+    # names its work by, route to it.
+    (r"bmesh\.ops\.spin\(|ops\.mesh\.(spin|screw)\(|['\"]SCREW['\"]|(?i:\b(lathe|revolved?|revolution)\b)",
+     "bl_build_lathe", "revolves a profile round any axis into a closed solid with outward faces, checked by signed "
+                       "volume"),
+    # WIDENED 2026-12-08 (a Sonnet 5.5 benchmark run): a hand-written bake ran, reported finished and baked nothing,
+    # because no image node was active, and the agent spent two more scripts rebuilding the material. The typed bake
+    # fills its target with a marker colour first and refuses when the marker is still there. A script also places parts
+    # and then moves them again; the typed transform reads each object back.
+    (r"\.ops\.object\.bake\(|\.bake_image\(|\.bake_type\s*=", "bl_bake_texture",
+     "fills the image with a marker colour first and refuses a bake that wrote nothing, which Blender reports as "
+     "finished"),
+    (r"\.(location|rotation_euler|scale)\s*=\s*[\(\[]", "bl_transform_object",
+     "moves, turns or scales the object and reads it back"),
 )
 # THE SAME FOR UNITY'S C#, 2026-12-04 (Mifsopo: Unity's run_csharp ships on, "steer typed tools first the same way run_python
 # is steered"). Each pattern is the Unity API call a typed uy_ tool wraps.
@@ -3478,15 +4202,19 @@ def _typed_routes_once(reply, code, routes=_PYTHON_TYPED_ROUTES):
             rows.append("%s (%s)" % (tool, why))
     if not rows:
         return reply
-    return dict(reply, typedTools="This code did what typed tools do: " + "; ".join(rows) + ". Call them through "
-                "mif_call next time: each checks its input and reads the result back, and run_python does neither.")
+    # FIRST IN THE REPLY, 2026-12-08: as the last key it fired in both Sonnet 5.5 benchmark runs (4 and 9 tools named)
+    # and was never acted on, so it now leads the reply and says what to do with the next step.
+    steer = ("For the next step, call these through mif_call instead of run_python: " + "; ".join(rows) + ". Each "
+             "checks its input and reads the result back; run_python does neither.")
+    return {"typedTools": steer, **reply}
 
 _RUN_PYTHON_APPS = {"blender": "bl_run_python"}
 
 
 @mcp.tool()
-def run_python(app: str = "blender", code: str = "", file: str = "", return_locals: bool = False) -> dict:
-    "Run Python in Blender (bpy, bmesh, math imported): code or a .py file; stdout, stderr and any `result` you assign come back. Runs on Blender's main thread and is refused while the MifBlender add-on's preferences do not allow it. For what no typed tool covers: call find_tools first, because a typed tool checks its parameters and reads the result back, and this does neither."
+def run_python(app: str = "blender", code: str = "", file: str = "", return_locals: bool = False,
+               fresh: bool = False, timeout_seconds: float = None) -> dict:
+    "Run Python in Blender (bpy, bmesh, math imported): code or a .py file; stdout, stderr and any `result` you assign come back. Runs on Blender's main thread and is refused while the MifBlender add-on's preferences do not allow it. For what no typed tool covers: call find_tools first, because a typed tool checks its parameters and reads the result back, and this does neither. fresh=True runs one call in a clean namespace; namesFromEarlierCalls lists earlier calls' names the code read. timeout_seconds (default 600, 0 = none) stops a runaway script: timedOut true."
     name = (app or "").strip().lower()
     if name == "unreal":
         return {"ok": False, "error": "this is the Blender-only MifBlender server; Unreal Python needs MifBridge "
@@ -3494,7 +4222,8 @@ def run_python(app: str = "blender", code: str = "", file: str = "", return_loca
     target = _RUN_PYTHON_APPS.get(name)
     if target is None:
         return {"ok": False, "error": "app is 'blender', not %r - nothing was run." % app}
-    return globals()[target](code=code, file=file, return_locals=return_locals)
+    return globals()[target](code=code, file=file, return_locals=return_locals, fresh=fresh,
+                             timeout_seconds=timeout_seconds)
 
 # THE SESSION'S RAW PYTHON, AND THE TOOL THAT WOULD REPLACE EACH (spec "Report the session's raw-Python use and the tool
 # that would replace each (mif_python_report)", 2026-10-14). Every run_python / ue_run_python / bl_run_python call is
@@ -3760,21 +4489,47 @@ def bl_status(echo: str = None, list_ops: bool = False, port: int = None, pid: i
             if port is not None and hit[0]["port"] != port:
                 return {"ok": False, "error": "pid %s listens on :%s, not :%s - pass one of them" % (pid, hit[0]["port"], port)}
             port = hit[0]["port"]
-        probe = _bl_probe(port)
-        if "pong" not in probe:
-            return {"ok": False, "error": ("nothing that answers as a MifBlender on :%s (%s) - this session stays on :%s. "
-                                           "bl_status() with no port lists the live ones." % (port, probe.get("error"), BLENDER_PORT)),
-                    "step": probe.get("step"), "listeners": [_bl_listener_row(r) for r in _bl_registered()]}
-        with _BL_LOCK:
-            _bl_close()
-            switched = {"from": BLENDER_PORT, "to": int(port), "pid": probe.get("pid")}
-            BLENDER_PORT = int(port)
+        if int(port) != BLENDER_PORT:
+            probe = _bl_probe(port)
+            retried = False
+            reg = [r for r in _bl_registered() if r.get("port") == int(port)]
+            if "pong" not in probe and probe.get("step") in ("identify", "reply") and reg:
+                # ONE RETRY ON A FRESH CONNECTION for a registered, live listener (1.5.6, found 2026-12-06): a fresh
+                # headless Blender timed out three times here while bl_status(pid=...) reached it in 121 ms moments later.
+                probe, retried = _bl_probe(port), True
+            if "pong" not in probe:
+                rows = [_bl_listener_row(r, probe if r.get("port") == int(port) else None) for r in _bl_registered()]
+                why = next((r.get("note") for r in rows if r.get("port") == int(port) and r.get("holdsNoListener")), None)
+                return {"ok": False, "error": ("%s - this session stays on :%s. bl_status() with no port lists the live "
+                                               "ones." % (why or "nothing that answers as a MifBlender on :%s (%s%s)"
+                                                          % (port, probe.get("error"), ", tried twice" if retried else ""),
+                                                          BLENDER_PORT)),
+                        "step": probe.get("step"), "listeners": rows}
+            if pid is not None and probe.get("pid") != pid:
+                # THE PID ASKED FOR, NOT WHATEVER HOLDS ITS PORT NOW (audit mcp#15, 2026-12-11): a stale registry row for
+                # a live process whose port another Blender took switched the session to that other Blender.
+                return {"ok": False, "error": "the MifBlender answering on :%s is pid %s, not the pid %s asked for (the "
+                                              "listener file is out of date) - this session stays on :%s"
+                                              % (port, probe.get("pid"), pid, BLENDER_PORT),
+                        "listeners": [_bl_listener_row(r) for r in _bl_registered()]}
+            with _BL_LOCK:
+                _bl_close()
+                switched = {"from": BLENDER_PORT, "to": int(port), "pid": probe.get("pid")}
+                BLENDER_PORT = int(port)
+        # else: THE SESSION'S OWN PORT (1.5.6, found 2026-12-04) - no probe on a second socket, which a MifBlender serving
+        # one client at a time (an add-on before 1.5.4's select loop) left unanswered while it held this session's
+        # connection, and which then called a live server dead. The ping below goes over the session's own link.
     # echo is the one ping parameter no tool could send. It is not decoration: a health probe whose
     # answer might be stale or from a different backend is worth exactly nothing, and a value handed
     # back verbatim is the cheapest proof that the response belongs to THIS request. The Blender
     # suites have used it directly over the socket since they were written; the MCP tool could not.
     res = _blender("ping", echo=echo, _timeout=BLENDER_PROBE_TIMEOUT,
                    _lock_timeout=BLENDER_PROBE_TIMEOUT)
+    if pid is not None and switched is None and isinstance(res, dict) and "pong" in res and res.get("pid") != pid:
+        # the pid's registered port is this session's own one, and the Blender on it is another process (mcp#15)
+        return {"ok": False, "error": "the MifBlender answering on this session's port :%s is pid %s, not the pid %s "
+                                      "asked for (the listener file is out of date)" % (BLENDER_PORT, res.get("pid"), pid),
+                "listeners": [_bl_listener_row(r) for r in _bl_registered()]}
     # THE OP LIST IS 3,300 OF THE REPLY'S ~4,200 CHARACTERS, and this is the call to make before any Blender work, so an
     # agent that did as told carried ~200 op names in every later request of the session (a benchmark, 2026-09-22,
     # the internal notes). The count stays; the names are one flag away, because the add-on's describe_op
@@ -3797,6 +4552,7 @@ def bl_status(echo: str = None, list_ops: bool = False, port: int = None, pid: i
                    generativeAllowedBy=by, gen3d=_gen3d_report(),
                    handshake=_hs_report("blender"))   # its ping was read in place
     if isinstance(res, dict):
+        res = dict(res, mcpServer=_mcp_runtime())       # which SDK and Python this server runs on (L13546), up or down
         if switched:
             res = dict(res, switched=switched, port=BLENDER_PORT)
         # THE OTHER LIVE MIFBLENDERS, each handshaken: listed whenever there is one besides the current port, so a second
@@ -3815,11 +4571,11 @@ def bl_list_previews(preview_id: str = None, offset: int = None, limit: int = No
 
 
 @mcp.tool()
-def bl_call_log(limit: int = None, disk: bool = None, writes_only: bool = None) -> dict:
-    "The calls this Blender ran through MifBlender, newest first - op, parameter keys and short values, ok or the error, milliseconds - so you can check what really went through the bridge. From memory by default, the last 64. disk=True reads the journal file instead: every Blender that wrote it and the sessions before a restart, with `unfinished` - a call whose start has no end, the one a crashed Blender died in - and each session's end: closed with its reason, restarted, or died (no shutdown record, and a later Blender came up with its pid). The file is per user (%LOCALAPPDATA%\\MifBridge\\Blender\\journal.jsonl on Windows, `path` in the response) and each call is written before it runs; an add-on preference turns the file off. bl_run_python code is never written, only its size. writes_only=True keeps the calls that changed the scene; on those, `write`, `verified` (the reply's own read-back word, absent when it said none) and `undoToHere` (what bl_undo to_call would take back now) say what the AI changed, whether it was checked, and the way back."
+def bl_call_log(limit: int = None, disk: bool = None, writes_only: bool = None, summary: bool = None, pid: int = None) -> dict:
+    "The calls this Blender ran through MifBlender, newest first - op, parameter keys and short values, ok or the error, milliseconds - so you can check what really went through the bridge. From memory by default, the last 64. disk=True reads the journal file instead: every Blender that wrote it and the sessions before a restart, with `unfinished` - a call whose start has no end, the one a crashed Blender died in - and each session's end: closed with its reason, restarted, or died (no shutdown record, and a later Blender came up with its pid). The file is per user (%LOCALAPPDATA%\\MifBridge\\Blender\\journal.jsonl on Windows, `path` in the response) and each call is written before it runs; an add-on preference turns the file off. bl_run_python code is never written, only its size. writes_only=True keeps the calls that changed the scene; on those, `write`, `verified` (the reply's own read-back word, absent when it said none) and `undoToHere` (what bl_undo to_call would take back now) say what the AI changed, whether it was checked, and the way back. summary=True answers counts instead of rows, from the whole journal file: {calls, typed, runPython, failed, unfinished, inBatch, byOp} for this Blender's session, or pid's newest session - the typed-vs-Python count at the end of a build, in one call."
     # MifBlender/journal.py writes the file and keeps the ring; ops_scene.op_call_log reads both back. Asked for by a
     # Discord user (2026-09-21) whose agent had sometimes reached Blender by some other route.
-    return _blender("call_log", limit=limit, disk=disk, writesOnly=writes_only)
+    return _blender("call_log", limit=limit, disk=disk, writesOnly=writes_only, summary=summary, pid=pid)
 
 
 # ---------------------------------------------------------------------------
@@ -4257,6 +5013,7 @@ def bl_error_report(file: str = None, days: int = 30, include_args: bool = False
                     "an issue at %s if you want to share it." % _MIFBLENDER_ISSUES}
 
 
+@_closed
 class _SelectNear(TypedDict, total=False):      # ops_scene._near_filter: list_objects' near
     point: Required[list[float]]
     radius: Required[float]
@@ -4416,10 +5173,11 @@ def bl_scene_info(detail: bool = False, limit: int = None, name_excludes: list =
 
 
 @mcp.tool()
-def bl_list_objects(object_type: str = "", pattern: str = None,
+def bl_list_objects(object_type: str = "", pattern: str | list = None,
                     detail: bool = False, limit: int = None, name_excludes: list = None, near: dict = None,
                     collection: str = None, recursive: bool = None, name_contains: str = "",
-                    renderable: bool = None) -> dict:
+                    renderable: bool = None, box: dict[str, list[float] | str] = None,
+                    inside_box: dict[str, list[float] | str] = None) -> dict:
     "List the Blender file's objects. renderable=true keeps the objects not hidden from the render, false the ones that are; every row carries hideRender and hideViewport. object_type filters to one Blender type ('MESH', 'EMPTY', 'ARMATURE', ...); omit it for all. pattern filters by NAME and is echoed back in filteredBy, so a caller can tell an empty result from a filter that matched nothing. collection filters; rows name their parent. detail returns more per object. near {point, radius, by ORIGIN|BOUNDS} keeps those within the radius, nearest first, with distance. Read-only."
     # pattern and detail were accepted by the addon and sent by nothing (ops_scene.py:66-67), so
     # listing a busy scene meant retrieving everything and filtering client-side. The addon reports
@@ -4433,9 +5191,24 @@ def bl_list_objects(object_type: str = "", pattern: str = None,
     return _blender("list_objects", type=object_type or None, pattern=pattern,
                     detail=detail, limit=limit, nameExcludes=name_excludes, near=near,
                     collection=collection, recursive=recursive, nameContains=name_contains or None,
-                    renderable=renderable)
+                    renderable=renderable, box=box, insideBox=inside_box)
 
 
+# L12912 (1.5.6): two reads an agent kept writing run_python for. ops_lookup.py; both read only.
+@mcp.tool()
+def bl_material_users(material: str, limit: int = None) -> dict:
+    "Which Blender objects use a material: each with its slot indices, slot link (OBJECT or DATA), mesh and the number of faces on those slots, and whether it is in the current scene. Read only. See mif_help."
+    return _blender("material_users", material=material, limit=limit)
+
+
+@mcp.tool()
+def bl_objects_in_box(min: list[float], max: list[float], mode: str = None, object_type: str = None,
+                      limit: int = None) -> dict:
+    "Which objects of the current Blender scene lie inside (mode inside, the default) or touch (overlaps) a world-space box min..max, by their evaluated bounds; an object with no geometry is its origin. Read only. See mif_help."
+    return _blender("objects_in_box", min=min, max=max, mode=mode, type=object_type or None, limit=limit)
+
+
+@_closed
 class _InfoFrame(TypedDict, total=False):      # ops_scene._info_frame: one of these; it reads no other key
     object: str
     armature: str
@@ -4445,8 +5218,17 @@ class _InfoFrame(TypedDict, total=False):      # ops_scene._info_frame: one of t
 
 
 @mcp.tool()
-def bl_object_info(object_name: str, objects: list[str] = None, frame: str | _InfoFrame = None) -> dict:
+def bl_object_info(object_name: str = None, objects: list[str] = None, frame: str | _InfoFrame = None) -> dict:
     "Measurements for one Blender object, under an 'object' key: boundsLocalMinBU/MaxBU/SizeBU and boundsLocalSizeUU (the local bbox, already converted - use this one, do NOT multiply dimensionsBU yourself, that folds in object scale),"
+    # OBJECTS ALONE IS A CALL (FOUND 2026-12-10): find_tools listed [object_name, objects, frame] and a call with objects
+    # only was refused "object_name: Field required". The first name is the object reported; the union of all of them
+    # is unionBoundsWorld, as when both are given.
+    if not object_name and isinstance(objects, list) and objects and isinstance(objects[0], str):
+        object_name, objects = objects[0], (objects[1:] or None)
+    if not object_name:
+        return {"ok": False, "sent": False, "error": "bl_object_info needs object_name (the object to report), or "
+                                                     "objects (a list of names: the first is reported, and the world "
+                                                     "bounds of all of them are united). Nothing was sent."}
     return _blender("object_info", object=object_name, objects=objects, frame=frame)
 
 
@@ -4461,17 +5243,19 @@ def bl_list_bones(object_name: str, name_contains: str = "", limit: int = None,
 @mcp.tool()
 def bl_list_shape_keys(object_name: str, limit: int = None, name_excludes: list = None,
                        name_contains: str = "") -> dict:
-    "Shape keys on a Blender mesh object - Blender's name for what Unreal calls morph targets (compare against UE's list_morph_targets on the same character)."
+    "Shape keys on a Blender mesh object - Blender's name for what game engines call morph targets."
     return _blender("list_shape_keys", object=object_name, limit=limit, nameExcludes=name_excludes,
                     nameContains=name_contains or None)
 
 
 @mcp.tool()
 def bl_list_vertex_groups(object_name: str, limit: int = None, name_excludes: list = None,
-                          region: dict = None, name_contains: str = "") -> dict:
-    "Vertex groups on a Blender mesh (a skinned mesh's, one per deforming bone, named after it); region {box | sphere} adds each one's mean weight there."
+                          region: dict = None, name_contains: str = "", nonzero_only: bool = False,
+                          brief: bool = False, all: bool = False) -> dict:
+    "Vertex groups on a Blender mesh (a skinned mesh's, one per deforming bone, named after it); region {box | sphere} adds each one's mean weight there. Past 25 groups it lists 25 unless limit or all is given; nonzero_only drops the groups that weight nothing (emptyGroups counts them), brief keeps name and weightedVertexCount."
     return _blender("list_vertex_groups", object=object_name, limit=limit, nameExcludes=name_excludes,
-                    region=region, nameContains=name_contains or None)
+                    region=region, nameContains=name_contains or None, nonzeroOnly=nonzero_only or None,
+                    brief=brief or None, all=all or None)
 
 
 @mcp.tool()
@@ -4560,22 +5344,23 @@ def bl_rename_object(object: str, to: str, rename_data: bool = None,
 def bl_set_vertex_color(object: str, name: str = None, color: list = None, domain: str = None,
                         data_type: str = None, faces: list = None, make_active: bool = None,
                         make_render: bool = None, vertex_values: Any = None, falloff: Any = None,
-                        base_color: Any = None, blend: str = None) -> dict:
-    "Write a Blender colour attribute - what games use for masks, wear and blend weights, and which the addon could not touch at all. Uses color_attributes, which exists on every supported build, rather than the legacy vertex_colors. Defaults to BYTE_COLOR on the CORNER domain: that is what Blender's own legacy call produced and what survives an FBX round trip. THE NAME CAN FAIL SILENTLY - color_attributes.new() with an over-long name TRUNCATES on 3.6 and RETURNS None on 4.2/4.4/5.0, neither raising - so the length is refused up front and the None guarded anyway. The stored colour is READ BACK rather than echoed: BYTE_COLOR quantises to 8 bits per channel, so asking for 0.25 stores 0.250158, and `quantised` says so instead of pretending the request was the result. A value per vertex makes a smooth mask: vertex_values [0-1, ...] (one per vertex in index order) or [[index, value], ...] (only those vertices) or falloff {points: [[x,y,z], ...] world, radius, inner (default 0), type SMOOTH | SPHERE | ROOT | INVERSE_SQUARE | SHARP | LINEAR | CONSTANT} - 1 within inner, 0 at radius - mixes base_color (default black) toward color by each vertex's value, and on CORNER every corner takes its vertex's value, so the mask has no steps at face borders; blend REPLACE (default), OVER (mixed from the stored value) or MAX (the larger per channel), and the reply's values gives count, min, max, mean and aboveZero."
+                        base_color: Any = None, blend: str = None, colors: list = None, file: str = None) -> dict:
+    "Write a Blender colour attribute - what games use for masks, wear and blend weights, and which the addon could not touch at all. Uses color_attributes, which exists on every supported build, rather than the legacy vertex_colors. Defaults to BYTE_COLOR on the CORNER domain: that is what Blender's own legacy call produced and what survives an FBX round trip. THE NAME CAN FAIL SILENTLY - color_attributes.new() with an over-long name TRUNCATES on 3.6 and RETURNS None on 4.2/4.4/5.0, neither raising - so the length is refused up front and the None guarded anyway. The stored colour is READ BACK rather than echoed: BYTE_COLOR quantises to 8 bits per channel, so asking for 0.25 stores 0.250158, and `quantised` says so instead of pretending the request was the result. A value per vertex makes a smooth mask: vertex_values [0-1, ...] (one per vertex in index order) or [[index, value], ...] (only those vertices) or falloff {points: [[x,y,z], ...] world, radius, inner (default 0), type SMOOTH | SPHERE | ROOT | INVERSE_SQUARE | SHARP | LINEAR | CONSTANT} - 1 within inner, 0 at radius - mixes base_color (default black) toward color by each vertex's value, and on CORNER every corner takes its vertex's value, so the mask has no steps at face borders; blend REPLACE (default), OVER (mixed from the stored value) or MAX (the larger per channel), and the reply's values gives count, min, max, mean and aboveZero. colors [[r,g,b(,a)], ...] (one per vertex on POINT, per corner on CORNER) or file (.npy n x 4, or .npz values + indices) writes a colour per element instead."
     return _blender("set_vertex_color", object=object, name=name, color=color, domain=domain,
                     dataType=data_type, faces=faces, makeActive=make_active,
                     makeRender=make_render, vertexValues=vertex_values, falloff=falloff, baseColor=base_color,
-                    blend=blend)
+                    blend=blend, colors=colors, file=file)
 
 
 @mcp.tool()
 def bl_mesh_stats(object: str, evaluated: bool = None, attribute_stats: list | bool = None,
                   frame: int = None, components: bool = None, attribute_values: dict = None,
-                  allow_simulation: bool = None, instances: Any = None, islands: bool | dict = None) -> dict:
+                  allow_simulation: bool = None, instances: Any = None, islands: bool | dict = None,
+                  thresholds: dict = None) -> dict:
     "Vertex/edge/face/triangle counts and a world bounding box for a Blender mesh, plus the EVALUATED counts after modifiers - a Subsurf mesh has a base count and a rendered count differing by an order of magnitude, and both are reported rather than one chosen for you. THE BOX IS COMPUTED FROM VERTICES, NEVER FROM obj.bound_box, which is CACHED AND STALE: measured on all four builds, move a vertex to z=50 and bound_box still reports the old extent - mesh.update() does not refresh it, only view_layer.update() does. A box read off bound_box after any edit is quietly wrong, which is the worst kind of wrong for a number people position things against. Also guards the case where evaluated_get silently returns the UNevaluated object, which happens when the object is not in the active view layer's depsgraph. An object that draws instances - Geometry Nodes instances, particles, instancing - answers with instancesNote: instances are not part of any evaluated mesh, so this does not see them (measured on 3.6-5.2). ATTRIBUTES: `attributes` lists the base mesh's named attributes and evaluated.attributes the evaluated mesh's, with evaluated.attributesAddedByModifiers naming what the stack added - an Ocean's foam layer, a Store Named Attribute's output - which is what a material's Attribute node reads BY NAME. A CURVE, TEXT or SURFACE object is measured by its evaluated mesh (base is null - splines are not vertices), so what a bevel, an extrude, a resolution or a node group builds on a curve is readable. attribute_stats - a LIST of names, ['foam', ...], or true for every named attribute - reads what those attributes HOLD - min, max and mean per component (colours linear, as a shader reads them), off the evaluated mesh when there is one (attributeStatsFrom says which): a name that exists can still hold nothing useful, as an Ocean's foam under a JONSWAP spectrum does (0.093-0.105 everywhere, so a ColorRamp starting at 0.35 renders black). An unknown name is refused naming the attributes that exist. colorAttributes lists the colour attributes, and activeColorAttribute and renderColorAttribute say which one is active and which one renders - bl_set_vertex_color's make_active and make_render, which can differ. With frame=N it measures at that frame and puts the scene frame back; a cloth, soft body or rigid body cache that is unbaked, outdated or ends before N is refused rather than read. A mesh with shape keys beyond its basis is evaluated like a modifier stack - the keys deform with no modifier, and the evaluated box is where the keyed mesh is. With instances=true it lists each instance the object draws, its source and world transform."
     return _blender("mesh_stats", object=object, evaluated=evaluated, attributeStats=attribute_stats,
                     frame=frame, components=components, attributeValues=attribute_values,
-                    allowSimulation=allow_simulation, instances=instances, islands=islands)
+                    allowSimulation=allow_simulation, instances=instances, islands=islands, thresholds=thresholds)
 
 
 @mcp.tool()
@@ -4586,24 +5371,25 @@ def bl_mesh_quality(object: str = None, uv_layer: str = None, texel_density_for=
                     thickness_min_cm: float = None, game_ready: bool | dict = None, profile: str = None,
                     print_ready: bool = None, garment: bool | dict = None, triangle_density: bool | dict = None,
                     objects: list[str] = None, self_intersections: bool = None,
-                    duplicate_faces: bool = None) -> dict:
-    "Measure the objectively checkable things that get an asset REJECTED from a store: ngons, non-manifold edges, loose verts and edges, zero-area faces, unapplied scale and rotation, empty material slots, UV loops outside the 0-1 tile, and texel density spread across faces. Returns every NUMBER plus `concerns`, which lists only defects with a defensible objective threshold - it says NOTHING about whether the asset looks good and does not pretend to. READ notMeasured BEFORE TRUSTING A CLEAN REPORT: a mesh with no UV layer gets no UV verdict at all, which is an absence of data rather than a pass, and an empty concerns list beside a skipped check is not a clean bill of health. Measures the mesh AS AUTHORED, not the evaluated result, because that is what exports and what a store inspects - a subdivision modifier would make every ngon and density figure describe something the file does not contain. texel_density_for takes a size or [w, h]. game_ready {triangleBudget, targetEdge, hem, allowNgons, uvOneTile, allowFloating, allowWaste} adds gameReady: pass or fail, each reason a measured number with its limit and the call that fixes it, or `choices` where only you can tell: floating parts, and triangles over the size class's number, the budget when no triangleBudget is given. Parts 2% or more of the longest side away, slivers under 10 micrometers, near-zero tangents and wasted faces fail it: 90% flat with no painted colors, or half out of any ray's reach. garment judges UV islands as pattern pieces."
+                    duplicate_faces: bool = None, lean: bool = None, shape=None, density=None) -> dict:
+    "Measure the objectively checkable things that get an asset REJECTED from a store: ngons, non-manifold edges, loose verts and edges, zero-area faces, unapplied scale and rotation, empty material slots, UV loops outside the 0-1 tile, and texel density spread across faces. Returns every NUMBER plus `concerns`, which lists only defects with a defensible objective threshold - it says NOTHING about whether the asset looks good and does not pretend to. READ notMeasured BEFORE TRUSTING A CLEAN REPORT: a mesh with no UV layer gets no UV verdict at all, which is an absence of data rather than a pass, and an empty concerns list beside a skipped check is not a clean bill of health. Measures the mesh AS AUTHORED, not the evaluated result, because that is what exports and what a store inspects - a subdivision modifier would make every ngon and density figure describe something the file does not contain. texel_density_for takes a size or [w, h]. game_ready {triangleBudget, targetEdge, hem, allowNgons, uvOneTile, allowFloating, allowWaste} adds gameReady: pass or fail, each reason a measured number with its limit and the call that fixes it, or `choices` where only you can tell: floating parts, and triangles over the size class's number, the budget when no triangleBudget is given. Parts 2% or more of the longest side away, slivers under 10 micrometers, near-zero tangents and wasted faces fail it: 90% flat with no painted colors, or half out of any ray's reach. garment judges UV islands as pattern pieces. shape adds each face's aspect, smallest corner and quad twist past limits; density, faces per square metre either side of a direction or a vertex group."
     return _blender("mesh_quality", object=object, uvLayer=uv_layer,
                     texelDensityFor=texel_density_for, conventions=conventions, kind=kind, module=module_cm,
                     boundaryLoops=boundary_loops, bone=bone, armature=armature, poles=poles, jointRings=joint_rings,
                     facingAgainst=facing_against, flippedAgainst=flipped_against, collection=collection,
                     thickness=thickness, thicknessMinCm=thickness_min_cm, gameReady=game_ready, profile=profile,
                     printReady=print_ready, garment=garment, triangleDensity=triangle_density, objects=objects,
-                    selfIntersections=self_intersections, duplicateFaces=duplicate_faces)
+                    selfIntersections=self_intersections, duplicateFaces=duplicate_faces, lean=lean, shape=shape, density=density)
 
 
 @mcp.tool()
 def bl_roblox_ugc_check(object: str, asset_type: str, layered: bool = None) -> dict:
-    "Check a Blender mesh against Roblox's own avatar-item rules for asset_type (Hat, JacketAccessory, LeftArm...) before upload. Read-only."
+    "Check a Blender mesh against Roblox's own avatar-item rules for asset_type (Hat, JacketAccessory, LeftArm...) before upload; layered adds layeredFit, the garment's top against the inner cage's shoulder top. Read-only."
     # mif_roblox/ugc_check.py does the work over the same ops a worker uses; the rules come from rbx_ugc_rules' store:
     # triangles against the type's budget, closed, no ngons, UVs in 0-1, scale applied, one material, inside the type's
     # attachment box (Blender metres are studs, Z up is Roblox Y), MeshPart bounds, and for layered clothing
-    # <object>_InnerCage and <object>_OuterCage present.
+    # <object>_InnerCage and <object>_OuterCage present; with layered, layeredFit gives the garment's top, the inner cage's
+    # shoulder top and their gap (read_mesh_data of the cage).
     from mif_roblox import ugc_check as _U
     def _ops(op, **kw):  # every op this check sends, named literally so parity_check can see each one
         if op == "mesh_stats":
@@ -4613,8 +5399,20 @@ def bl_roblox_ugc_check(object: str, asset_type: str, layered: bool = None) -> d
                             conventions=kw.get("conventions"))
         if op == "list_objects":
             return _blender("list_objects")
+        if op == "read_mesh_data":
+            return _blender("read_mesh_data", object=kw.get("object"), file=kw.get("file"), space=kw.get("space"))
         return {"ok": False, "error": "bl_roblox_ugc_check does not send %s" % op}
     return _also_in_mifbridge(_U.check(_ops, object, asset_type, layered=layered), "roblox-export")
+
+
+@mcp.tool()
+def bl_roblox_fit_cage(garment: str, cage: str, inner_cage: str = None, cone: float = None, reach: float = None,
+                       margin: float = None, hold: dict[str, Any] = None, hold_facing_self: bool = None, cap_unseen: float = None,
+                       smooth_iterations: int = None, dry_run: bool = None, limit: int = None) -> dict:
+    "Move a Roblox layered-clothing outer cage out over a garment in Blender, keeping its vertex count, order and UVs: each cage vertex moves along its normal to cover the garment points in a cone round it within reach, plus margin; smoothed; hold (the head) and vertices facing the cage itself (a leg facing the other) stay put; unseen moves capped. Answers garment points outside the cage, inside the inner cage, and folded faces."
+    return _blender("roblox_fit_cage", garment=garment, cage=cage, innerCage=inner_cage, cone=cone, reach=reach,
+                    margin=margin, hold=hold, holdFacingSelf=hold_facing_self, capUnseen=cap_unseen,
+                    smoothIterations=smooth_iterations, dryRun=dry_run or None, limit=limit)
 
 
 @mcp.tool()
@@ -5229,6 +6027,16 @@ def bl_create_collision_hull(object: str, index: int = None, name: str = None,
 
 
 @mcp.tool()
+def bl_collision_cap(floor: float, surfaces: list[str] = None, object: str = None, inset: float = None, drop: float = None,
+                     lip_drop: float = None, cell: float = None, bridge: float = None, profile: str = None,
+                     name: str = None, collection: str = None, max_cells: int = None) -> dict:
+    "Build one closed collision solid under a walkable Blender surface (a roof of separate tiles, a deck of boards), kept below it everywhere: the outline inset (default 0.06), the top drop (0.06) under the surface and lip_drop (0.16) on its edge ring, the bottom flat at floor, gaps up to bridge (0.1) closed. Refused when any point of its top would rise above the surface; the reply gives the worst clearance. profile roblox adds one UV set inside 0-1. Call mif_help(\"bl_collision_cap\") first."
+    return _blender("collision_cap", floor=floor, surfaces=surfaces, object=object, inset=inset, drop=drop,
+                    lipDrop=lip_drop, cell=cell, bridge=bridge, profile=profile, name=name, collection=collection,
+                    maxCells=max_cells)
+
+
+@mcp.tool()
 def bl_build_tree(name: str = None, preset: str = None, seed: int = None, height: float = None,
                   trunk_radius: float = None, levels: int = None, crown_shape: str = None,
                   leaf_shape: str = None, leaf_size: float = None, leaf_count: int = None,
@@ -5236,7 +6044,11 @@ def bl_build_tree(name: str = None, preset: str = None, seed: int = None, height
                   collision: bool = None, location: list = None, rotation: list = None,
                   collection: str = None, leaf_clusters: bool = None, leaves_per_cluster: int = None,
                   output: str = None, texture_folder: str = None, texture_size: int = None,
-                  lods: list[float] = None, triangle_budget: int = None, stump: bool | dict = None) -> dict:
+                  lods: list[float] = None, triangle_budget: int = None, stump: bool | dict = None,
+                  growth_stage: str = None, crown_base_ratio: float = None, whorl_spacing: float = None,
+                  branch_mortality: float = None, leader_damage: float = None, crown_asymmetry: float = None,
+                  light_azimuth: float = None, card_profile: str = None, envelope_blend: float = None,
+                  bark: dict[str, float | str] = None) -> dict:
     "Build a tree in Blender with real geometry leaves - one object with a bark slot and a leaf slot, its pivot at the trunk's base, the same tree for the same seed. stump builds a stump instead: flare, buttress roots and a cut, one closed mesh. Call mif_help(\"bl_build_tree\") first."
     return _blender("build_tree", name=name, preset=preset, seed=seed, height=height, trunkRadius=trunk_radius,
                     levels=levels, crownShape=crown_shape, leafShape=leaf_shape, leafSize=leaf_size,
@@ -5244,7 +6056,9 @@ def bl_build_tree(name: str = None, preset: str = None, seed: int = None, height
                     collision=collision, location=location, rotation=rotation, collection=collection,
                     leafClusters=leaf_clusters, leavesPerCluster=leaves_per_cluster, output=output,
                     textureFolder=texture_folder, textureSize=texture_size, lods=lods, triangleBudget=triangle_budget,
-                    stump=stump, _timeout=600.0)
+                    stump=stump, growthStage=growth_stage, crownBaseRatio=crown_base_ratio, whorlSpacing=whorl_spacing,
+                    branchMortality=branch_mortality, leaderDamage=leader_damage, crownAsymmetry=crown_asymmetry,
+                    lightAzimuth=light_azimuth, cardProfile=card_profile, envelopeBlend=envelope_blend, bark=bark, _timeout=600.0)
 
 @mcp.tool()
 def bl_build_kit_piece(kind: str = None, opening: str = None, module: float = None, length: float = None,
@@ -5256,8 +6070,10 @@ def bl_build_kit_piece(kind: str = None, opening: str = None, module: float = No
                        grid_cm: float = None, collision: bool = None, name: str = None, location: list = None,
                        rotation: list = None, collection: str = None, slat_pitch: float = None,
                        hood_radius: float = None, hardware: bool = None, louver: bool = None,
-                       min_thickness_cm: float = None, corner: str = None) -> dict:
-    "Build a modular kit piece in Blender - a wall (with a door or window opening), a floor, a pillar, a wall corner (kind corner; corner outer or inner), or a roll-up shutter or door leaf for a wall's opening - on a module grid, with bevels, trim, a lightmap UV layer and UCX_ hulls. Call mif_help(\"bl_build_kit_piece\") first."
+                       min_thickness_cm: float = None, corner: str = None, glazing: bool | dict = None,
+                       party: str = None, roof: str = None, pitch: float = None, overhang: float = None,
+                     edge_profile: str = None, pixels_per_meter: float = None) -> dict:
+    "Build a modular kit piece in Blender - a wall, floor, pillar, roof (gable, hip or shed; pitch, overhang) and its gable_end, a wall corner (corner outer or inner), or a roll-up shutter or door leaf; a wall's opening a door or a window, glazed or open, and party leaves the trim off a shared face - on a module grid, with bevels, trim, a lightmap UV layer and UCX_ hulls. Call mif_help(\"bl_build_kit_piece\") first."
     return _blender("build_kit_piece", kind=kind, opening=opening, module=module, length=length, height=height,
                     width=width, thickness=thickness, openingWidth=opening_width, openingHeight=opening_height,
                     sillHeight=sill_height, openingOffset=opening_offset, pivot=pivot, bevel=bevel,
@@ -5265,7 +6081,8 @@ def bl_build_kit_piece(kind: str = None, opening: str = None, module: float = No
                     trimColor=trim_color, trimMaterial=trim_material, gridCm=grid_cm, collision=collision,
                     name=name, location=location, rotation=rotation, collection=collection, slatPitch=slat_pitch,
                     hoodRadius=hood_radius, hardware=hardware, louver=louver, minThicknessCm=min_thickness_cm,
-                    corner=corner)
+                    corner=corner, glazing=glazing, party=party, roof=roof, pitch=pitch, overhang=overhang,
+                    edgeProfile=edge_profile, pixelsPerMeter=pixels_per_meter)
 
 
 @mcp.tool()
@@ -5274,10 +6091,12 @@ def bl_build_stairs(name: str = None, module: float = None, rise: float = None, 
                     bevel: float = None, bevel_segments: int = None, uv_tile_cm: float = None, grid_cm: float = None,
                     color: list[float] = None, material: str = None, trim_color: list[float] = None, trim_material: str = None,
                     collision: bool = None, location: list[float] = None, rotation: list[float] = None,
-                    collection: str = None) -> dict:
+                    collection: str = None,
+                    edge_profile: str = None, pixels_per_meter: float = None, hardware: bool = None) -> dict:
     "Build a straight stair flight in Blender as a kit piece - rise, run and width in modules and a step count, a solid side or two stringers, treads with a nosing, a lightmap UV layer and a UCX_ ramp hull - its defaults set from the engine character's step height. Call mif_help(\"bl_build_stairs\") first."
     return _blender("build_stairs", name=name, module=module, rise=rise, run=run, width=width, steps=steps, side=side,
                     nosing=nosing, treadThickness=tread_thickness, bevel=bevel, bevelSegments=bevel_segments,
+                    edgeProfile=edge_profile, pixelsPerMeter=pixels_per_meter, hardware=hardware,
                     uvTileCm=uv_tile_cm, gridCm=grid_cm, color=color, material=material, trimColor=trim_color,
                     trimMaterial=trim_material, collision=collision, location=location, rotation=rotation,
                     collection=collection)
@@ -5291,15 +6110,17 @@ def bl_build_railing(name: str = None, points: list[list[float]] = None, height:
                      bevel: float = None, bevel_segments: int = None, uv_tile_cm: float = None,
                      color: list[float] = None, material: str = None, trim_color: list[float] = None,
                      trim_material: str = None, collision: bool = None, location: list[float] = None,
-                     rotation: list[float] = None, collection: str = None) -> dict:
-    "Build a railing in Blender as a kit piece - posts, a top and a bottom rail and balusters along a path or a stair's pitch, round or square, a lightmap UV layer and a UCX_ hull per bay - its sizes set from the building codes. Call mif_help(\"bl_build_railing\") first."
+                     rotation: list[float] = None, collection: str = None, knee_rail_height: float = None, stands_on: str = None,
+                     edge_profile: str = None, pixels_per_meter: float = None, hardware: bool = None) -> dict:
+    "Build a railing in Blender as a kit piece - posts, a top and a bottom rail and balusters along a path or a stair's pitch, round or square, a lightmap UV layer and a UCX_ hull per bay - its sizes set from the building codes. Call mif_help(\"bl_build_railing\") first. stands_on names the mesh it stands on (a stair): the bottom rail's least clearance over it, the bottom_clearance that clears it, and a warning when it runs inside."
     return _blender("build_railing", name=name, points=points, height=height, postSpacing=post_spacing,
                     postSize=post_size, profile=profile, railProfile=rail_profile, railSize=rail_size,
                     bottomRail=bottom_rail, bottomClearance=bottom_clearance, infill=infill, balusterSize=baluster_size,
                     balusterGap=baluster_gap, sides=sides, bevel=bevel, bevelSegments=bevel_segments,
                     uvTileCm=uv_tile_cm, color=color, material=material, trimColor=trim_color,
                     trimMaterial=trim_material, collision=collision, location=location, rotation=rotation,
-                    collection=collection)
+                    collection=collection, kneeRailHeight=knee_rail_height, standsOn=stands_on,
+                    edgeProfile=edge_profile, pixelsPerMeter=pixels_per_meter, hardware=hardware)
 
 
 @mcp.tool()
@@ -5326,7 +6147,7 @@ def bl_set_vertex_color_by_rule(object: str, rule: str, name: str = None, channe
                                 adjust: dict = None, weight_combine: str = None, noise: dict = None,
                                 facing: dict = None, distance_to: dict = None, attribute_type: str = None,
                                 from_material: dict = None) -> dict:
-    "Write a 0-1 mask into a Blender mesh's color attribute by a rule - up (faces that look up), height, cavity or random per part - a material's moss, dirt or variation mask. Also rules dirt, fromWeight, adjust, noise, facing, distanceTo and fromMaterial (a soft border mask), and a FLOAT target. Call mif_help(\"bl_set_vertex_color_by_rule\") first."
+    "Write a 0-1 mask into a Blender mesh's color attribute by a rule - up (faces that look up), height, cavity or random per part - a material's moss, dirt or variation mask. Also rules dirt, fromWeight, adjust, noise, facing, distanceTo and fromMaterial (a soft border mask), normal (the normal as RGB), and a FLOAT target. Call mif_help(\"bl_set_vertex_color_by_rule\") first."
     return _blender("set_vertex_color_by_rule", object=object, rule=rule, name=name, channel=channel, range=range,
                     invert=invert, combine=combine, seed=seed, element=element, distance=distance, rays=rays,
                     space=space, makeActive=make_active, dirt=dirt, group=group, adjust=adjust,
@@ -5374,14 +6195,14 @@ def bl_build_rock(name: str = None, kind: str = None, seed: int = None, size: li
                   rotation: list = None, collection: str = None, noise_amplitude: float = None,
                   noise_frequency: float = None, output: str = None, triangle_budget: int = None,
                   bake: bool = None, texture_folder: str = None, texture_size: int = None,
-                  lods: list[float] = None) -> dict:
+                  lods: list[float] = None, export_preset: str = None) -> dict:
     "Build a rock in Blender - a boulder, a slab or a cliff face - as one mesh with its own stone material, sized in centimeters, its pivot at the bottom center, the same rock for the same seed. noise_amplitude (cm) and noise_frequency (waves per meter) set its surface's low undulation, smoother or lumpier at one size; the reply reads both back. Call mif_help(\"bl_build_rock\") first."
     return _blender("build_rock", name=name, kind=kind, seed=seed, size=size, triangles=triangles, sink=sink,
                     weathering=weathering, strata=strata, stoneColor=stone_color, stoneColor2=stone_color2,
                     moss=moss, collision=collision, location=location, rotation=rotation, collection=collection,
                     noiseAmplitude=noise_amplitude, noiseFrequency=noise_frequency, output=output,
                     triangleBudget=triangle_budget, bake=bake, textureFolder=texture_folder,
-                    textureSize=texture_size, lods=lods, _timeout=600.0, _job_timeout=570.0)
+                    textureSize=texture_size, lods=lods, exportPreset=export_preset, _timeout=600.0, _job_timeout=570.0)
 
 
 @mcp.tool()
@@ -5391,13 +6212,13 @@ def bl_build_plant(name: str = None, kind: str = None, seed: int = None, height:
                    leaf_length: float = None, leaf_color: list = None, leaf_color2: list = None,
                    location: list = None, rotation: list = None, collection: str = None, output: str = None,
                    texture_folder: str = None, texture_size: int = None, slices: int = None,
-                   lods: list[float] = None) -> dict:
+                   lods: list[float] = None, bark: dict[str, float | str] = None) -> dict:
     "Build ground cover in Blender - a grass tuft, a fern, a broadleaf plant, a bush, a tile of lawn or a piece of clipped hedge - as one mesh of real geometry blades and leaves, sized in centimeters, its pivot at the base, the same plant for the same seed. Call mif_help(\"bl_build_plant\") first."
     return _blender("build_plant", name=name, kind=kind, seed=seed, height=height, width=width, count=count,
                     bare=bare, weeds=weeds, weedMix=weed_mix, flowers=flowers, length=length, ends=ends, shag=shag,
                     leafLength=leaf_length, leafColor=leaf_color, leafColor2=leaf_color2, location=location,
                     rotation=rotation, collection=collection, output=output, textureFolder=texture_folder,
-                    textureSize=texture_size, slices=slices, lods=lods, _timeout=600.0)
+                    textureSize=texture_size, slices=slices, lods=lods, bark=bark, _timeout=600.0)
 
 
 @_closed
@@ -5416,6 +6237,7 @@ class _UvRepack(TypedDict, total=False):       # ops_mesh._REPACK_KEYS: uv_pack'
     hiddenFaces: dict
 
 
+@_closed
 class _UvProjection(TypedDict, total=False):   # ops_uvplus.PROJECTION_KEYS: uv_unwrap's CYLINDER/SPHERE/CAMERA/RESET
     axis: Literal["X", "Y", "Z"]
     center: list[float]
@@ -5469,7 +6291,8 @@ def bl_uv_unwrap(object_name: str = None, method: str = "SMART", uv_layer: str =
                  fill_holes: bool = None, active_face: int = None, keep_bounds: bool = None,
                  preview_id: str = None, preview_ttl_seconds: int = None, seam_rules: list = None,
                  pack_fill: float = None, hidden_faces: dict = None, repack: bool | _UvRepack = None,
-                 projection: _UvProjection = None) -> dict:
+                 projection: _UvProjection = None, include_excluded: bool = None,
+                 objects: list[str] = None) -> dict:
     "Generate a UV layer on a Blender mesh by one of eleven methods: SMART (default), LIGHTMAP, ANGLE, CONFORMAL, MINIMUM_STRETCH, FOLLOW_ACTIVE_QUADS, BOX, CYLINDER, SPHERE, CAMERA or RESET. THIS IS ALSO HOW YOU MAKE A SECOND UV CHANNEL FOR AN UNREAL LIGHTMAP: method='LIGHTMAP' with uv_layer='Lightmap' creates the channel, packs non-overlapping islands into 0-1 and leaves the base UVs and active_render alone; otherLayersUnchanged and layersClobbered are measured, not asserted. Every reply counts the faces the solve collapsed or flipped (uvDegenerate) and names their islands. Also seams, seam_rules, pack_fill, hidden_faces, repack, projection and dry_run / preview_id - call mif_help(\"bl_uv_unwrap\") first."
     if preview_id:
         return (_preview_commit_refusal(preview_id, object_name=object_name, uv_layer=uv_layer, seam_rules=seam_rules,
@@ -5481,7 +6304,8 @@ def bl_uv_unwrap(object_name: str = None, method: str = "SMART", uv_layer: str =
                                         texel_density=texel_density, texture_size=texture_size, box_space=box_space,
                                         fill_holes=fill_holes, active_face=active_face, keep_bounds=keep_bounds,
                                         preview_ttl_seconds=preview_ttl_seconds, repack=repack,
-                                        projection=projection)
+                                        projection=projection, include_excluded=include_excluded,
+                                        objects=objects)
                 or _blender("uv_unwrap", previewId=preview_id))
     return _blender("uv_unwrap", object=object_name, method=method, uvLayer=uv_layer,
                     angleLimitDeg=angle_limit_deg, islandMargin=island_margin,
@@ -5498,7 +6322,7 @@ def bl_uv_unwrap(object_name: str = None, method: str = "SMART", uv_layer: str =
                     metersPerTile=meters_per_tile, texelDensity=texel_density, textureSize=texture_size,
                     boxSpace=box_space, fillHoles=fill_holes, activeFace=active_face, keepBounds=keep_bounds,
                     seamRules=seam_rules, packFill=pack_fill, hiddenFaces=hidden_faces, repack=repack,
-                    projection=projection)
+                    projection=projection, includeExcluded=include_excluded, objects=objects)
 
 
 @mcp.tool()
@@ -5506,17 +6330,20 @@ def bl_decimate_mesh(object_name: str = None, ratio: float = None, target_tris: 
                      mode: str = "COLLAPSE", angle_limit: float = None,
                      iterations: int = None, dry_run: bool = False, preview_id: str = None,
                      preview_ttl_seconds: int = None, keep_ngons: bool = None, remove_loose: bool = None,
-                     symmetry: bool = None, symmetry_axis: str = None) -> dict:
-    "Reduce a mesh's triangle count in Blender - the LOD edit a game pipeline wants most, and where analyze_skeletal_split's triangle counts finally have somewhere to go. With dry_run=True it previews each change with its value before and returns a preview_id; preview_id alone commits it, refused if anything changed since. A DISSOLVE's merged n-gons are split into triangles unless keep_ngons. symmetry=true (COLLAPSE, symmetry_axis X/Y/Z, default X) keeps a mirror-built mesh mirrored and reports the mean and max mirror error before and after."
+                     symmetry: bool = None, symmetry_axis: str = None, keep_manifold: bool = None,
+                     vertex_group: str = None, region_ratio: float = None) -> dict:
+    "Reduce a mesh's triangle count in Blender - the LOD edit a game pipeline wants most. With dry_run=True it previews each change with its value before and returns a preview_id; preview_id alone commits it, refused if anything changed since. A DISSOLVE's merged n-gons are split into triangles unless keep_ngons. symmetry=true (COLLAPSE, symmetry_axis X/Y/Z, default X) keeps a mirror-built mesh mirrored and reports the mean and max mirror error before and after. vertex_group limits a COLLAPSE to a group's vertices; region_ratio keeps that share of the region's triangles, solving the whole-mesh ratio, or refuses."
     if preview_id:
         return (_preview_commit_refusal(preview_id, object_name=object_name, ratio=ratio, target_tris=target_tris,
                                         angle_limit=angle_limit, iterations=iterations, dry_run=dry_run,
-                                        preview_ttl_seconds=preview_ttl_seconds)
+                                        preview_ttl_seconds=preview_ttl_seconds, vertex_group=vertex_group,
+                                        region_ratio=region_ratio)
                 or _blender("decimate_mesh", previewId=preview_id))
     return _blender("decimate_mesh", object=object_name, ratio=ratio, targetTris=target_tris,
                     mode=mode, angleLimit=angle_limit, iterations=iterations, dryRun=dry_run or None,
                     previewTtlSeconds=preview_ttl_seconds, keepNgons=keep_ngons, removeLoose=remove_loose,
-                    symmetry=symmetry, symmetryAxis=symmetry_axis)
+                    symmetry=symmetry, symmetryAxis=symmetry_axis, keepManifold=keep_manifold,
+                    vertexGroup=vertex_group, regionRatio=region_ratio)
 
 
 @mcp.tool()
@@ -5536,11 +6363,13 @@ def bl_set_origin(object_name: str, mode: str = None, location: list = None, cor
     return _blender("set_origin", object=object_name, mode=mode, location=location, corner=corner, side=side)
 
 
+@_closed
 class _CleanupPlane(TypedDict):                # ops_topology.cleanup_parse: object space
     point: list[float]
     normal: list[float]
 
 
+@_closed
 class _BoundaryCleanup(TypedDict, total=False):  # ops_topology.cleanup_parse: at least one of these
     sliverWidth: float
     planar: bool | _CleanupPlane
@@ -5558,8 +6387,8 @@ def bl_clean_mesh(object_name: str, merge_distance: float = None, remove_loose: 
                   split_non_manifold: bool = None, boundary_cleanup: _BoundaryCleanup | None = None,
                   validate: bool = None, fill_as: Literal["TRIANGLES", "QUADS_WHERE_EVEN", "NGONS"] = None,
                   remove_duplicate_faces: bool = None, min_island_faces: int = None,
-                  min_island_share: float = None) -> dict:
-    "The cleanup pass an imported or edited mesh needs before it goes back to Unreal. FIVE INDEPENDENT STEPS, run in the only correct order: merge first (so loose/degenerate detection sees merged topology), then remove loose, then dissolve min_island_faces / min_island_share delete floating fragments (loose face islands with fewer faces than the count, or under that share of the area; the largest island always stays) and steps.removedIslands lists each one."
+                  min_island_share: float = None, keep_split_shading: bool = None) -> dict:
+    "The cleanup pass an imported or edited Blender mesh needs before export. FIVE INDEPENDENT STEPS, run in the only correct order: merge first (so loose/degenerate detection sees merged topology), then remove loose, then dissolve degenerates, then triangulate, then recalc normals LAST because every earlier step changes what a face's normal should be. min_island_faces / min_island_share delete floating fragments (loose face islands with fewer faces than the count, or under that share of the area; the largest island always stays) and steps.removedIslands lists each one."
     return _blender("clean_mesh", object=object_name, mergeDistance=merge_distance,
                     removeLoose=remove_loose, dissolveDegenerate=dissolve_degenerate,
                     triangulate=triangulate, recalcNormals=recalc_normals, force=force, space=space,
@@ -5568,7 +6397,7 @@ def bl_clean_mesh(object_name: str, merge_distance: float = None, remove_loose: 
                     despikeDistance=despike_distance, nearBoundaryRings=near_boundary_rings,
                     smoothLoopNear=smooth_loop_near, smoothLoopIterations=smooth_loop_iterations, quadrify=quadrify,
                     flipNormals=flip_normals, relaxCrumples=relax_crumples, openCollapsedUvs=open_collapsed_uvs,
-                    keepCustomNormals=keep_custom_normals, splitNonManifold=split_non_manifold,
+                    keepCustomNormals=keep_custom_normals, keepSplitShading=keep_split_shading, splitNonManifold=split_non_manifold,
                     boundaryCleanup=boundary_cleanup, validate=validate, fillAs=fill_as,
                     removeDuplicateFaces=remove_duplicate_faces,
                     minIslandFaces=min_island_faces, minIslandShare=min_island_share)
@@ -5586,6 +6415,7 @@ def bl_transfer_face_materials(source: str, target: str, max_distance: float = N
     return _blender("transfer_face_materials", source=source, target=target, maxDistance=max_distance)
 
 
+@_closed
 class _BoneIk(TypedDict, total=False):  # ops_rig4.IK_KEYS: set_bone_properties ik
     lockX: bool
     lockY: bool
@@ -5597,6 +6427,7 @@ class _BoneIk(TypedDict, total=False):  # ops_rig4.IK_KEYS: set_bone_properties 
     stretch: float
 
 
+@_closed
 class _BoneSides(TypedDict, total=False):  # ops_rig4.SIDES_KEYS: rename_bones sides
     rule: Literal["AUTOSIDE", "FLIP"]
     style: Literal[".L", "_L", ".l", "_l"]
@@ -5655,7 +6486,7 @@ def bl_add_control_rig(object: str, preset: str = None, chains: list = None, swi
 @mcp.tool()
 def bl_create_armature_from_skeleton(bones: list, name: str = None, unit_scale: float = None, height_m: float = None,
                                      leaf_length: float = None, collection: str = None, location: list = None) -> dict:
-    "Build a Blender armature from an Unreal skeleton's bones - list_bones with include_transforms."
+    "Build a Blender armature from an Unreal skeleton's bones - the bone rows Unreal's bone listing gives with their transforms."
     return _blender("create_armature_from_skeleton", bones=bones, name=name, unitScale=unit_scale, heightM=height_m,
                     leafLength=leaf_length, collection=collection, location=location)
 
@@ -5692,32 +6523,33 @@ def bl_vertex_groups_from_bones(object: str, groups: dict, replace: bool = None)
 @mcp.tool()
 def bl_delete_mesh_elements(object: str, elements: str = None, indices: list = None, vertex_group: str = None,
                             min_weight: float = None, loose_islands_under: int = None, occluded_by: dict = None,
-                            disagree_with: dict = None, inside_of: dict = None,
-                            timeout_seconds: float = None) -> dict:
+                            disagree_with: dict = None, inside_of: dict = None, vertex_groups: dict[str, str | float | bool] = None,
+                            islands: list[int] = None, timeout_seconds: float = None) -> dict:
     "Delete part of a Blender mesh: elements VERTS, EDGES, FACES or ONLY_FACES, chosen by ONE of indices (from bl_select_faces or bl_vertex_info), vertex_group with min_weight (default 0.5), or loose_islands_under N (every face-connected island with fewer faces), occluded_by {meshes, reach, margin} or disagree_with {reference, maxDistance, minDot}. Counts before and after; a selector that matches nothing is refused. timeout_seconds gives a slow insideOf or occluded_by pass its own wait (default 180 s): past it the job goes on and bl_request_status reads the reply."
     return _blender("delete_mesh_elements", object=object, elements=elements, indices=indices,
                     vertexGroup=vertex_group, minWeight=min_weight, looseIslandsUnder=loose_islands_under,
-                    occludedBy=occluded_by, disagreeWith=disagree_with, insideOf=inside_of,
-                    _job_timeout=_bl_call_budget(timeout_seconds)[0], _timeout=_bl_call_budget(timeout_seconds)[1])
+                    occludedBy=occluded_by, disagreeWith=disagree_with, insideOf=inside_of, vertexGroups=vertex_groups,
+                    islands=islands, _job_timeout=_bl_call_budget(timeout_seconds)[0], _timeout=_bl_call_budget(timeout_seconds)[1])
 
 
 @mcp.tool()
 def bl_push_out_of(object: str = None, collider: str = None, offset: float = None, side: str = None,
                    reach: float = None, iterations: int = None, smooth: int = None, cover_distance: float = None,
                    skip_facing_collider: bool = None, skip_slots: list = None, inside_box: list = None,
-                   dry_run: bool = None, preview_id: str = None, preview_ttl_seconds: int = None) -> dict:
-    "Push a Blender mesh out of another to a clearance (offset, world units, default 5 mm): a garment off the body or the layer under it. side 'garment' (default) moves each vertex; 'collider' pushes the garment faces a body bump pokes through between vertices. Penetration is measured before and after. With dry_run=True it previews each change with its value before and returns a preview_id; preview_id alone commits it, refused if anything changed since."
+                   dry_run: bool = None, preview_id: str = None, preview_ttl_seconds: int = None,
+                   max_reported: int = None) -> dict:
+    "Push a Blender mesh out of another to a clearance (offset, world units, default 5 mm): a garment off the body or the layer under it. side 'garment' (default) moves each vertex; 'collider' pushes the garment faces a body bump pokes through between vertices. Penetration is measured before and after. With dry_run=True it previews each change with its value before and returns a preview_id; preview_id alone commits it, refused if anything changed since. A dry run and its commit list 20 vertex changes (max_reported, up to 200); the totals stay exact."
     if preview_id:
         return (_preview_commit_refusal(preview_id, object=object, collider=collider, offset=offset, side=side,
                                         reach=reach, iterations=iterations, smooth=smooth,
                                         cover_distance=cover_distance, skip_facing_collider=skip_facing_collider,
                                         skip_slots=skip_slots, inside_box=inside_box, dry_run=dry_run,
-                                        preview_ttl_seconds=preview_ttl_seconds)
+                                        preview_ttl_seconds=preview_ttl_seconds, max_reported=max_reported)
                 or _blender("push_out_of", previewId=preview_id))
     return _blender("push_out_of", object=object, collider=collider, offset=offset, side=side,
                     reach=reach, iterations=iterations, smooth=smooth, coverDistance=cover_distance,
                     skipFacingCollider=skip_facing_collider, skipSlots=skip_slots, insideBox=inside_box,
-                    dryRun=dry_run or None, previewTtlSeconds=preview_ttl_seconds)
+                    dryRun=dry_run or None, previewTtlSeconds=preview_ttl_seconds, maxReported=max_reported)
 
 
 @mcp.tool()
@@ -5744,8 +6576,9 @@ def bl_set_vertex_weights(object: str, group: str = None, vertices: list = None,
                           lock: bool = None, groups: Any = None, steps: int = None, threshold: float = None,
                           keep_single: bool = None, offset: float = None, gain: float = None,
                           auto_assign: bool = None, auto_remove: bool = None, from_attribute: str = None,
-                          faces: list[int] = None, select: dict = None) -> dict:
-    "Create a Blender vertex group and put weights in it - which NOTHING in the addon could do. BY POSITION TOO: by_axis {axis X|Y|Z, from, to, weightFrom (default 1), weightTo (default 0), space WORLD|LOCAL} gives every vertex (or just `vertices`) a weight from where it sits - weightFrom at `from`, weightTo at `to`, linear between, clamped beyond - which is how a soft body's base is pinned under a loose top, since no op returns vertex positions to weight by index. bl_list_vertex_groups, bl_normalize_weights and bl_transfer_weights all operate on vertex groups and nothing created one, so a rig imported with weights could be normalised and a rig built here could not be weighted at all. THE POSTCONDITION IS THE WEIGHTS, NOT THE GROUP: a group that exists with every weight at zero deforms nothing and reads back identically to a working one in bl_list_vertex_groups, so this reports verticesWithNonZeroWeight - the number that decides whether anything actually moves - and says so outright when every weight written was zero. Membership and a zero weight are DIFFERENT states and are distinguished: vg.weight() raises for a vertex outside the group rather than returning 0, so a vertex not in the group at all cannot be normalised or transferred. A duplicate group name gives the NEW group a .001 suffix and leaves the incumbent alone, uniformly on every build - unlike object renaming, which reverses across the 3.6/4.x line - and it is reported rather than refused. all_vertices weights every vertex; exclusive then takes them out of every other group (otherGroupsCleared names each) - a rigid piece on one bone. from_attribute takes each weight from a FLOAT point attribute, clamped to 0-1 and counted. FACES (1.5.4): faces [indices] or select {bl_select_faces' own keys, e.g. axis, direction, angle, material} weight the union of those faces' vertices; the reply's viaFaces says how many faces and vertices that came to. Excludes vertices and weights."
+                          faces: list[int] = None, select: dict = None, vertices_file: str = None,
+                          weights_file: str = None, vertex_groups: dict[str, str | float | bool] = None) -> dict:
+    "Create a Blender vertex group and put weights in it - which NOTHING in the addon could do. BY POSITION TOO: by_axis {axis X|Y|Z, from, to, weightFrom (default 1), weightTo (default 0), space WORLD|LOCAL} gives every vertex (or just `vertices`) a weight from where it sits - weightFrom at `from`, weightTo at `to`, linear between, clamped beyond - which is how a soft body's base is pinned under a loose top, since no op returns vertex positions to weight by index. bl_list_vertex_groups, bl_normalize_weights and bl_transfer_weights all operate on vertex groups and nothing created one, so a rig imported with weights could be normalised and a rig built here could not be weighted at all. THE POSTCONDITION IS THE WEIGHTS, NOT THE GROUP: a group that exists with every weight at zero deforms nothing and reads back identically to a working one in bl_list_vertex_groups, so this reports verticesWithNonZeroWeight - the number that decides whether anything actually moves - and says so outright when every weight written was zero. Membership and a zero weight are DIFFERENT states and are distinguished: vg.weight() raises for a vertex outside the group rather than returning 0, so a vertex not in the group at all cannot be normalised or transferred. A duplicate group name gives the NEW group a .001 suffix and leaves the incumbent alone, uniformly on every build - unlike object renaming, which reverses across the 3.6/4.x line - and it is reported rather than refused. all_vertices weights every vertex; exclusive then takes them out of every other group (otherGroupsCleared names each) - a rigid piece on one bone. from_attribute takes each weight from a FLOAT point attribute, clamped to 0-1 and counted. FACES (1.5.4): faces [indices] or select {bl_select_faces' own keys, e.g. axis, direction, angle, material} weight the union of those faces' vertices; the reply's viaFaces says how many faces and vertices that came to. Excludes vertices and weights. vertices_file (a .npy of indices, a .json list, or a .npz with 'indices' and optional 'weights') and weights_file are read on the Blender side, so a large mask is not sent inline."
     return _blender("set_vertex_weights", object=object, group=group, vertices=vertices,
                     weight=weight, weights=weights, mode=mode, create=create, remove=remove,
                     byAxis=by_axis, allVertices=all_vertices, exclusive=exclusive, byRadius=by_radius,
@@ -5753,7 +6586,8 @@ def bl_set_vertex_weights(object: str, group: str = None, vertices: list = None,
                     repeat=repeat, expand=expand, deleteGroups=delete_groups, armature=armature, lock=lock,
                     groups=groups, steps=steps, threshold=threshold, keepSingle=keep_single, offset=offset, gain=gain,
                     autoAssign=auto_assign, autoRemove=auto_remove, fromAttribute=from_attribute,
-                    faces=faces, select=select)
+                    faces=faces, select=select, verticesFile=vertices_file, weightsFile=weights_file,
+                    vertexGroups=vertex_groups)
 
 
 @mcp.tool()
@@ -5778,16 +6612,18 @@ def bl_normalize_weights(object_name: str, max_influences: int = None,
 @mcp.tool()
 def bl_transfer_weights(source: str, destination: str,
                         mapping: str = "POLYINTERP_NEAREST", only_groups: list = None,
-                        exclude_groups: list = None, destination_mask: str = None) -> dict:
-    "Copy vertex weights from one Blender mesh onto another by proximity - the op a retopology or LOD pass needs."
+                        exclude_groups: list = None, destination_mask: str = None, stats_limit: int = None,
+                        clear_unmatched: bool = None) -> dict:
+    "Copy vertex weights from one Blender mesh onto another by proximity - the op a retopology or LOD pass needs. Both meshes are matched with their deforming armatures in REST pose (put back after; restPose says which). weightStats lists the weighted groups, most-weighted first, up to stats_limit (default 20; 0 for none). unmatchedGroups names the destination's weighted skeleton groups the source has none for; clear_unmatched removes them."
     return _blender("transfer_weights", source=source, destination=destination, mapping=mapping,
-                    onlyGroups=only_groups, excludeGroups=exclude_groups, destinationMask=destination_mask)
+                    onlyGroups=only_groups, excludeGroups=exclude_groups, destinationMask=destination_mask,
+                    statsLimit=stats_limit, clearUnmatched=clear_unmatched)
 
 
 @mcp.tool()
 def bl_purge_orphans(confirm: bool = False, recursive: bool = False, only: list = None,
                      clear_fake_user: bool = None, dry_run: bool = False, preview_id: str = None,
-                     preview_ttl_seconds: int = None) -> dict:
+                     preview_ttl_seconds: int = None, max_reported: int = None) -> dict:
     "Delete every Blender datablock with no users and no fake user, NOW, without saving - and report what went, by type and by name. This is the ACT half of a report bl_file_info has always given: its purgeNote says a save deletes unlinked datablocks, and until 2026-09-08 nothing could act on that without either writing the file or clearing the scene. It is also why there is no bl_delete_material or bl_delete_image: Blender's lifecycle is unlink-then-purge, so a datablock with users cannot be removed without breaking what uses it and one without users costs nothing until the file is written - per-type deleters would be the wrong shape and this is the Outliner's own Purge. confirm:true is REQUIRED, matching bl_destroy_collection, because an unlinked material somebody spent an hour on looks exactly like scratch from here. With dry_run=True it previews what would go and returns a preview_id, no confirm needed; preview_id alone commits exactly that list in place of confirm. recursive repeats until nothing more is unused, reaching datablocks orphaned only because the first pass removed their last user - a deep clean, and more than a caller tidying up usually expects, so it is off by default. Counts are a before-and-after difference rather than the purge call's own return, because that return varies by build. ONLY SCOPES IT: only=['materials:Rust', 'node_groups:Leaves'] (the 'type:name' shape bl_file_info's orphans and purgedNames print, or a bare name when one datablock carries it) removes exactly those and leaves every other orphan - the file-wide pass takes a material made a moment ago and not yet assigned. Still unlink-then-purge: a named datablock with users, a fake user, a missing or an ambiguous name refuses the whole call, naming what uses it and how to unlink it; namesFreed confirms each name is free again (a re-create gets it back, not '.001'). This is how a material, node group, texture, world, font or action made through the bridge is removed on its own. clear_fake_user=true (only with `only`) clears the fake user on the NAMED datablocks and purges them - bl_create_action sets one by default, so without it an action can never be removed; without `only` it is refused."
     if preview_id:
         return (_preview_commit_refusal(preview_id, confirm=confirm, recursive=recursive, only=only,
@@ -5795,7 +6631,8 @@ def bl_purge_orphans(confirm: bool = False, recursive: bool = False, only: list 
                                         preview_ttl_seconds=preview_ttl_seconds)
                 or _blender("purge_orphans", previewId=preview_id))
     return _blender("purge_orphans", confirm=confirm, recursive=recursive, only=only,
-                    clearFakeUser=clear_fake_user, dryRun=dry_run or None, previewTtlSeconds=preview_ttl_seconds)
+                    clearFakeUser=clear_fake_user, dryRun=dry_run or None, previewTtlSeconds=preview_ttl_seconds,
+                    maxReported=max_reported)
 
 
 @mcp.tool()
@@ -5832,17 +6669,20 @@ def bl_load_image(filepath: str, name: str = None, colorspace: str = None, fake_
     return _blender("load_image", filepath=filepath, name=name, colorspace=colorspace, fakeUser=fake_user)
 
 
+@_closed
 class _FitMm(TypedDict, total=False):           # ops_print.op_print_scale fitMm: any of the three, in mm
     x: float
     y: float
     z: float
 
 
+@_closed
 class _ShellHoles(TypedDict, total=False):      # ops_print._HOLE_KEYS
     count: int
     diameterMm: float
 
 
+@_closed
 class _SplitPins(TypedDict, total=False):       # ops_print._PIN_KEYS
     diameterMm: float
     lengthMm: float
@@ -5851,6 +6691,7 @@ class _SplitPins(TypedDict, total=False):       # ops_print._PIN_KEYS
     perCut: int
 
 
+@_closed
 class _MountPost(TypedDict, total=False):       # ops_print._POST_KEYS
     atMm: Required[list[float]]
     direction: str | list[float]
@@ -5861,11 +6702,13 @@ class _MountPost(TypedDict, total=False):       # ops_print._POST_KEYS
     embedMm: float
 
 
+@_closed
 class _CutPlane(TypedDict, total=False):        # ops_print._PLANE_KEYS
     pointMm: Required[list[float]]
     normal: str | list[float]
 
 
+@_closed
 class _LoopCut(TypedDict, total=False):         # ops_print._LOOP_KEYS
     edges: list[int]
     seam: bool
@@ -5874,6 +6717,7 @@ class _LoopCut(TypedDict, total=False):         # ops_print._LOOP_KEYS
     depthMm: float
 
 
+@_closed
 class _PinHinge(TypedDict, total=False):        # ops_print._HINGE_KEYS
     fromMm: Required[list[float]]
     toMm: Required[list[float]]
@@ -6043,6 +6887,20 @@ def bl_compose_maps(layers: list[_ComposeLayer], object: str = None, folder: str
 
 
 @mcp.tool()
+def bl_bake_worn_metal(object: str, folder: str, pattern: str = None, size: int = None, samples: int = None,
+                       margin: int = None, uv_layer: str = None, source: str = None, extrusion: float = None,
+                       cage: str = None, max_ray_distance: float = None, body_color: list[float] = None,
+                       body_roughness: float = None, weathering: dict[str, Any] = None, material: str = None,
+                       assign: bool = None, overwrite: bool = None, body_metallic: float = None) -> dict:
+    "Bake a worn-metal material for a Blender metal part in one call: paint chipped to bare steel on the edges and corners (or bare worn metal), base color, roughness, metallic and normal maps, a packed ORM, wired into a new Principled material. See mif_help."
+    return _blender("bake_worn_metal", object=object, folder=folder, pattern=pattern, size=size, samples=samples,
+                    margin=margin, uvLayer=uv_layer, source=source, extrusion=extrusion, cage=cage,
+                    maxRayDistance=max_ray_distance, bodyColor=body_color, bodyRoughness=body_roughness,
+                    bodyMetallic=body_metallic, weathering=weathering, material=material, assign=assign, overwrite=overwrite,
+                    _timeout=600.0, _job_timeout=570.0)
+
+
+@mcp.tool()
 def bl_resize_image(image: str, width: int, height: int, filepath: str = None, format: str = None,
                     colorspace: str = None, overwrite: bool = None, pack: bool = None) -> dict:
     "Resize a Blender image read from a file to an exact width and height and re-encode it (filepath, format PNG, TARGA, OPEN_EXR, JPEG); pack packs the file. Replies sizes before and after, and the written file read back."
@@ -6116,8 +6974,47 @@ def bl_describe_op(op: str = None, node_type: str = None) -> dict:
             reply = dict(reply, askedAs=op.strip(),
                          spellingNote="%s is the tool; it posts the add-on op '%s'. bl_batch takes either name in "
                                       "an entry's op." % (op.strip(), posted))
+        return _describe_tool_keys(reply, op.strip())
+    return _describe_tool_keys(_blender("describe_op", op=op), None)
+
+
+def _describe_tool_keys(reply, tool):
+    """A describe_op reply with the MCP tool's own spelling of every key. FOUND 2026-12-02: describe_op reads the add-on
+    guard, so it answered preserveVolume, loopNear and keepBoundary, while bl_smooth_vertices and its kind take
+    preserve_volume and refuse the add-on's spelling - a caller who copied the keys was refused. The map is read off the
+    tool's own _blender call (_op_param_names, the one mif_call and bl_batch translate with), so it is the schema the
+    tool takes, not a rule about case: each params row gets toolKey (null when the tool does not expose that key), and
+    toolKeys is the whole {add-on key: tool parameter} map."""
+    if not isinstance(reply, dict) or not reply.get("ok") or not isinstance(reply.get("op"), str):
         return reply
-    return _blender("describe_op", op=op)
+    op = reply["op"]
+    tool = tool or "bl_" + op
+    if _bl_tool_op(tool) != op:
+        return dict(reply, keysNote="no MCP tool named %s posts this op: send the add-on keys in params through "
+                                    "bl_batch or mif_call." % tool)
+    names = _op_param_names("blender", op, None if tool == "bl_" + op else tool)
+    feeds = {}
+    for param, key in names.items():
+        feeds.setdefault(key, []).append(param)
+    to_tool = {k: ps[0] for k, ps in feeds.items() if len(ps) == 1}       # an add-on key two parameters feed: neither
+    # AN ADD-ON KEY THE TOOL TAKES AS A SPELLING OF ITS OWN (FOUND 2026-12-03: sources, newName, frameStart): the tool
+    # accepts it and renames it (_TOOL_SPELLINGS, the object/object_name pair), so its toolKey is the parameter it
+    # becomes - never null for a key a call can carry.
+    spellings = dict(_TOOL_SPELLINGS.get(tool) or {})
+    spellings.update(_pair_aliases(tool))
+    for k in (reply.get("acceptedKeys") if isinstance(reply.get("acceptedKeys"), list) else []):
+        if isinstance(k, str) and k not in to_tool and spellings.get(k) in names:
+            to_tool[k] = spellings[k]
+    rows = reply.get("params")
+    if isinstance(rows, list):
+        rows = [dict(r, toolKey=to_tool.get(r.get("key"))) if isinstance(r, dict) else r for r in rows]
+    accepted = reply.get("acceptedKeys") if isinstance(reply.get("acceptedKeys"), list) else []
+    missing = sorted(k for k in accepted if k not in to_tool)
+    note = ("params[].key and acceptedKeys are the add-on's spelling, which bl_batch entries and mif_call take; the MCP "
+            "tool %s takes params[].toolKey and refuses the add-on spelling." % tool)
+    if missing:
+        note += " Not on the tool (toolKey null): %s - send those through bl_batch." % ", ".join(missing)
+    return dict(reply, params=rows, tool=tool, toolKeys=to_tool, keysNote=note)
 
 
 @mcp.tool()
@@ -6184,7 +7081,16 @@ def bl_add_modifier(object_name: str = None, type: str = None, modifier: str = N
                     hollow: bool = None, memory_budget_gb: float = None) -> dict:
     "Add a modifier to a Blender object's stack - the write half of bl_list_modifiers. The response's facesFold is true when this modifier made faces fold over themselves (triangleOverlapAfter above 1.02: a render-only defect every count misses, typically a bevel wider than half a thin wall after a boolean - put a TRIANGULATE modifier before it). A mesh takes every type; a curve or text takes 28 (ARRAY, BEVEL, SOLIDIFY, SCREW, SUBSURF, WELD, SIMPLE_DEFORM, CAST and more, not the ones that need mesh data); a lattice only deforming ones; a Grease Pencil object the GREASE_PENCIL_* types and LINEART (GP_* on Blender 3.6 and 4.2). A type the object cannot take is refused naming its type. `settings` takes the curated camelCase names or any writable RNA property of the modifier by its identifier (foam_layer_name, limit_method, use_axis) - the path bl_set_modifier uses - and a setting that refuses removes the new modifier again. A SOLIDIFY that would make a second inward shell inside a closed mesh is refused, naming bl_transform_selection's SHRINK_FATTEN to grow it; hollow true keeps the cavity, for a wall to cut through or a shell to print. boundsWarning says when the modifier made the evaluated bounds jump past 2x either way (boundsBefore, boundsAfter, boundsRatio); `modifier` names the new modifier in this call (when omitted, the type in title case, e.g. Bevel), read back by bl_list_modifiers; object_name is the object it goes on. SMOOTH, LAPLACIANSMOOTH and CORRECTIVE_SMOOTH reply smoothMove {largestVertexMoveM, medianFaceAreaM2, warning} and warn when the modifier moved no vertex."
     if copy_from is not None or to is not None:
-        # COPY MODE takes no object, type, modifier or settings of its own; the add-on refuses any it is sent
+        # COPY MODE takes no object, type, modifier or settings of its own. Refused here in the tool's own names
+        # (FOUND 2026-12-10: the add-on's refusal read "copyFrom copies modifiers that exist; object belong to adding a
+        # new one - drop them", which is not a sentence and names the add-on's key, not object_name).
+        extra = [k for k, v in (("object_name", object_name), ("type", type), ("modifier", modifier),
+                                ("settings", settings), ("memory_budget_gb", memory_budget_gb)) if v is not None]
+        if extra:
+            return {"ok": False, "sent": False, "error": (
+                "%s belong%s to adding a new modifier; a copy takes copy_from and to (optionally index and hollow) - drop %s. "
+                "Nothing was sent." % (", ".join(extra[:-1]) + " and " + extra[-1] if len(extra) > 1 else extra[0],
+                                       "" if len(extra) > 1 else "s", "them" if len(extra) > 1 else "it"))}
         return _blender("add_modifier", copyFrom=copy_from, to=to, index=index, object=object_name, type=type,
                         modifier=modifier, settings=settings, hollow=hollow)
     return _blender("add_modifier", object=object_name, type=type, modifier=modifier,
@@ -6210,7 +7116,7 @@ def bl_apply_modifier(object_name: str = None, modifier: str = None, dry_run: bo
 @mcp.tool()
 def bl_set_modifier(object_name: str, modifier: str, settings: dict = None, index: int = None,
                     move: str = None, adaptive: dict = None) -> dict:
-    "Change the settings of a modifier ALREADY on a Blender object's stack, or move it (index, or move UP, DOWN, TOP or BOTTOM) - the half bl_add_modifier left write-once. `settings` takes either the curated camelCase names bl_add_modifier and bl_list_modifiers use (foamCoverage, vertexGroup, offsetObject - validated exactly as bl_add_modifier validates them) or ANY writable RNA property by its identifier (foam_layer_name, spectrum, limit_method, show_render, use_axis), read off bl_rna at call time the way bl_set_constraint is: enums validated against their own items, finite numbers only, strict booleans, a datablock pointer by NAME with Blender's poll read back, a vertex group or UV map name checked against the object. Naming one attribute twice (foamCoverage and foam_coverage) is refused. ALL OR NOTHING: every attribute is snapshotted and restored if any key refuses. The effect is MEASURED: evaluatedChanged compares the evaluated mesh before and after, and evaluatedNote says when a setting moved no vertex - right for a render toggle or a layer name. Why it exists: an Ocean's foam is a colour attribute a material reads BY NAME, and its name (foam_layer_name) was settable by no op; re-tuning choppiness or a bevel's width meant removing and re-adding the modifier. A geometry-nodes modifier's group and inputs stay with bl_assign_node_group. A FLUID MODIFIER'S SETTINGS ARE ON ITS ROLE: its own property is only fluid_type, so a key it lacks is written on the live role's struct - domain_settings, flow_settings or effector_settings - e.g. use_dissolve_smoke, dissolve_speed, use_collision_border_top, vorticity, flame_vorticity, burning_rate, use_noise, time_scale on a domain; fuel_amount, temperature, surface_distance (in grid CELLS, not metres) on a flow. A key another role owns is refused naming that role; bl_list_modifiers(rna=True) reads the role back under its identifier. A cloth's, collision's or soft body's settings are on its structs - settings, collision_settings, point_cache - sent nested ({\"collision_settings\": {\"distance_min\": 0.01}}) or flat when one struct has the key, and read back as collision_settings.distance_min; a dynamic paint modifier's are on brush_settings and, for a canvas, its active surface as canvas_surface ({\"canvas_surface\": {\"dry_speed\": 2}}). The stack evaluates top to bottom, so order is behaviour: index or move places the modifier, read back in stackBefore and stackAfter; a move Blender declines, or one that changes nothing, is refused, and with settings the move is undone if a setting refuses. SMOOTH, LAPLACIANSMOOTH and CORRECTIVE_SMOOTH reply smoothMove {largestVertexMoveM, medianFaceAreaM2, warning} and warn when the modifier moved no vertex."
+    "Change the settings of a modifier ALREADY on a Blender object's stack, or move it (index, or move UP, DOWN, TOP or BOTTOM) - the half bl_add_modifier left write-once. `settings` takes either the curated camelCase names bl_add_modifier and bl_list_modifiers use (foamCoverage, vertexGroup, offsetObject - validated exactly as bl_add_modifier validates them) or ANY writable RNA property by its identifier (foam_layer_name, spectrum, limit_method, show_render, use_axis), read off bl_rna at call time the way bl_set_constraint is: enums validated against their own items, finite numbers only, strict booleans, a datablock pointer by NAME with Blender's poll read back, a vertex group or UV map name checked against the object. Naming one attribute twice (foamCoverage and foam_coverage) is refused. ALL OR NOTHING: every attribute is snapshotted and restored if any key refuses. The effect is MEASURED: evaluatedChanged compares the evaluated mesh before and after, and evaluatedNote says when a setting moved no vertex - right for a render toggle or a layer name. Why it exists: an Ocean's foam is a colour attribute a material reads BY NAME, and its name (foam_layer_name) was settable by no op; re-tuning choppiness or a bevel's width meant removing and re-adding the modifier. A geometry-nodes modifier's group and inputs stay with bl_assign_node_group. A FLUID MODIFIER'S SETTINGS ARE ON ITS ROLE: its own property is only fluid_type, so a key it lacks is written on the live role's struct - domain_settings, flow_settings or effector_settings - e.g. use_dissolve_smoke, dissolve_speed, use_collision_border_top, vorticity, flame_vorticity, burning_rate, use_noise, time_scale on a domain; fuel_amount, temperature, surface_distance (in grid CELLS, not metres) on a flow. A key another role owns is refused naming that role; bl_list_modifiers(rna=True) reads the role back under its identifier. A cloth's, collision's or soft body's settings are on its structs - settings, collision_settings, point_cache - sent nested ({\"collision_settings\": {\"distance_min\": 0.01}}) or flat when one struct has the key, and read back as collision_settings.distance_min; a dynamic paint modifier's are on brush_settings and, for a canvas, its active surface as canvas_surface ({\"canvas_surface\": {\"dry_speed\": 2}}). The stack evaluates top to bottom, so order is behaviour: index or move places the modifier, read back in stackBefore and stackAfter; a move Blender declines, or one that changes nothing, is refused - but beside settings a no-op index or move is a note: the settings are written and the reply says moved false with moveNote; with settings the move is undone if a setting refuses. SMOOTH, LAPLACIANSMOOTH and CORRECTIVE_SMOOTH reply smoothMove {largestVertexMoveM, medianFaceAreaM2, warning} and warn when the modifier moved no vertex."
     return _blender("set_modifier", object=object_name, modifier=modifier, settings=settings, index=index,
                     move=move, adaptive=adaptive)
 
@@ -6261,6 +7167,41 @@ def bl_slide_edges(object: str, edges: list, factor: float, clamp: bool = None) 
     return _blender("slide_edges", object=object, edges=edges, factor=factor, clamp=clamp)
 
 
+@_closed
+class _HSFins(TypedDict, total=False):   # ops_kit._hs_parse: count, depth and thickness are required there
+    count: int
+    depth: float
+    thickness: float
+    span: list[float]
+    axis: str
+    center: list[float]
+    radius: float
+    phase: float
+    embed: float
+
+
+@_closed
+class _HSGroove(TypedDict):              # ops_kit._hs_parse: all three
+    faces: list[int]
+    width: float
+    depth: float
+
+
+@_closed
+class _HSFinish(TypedDict, total=False):  # bevel_edges' finish keys, plus its offset and segments
+    minAngleDeg: float
+    triangleBudget: int
+    offset: float
+    segments: int
+
+
+@mcp.tool()
+def bl_hard_surface_detail(object: str, fins: _HSFins = None, grooves: _HSGroove | list[_HSGroove] = None,
+                           finish: bool | _HSFinish = None) -> dict:
+    "Hard-surface detail on a Blender mesh in one call: radial cooling fins (count, depth, thickness, span) round an axis, panel grooves round face sets (width, depth), then a bevel plus weighted-normal finish; counts fins, grooves, bevelled edges and tris."
+    return _blender("hard_surface_detail", object=object, fins=fins, grooves=grooves, finish=finish)
+
+
 @mcp.tool()
 def bl_inset_faces(object: str, faces: list, thickness: float, depth: float = None, individual: bool = None,
                    boundary: bool = None, even: bool = None, outset: bool = None, relative_offset: bool = None,
@@ -6292,9 +7233,10 @@ def bl_join_boundary_loops(object: str, loop_a: dict = None, loop_b: dict = None
 
 @mcp.tool()
 def bl_merge_vertices(object: str, vertices: list = None, pairs: list = None, at: str = None,
-                      distance: float = None) -> dict:
+                      distance: float = None, all: bool = None) -> dict:
     "Merge chosen Blender mesh vertices: all of them into one, each of pairs [[a, b], ...], or those closer than distance among the vertices given. at CENTER (default), FIRST or LAST says where a merged vertex lands."
-    return _blender("merge_vertices", object=object, vertices=vertices, pairs=pairs, at=at, distance=distance)
+    return _blender("merge_vertices", object=object, vertices=vertices, pairs=pairs, at=at, distance=distance,
+                    all=all)
 
 
 @mcp.tool()
@@ -6308,18 +7250,26 @@ def bl_offset_edges(object: str, edges: list, distance: float = None, side_face:
                     newName=new_name, samples=samples, lift=lift)
 
 
+@_closed
+class _OutlineInflate(TypedDict, total=False):   # ops_create._inflate_spec
+    profile: Literal["circle", "ellipse"]
+    depthScale: float
+    minThickness: float
+
+
 @mcp.tool()
 def bl_mesh_from_outline(outline: list = None, name: str = None, holes: list = None, height: float = None, plane: str = None,
                          edge_length: float = None, materials: dict = None, uv_scale: float = None,
                          boundary_group: str = None, location: list = None, rotation: list = None, scale: list = None,
                          collection: str = None, take_over_name: bool = None,
                          template: Literal["CAPE", "MANTLE", "HOOD", "COLLAR"] = None,
-                         cut: Literal["SECTOR", "TRAPEZOID"] = None, size: dict[str, float] = None) -> dict:
-    "A Blender mesh from a 2D outline [[x, y], ...] (and holes): a flat panel, or with height a closed slab with top, side and bottom slots and world-density UVs. edge_length adds an inner lattice (cloth). plane XY, XZ or YZ. template (cut, size) gives garment panels and seam pairs."
+                         cut: Literal["SECTOR", "TRAPEZOID"] = None, size: dict[str, float] = None,
+                         inflate: bool | _OutlineInflate = None) -> dict:
+    "A Blender mesh from a 2D outline [[x, y], ...] (and holes): a flat panel, or with height a closed slab with top, side and bottom slots and world-density UVs. edge_length adds an inner lattice (cloth). plane XY, XZ or YZ. template (cut, size) gives garment panels and seam pairs. inflate (with edge_length) lifts it into a rounded solid by its own inscribed radius."
     return _blender("mesh_from_outline", outline=outline, name=name, holes=holes, height=height, plane=plane,
                     edgeLength=edge_length, materials=materials, uvScale=uv_scale, boundaryGroup=boundary_group,
                     location=location, rotation=rotation, scale=scale, collection=collection,
-                    takeOverName=take_over_name, template=template, cut=cut, size=size)
+                    takeOverName=take_over_name, template=template, cut=cut, size=size, inflate=inflate)
 
 
 @mcp.tool()
@@ -6358,12 +7308,12 @@ def bl_build_vehicle_body(bottom: list, belt: list, half_width: list, roof: list
 
 
 @mcp.tool()
-def bl_build_lathe(profile: list, name: str = None, segments: int = None, axis: str = None, caps: bool = None,
+def bl_build_lathe(profile: list, name: str = None, segments: int = None, axis: str = None, caps: bool | str = None,
                    smooth: bool = None, uv_scale: float = None, material: str = None, location: list = None,
                    rotation: list = None, scale: list = None, collection: str = None,
                    take_over_name: bool = None, lightmap: bool = None, direction: list = None, bone: dict = None,
                    closed_profile: bool = None, thickness: float = None) -> dict:
-    "Revolve a profile [[r, h], ...] round an axis into a Blender solid of revolution (a can, a bottle, a post) whose every face points out, checked by signed volume. r 0 is a pole; caps close open ends. Any axis: direction [x,y,z] or bone {armature, bone}; closed_profile welds a looped profile; thickness walls an open one."
+    "Revolve a profile [[r, h], ...] round an axis into a Blender solid of revolution (a can, a bottle, a post) whose every face points out, checked by signed volume. r 0 is a pole; caps close open ends (\"quads\": all quads). Any axis: direction [x,y,z] or bone {armature, bone}; closed_profile welds a looped profile; thickness walls an open one."
     return _blender("build_lathe", profile=profile, name=name, segments=segments, axis=axis, caps=caps, smooth=smooth,
                     uvScale=uv_scale, material=material, location=location, rotation=rotation, scale=scale,
                     collection=collection, takeOverName=take_over_name, lightmap=lightmap, direction=direction,
@@ -6414,11 +7364,13 @@ def bl_conform_sheet(object: str, mode: str = None, axis: _BendAxis = None, radi
 
 
 @_closed
-class _SdfChain(TypedDict, total=False):       # ops_create._sdf_elements: points, radii OR radius, smoothPath
+class _SdfChain(TypedDict, total=False):       # ops_create._sdf_elements: points, radii OR radius, smoothPath, aspects, up
     points: Required[list[list[float]]]
     radii: list[float]
     radius: float
     smoothPath: bool
+    aspects: list[float]
+    up: list[float]
 
 
 @_closed
@@ -6437,10 +7389,10 @@ class _SdfBox(TypedDict, total=False):
 @mcp.tool()
 def bl_sdf_union(chains: list[_SdfChain] = None, spheres: list[_SdfSphere] = None, boxes: list[_SdfBox] = None,
                  smooth: float = None, voxel_size: float = None, max_voxels: int = None, name: str = None,
-                 location: list[float] = None, collection: str = None) -> dict:
-    "Fuse capsule chains (points with a radius each), spheres and boxes with a smooth minimum into ONE closed Blender mesh - roots filleted into a trunk, limbs into a body - meshed from the field, not from joined shells. Call mif_help(\"bl_sdf_union\") first."
+                 location: list[float] = None, collection: str = None, file: str = None) -> dict:
+    "A creature's, animal's or organic body in Blender: fuse capsule chains (points with a radius each), spheres and boxes with a smooth minimum into ONE closed mesh - limbs, tail and neck filleted into a body, roots into a trunk - meshed from the field, not from joined curve tubes or shells. file: a .json {chains, spheres, boxes} or .npz of arrays instead of the inline lists. Call mif_help(\"bl_sdf_union\") first."
     return _blender("sdf_union", chains=chains, spheres=spheres, boxes=boxes, smooth=smooth, voxelSize=voxel_size,
-                    maxVoxels=max_voxels, name=name, location=location, collection=collection)
+                    maxVoxels=max_voxels, name=name, location=location, collection=collection, file=file)
 
 
 @_closed
@@ -6481,16 +7433,29 @@ def bl_build_tube(radius: float, points: list = None, start: list = None, end: l
                   smooth: bool = None, uv_scale: float = None, material: str = None, name: str = None,
                   location: list = None, rotation: list = None, scale: list = None, collection: str = None,
                   take_over_name: bool = None, surface: str = None, lift: float = None, step: float = None,
-                  hang_ends: list = None, end_caps: str | list = None, stoppers: list = None,
+                  hang_ends: list = None, end_caps: str | list | bool = None, stoppers: list = None,
                   smooth_path: bool = None, path_samples: int = None, ends: str = None, strands: int | list = None,
                   twist: float = None, lightmap: bool = None) -> dict:
     "A round Blender tube along points (closed for a neon loop), laid on a surface mesh lift off it, or hanging between start and end with sag (a catenary): a cable, a pipe, a drawcord. Capped into a closed solid that faces out. smooth_path=True curves it through the points, ends FLAT, ROUND or OPEN finishes it, and strands (a count, or a list of radius, offset and angle) with twist lays a bundle or braid of cables as one object."
-    return _blender("build_tube", radius=radius, points=points, start=start, end=end, sag=sag,
+    # END_CAPS TRUE MEANS CAPS: end_caps is a cord's end style (NONE|KNOT|AGLET|STOPPER), and a
+    # model closing the tube's ends sent endCaps=True, refused as no style. A yes/no is caps' own value, so it goes there
+    # when caps was not given, and argsRenamed says so.
+    moved = None
+    if isinstance(end_caps, bool):
+        if caps is not None and caps != end_caps:
+            return {"ok": False, "sent": False, "error": "end_caps=%s is a yes/no, which is caps' value, and caps=%s says "
+                    "the other - give one. end_caps itself takes a cord-end style: NONE, KNOT, AGLET or STOPPER (or "
+                    "[start, end]). Nothing was sent." % (end_caps, caps)}
+        caps, end_caps, moved = end_caps, None, {"end_caps": "caps"}
+    res = _blender("build_tube", radius=radius, points=points, start=start, end=end, sag=sag,
                     samples=samples, sides=sides, closed=closed, caps=caps, smooth=smooth, uvScale=uv_scale,
                     material=material, name=name, location=location, rotation=rotation, scale=scale,
                     collection=collection, takeOverName=take_over_name, surface=surface, lift=lift, step=step,
                     hangEnds=hang_ends, endCaps=end_caps, stoppers=stoppers, smoothPath=smooth_path,
                     pathSamples=path_samples, ends=ends, strands=strands, twist=twist, lightmap=lightmap)
+    if moved and isinstance(res, dict):
+        res = dict(res, argsRenamed=dict(res.get("argsRenamed") or {}, **moved))
+    return res
 
 
 @mcp.tool()
@@ -6564,12 +7529,14 @@ def bl_build_body(armature: str = None, bones: dict = None, preset: str = None, 
                   torso: list = None, arms: list = None, legs: list = None, finger_curl: float = None,
                   subdivisions: int = None, game_ready=None, create_armature: bool = None, bind: bool = None,
                   material: str = None, name: str = None, collection: str = None, take_over_name: bool = None,
-                  memory_budget_gb: float = None) -> dict:
-    "A Blender body with clean joins on a skeleton (armature) or a preset (adult, slim, heavy, child): a quad cage lofted from width and depth tables, limbs joined through quad holes, hands and feet, fitted and subdivided."
+                  memory_budget_gb: float = None, location: list[float] = None, facing: str | float = None,
+                  face_towards: list[float] = None) -> dict:
+    "A Blender body with clean joins on a skeleton (armature) or a preset (adult, slim, heavy, child): a quad cage lofted from width and depth tables, limbs joined through quad holes, hands and feet, fitted and subdivided. Without an armature, location and facing (or face_towards) place it as a stand-in figure, its height and front read back."
     return _blender("build_body", armature=armature, bones=bones, preset=preset, height=height, torso=torso, arms=arms,
                     legs=legs, fingerCurl=finger_curl, subdivisions=subdivisions, gameReady=game_ready,
                     createArmature=create_armature, bind=bind, material=material, name=name, collection=collection,
-                    takeOverName=take_over_name, memoryBudgetGB=memory_budget_gb)
+                    takeOverName=take_over_name, memoryBudgetGB=memory_budget_gb, location=location, facing=facing,
+                    faceTowards=face_towards)
 
 
 @mcp.tool()
@@ -6611,6 +7578,16 @@ def bl_build_applique(target: str, origin: list, direction: list, outline: list,
                     spin=spin, resolution=resolution, lift=lift, thickness=thickness, bottom=bottom, reach=reach,
                     material=material, sideMaterial=side_material, smooth=smooth, evaluated=evaluated, name=name,
                     collection=collection, takeOverName=take_over_name)
+
+
+@mcp.tool()
+def bl_build_armor_plate(ridge: list[list[float]], edge: list[list[float]], center: list[float], depth: float, arch: float = None,
+                         thickness: float = None, columns: int = None, rows: int = None, clearance_target: str = None,
+                         clearance: float = None, name: str = None, collection: str = None) -> dict:
+    "Build a thin curved Blender plate over a limb (a layered shoulder plate): ridge [[x, z], ...] its top and edge [[x, z], ...] its bottom seen from the front, center's y the ridge depth, depth front to back, arch the cross-section's steepness, thickness inward. Every curve point is a column, so pointed edges stay. clearance_target reports the smallest clearance to the limb (clearancePass against clearance)."
+    return _blender("build_armor_plate", ridge=ridge, edge=edge, center=center, depth=depth, arch=arch,
+                    thickness=thickness, columns=columns, rows=rows, clearanceTarget=clearance_target,
+                    clearance=clearance, name=name, collection=collection)
 
 
 @mcp.tool()
@@ -6695,6 +7672,7 @@ def bl_subdivide_mesh(object: str, faces: list = None, edges: list = None, all: 
                     quadCorner=quad_corner, fractal=fractal, seed=seed)
 
 
+@_closed
 class _SculptDetail(TypedDict, total=False):   # ops_sculpt2.DETAIL_KEYS: the sculpt brush's dynamic-topology detail
     type: Literal["RELATIVE", "CONSTANT", "BRUSH", "MANUAL"]
     size: float
@@ -6703,6 +7681,7 @@ class _SculptDetail(TypedDict, total=False):   # ops_sculpt2.DETAIL_KEYS: the sc
     refine: Literal["SUBDIVIDE", "COLLAPSE", "SUBDIVIDE_COLLAPSE"]
 
 
+@_closed
 class _DensityBins(TypedDict, total=False):   # ops_retopo.BINS_KEYS: retopo_density_map's bands along an axis
     axis: Literal["X", "Y", "Z"]
     step: float
@@ -6760,12 +7739,14 @@ def bl_retopo_density_map(object: str, target: float = None, band: list[float] =
                     attribute=attribute, listLimit=list_limit)
 
 
+@_closed
 class _SculptPathCurve(TypedDict, total=False):
     object: str
     spline: int
     resolution: int
 
 
+@_closed
 class _SculptTexture(TypedDict, total=False):
     image: str
     mapping: Literal["AREA_PLANE", "UV"]
@@ -6867,21 +7848,23 @@ def bl_symmetrize_mesh(object: str, mode: str = None, axis: str = None, directio
 @mcp.tool()
 def bl_smooth_vertices(object: str, vertices: list = None, vertex_group: str = None, min_weight: float = None,
                        iterations: int = None, factor: float = None, axes: str = None, keep_boundary: bool = None,
-                       laplacian: bool = None, preserve_volume: bool = None) -> dict:
-    "Smooth a region of a Blender mesh - vertices, a vertex group or all - by iterations and factor along chosen axes, boundary kept, optionally Laplacian; displacement read back. See mif_help."
+                       laplacian: bool = None, preserve_volume: bool = None, weighted: bool = None,
+                       implicit_strength: float = None) -> dict:
+    "Smooth a region of a Blender mesh - vertices, a vertex group or all - by iterations and factor along chosen axes, boundary kept, optionally Laplacian; displacement read back. weighted scales each vertex's step by its vertex_group weight; implicit_strength smooths out that length in one solve. See mif_help."
     return _blender("smooth_vertices", object=object, vertices=vertices, vertexGroup=vertex_group,
                     minWeight=min_weight, iterations=iterations, factor=factor, axes=axes, keepBoundary=keep_boundary,
-                    laplacian=laplacian, preserveVolume=preserve_volume)
+                    laplacian=laplacian, preserveVolume=preserve_volume, weighted=weighted,
+                    implicit=None if implicit_strength is None else {"strength": implicit_strength})
 
 
 @mcp.tool()
 def bl_snap_to_surface(object: str, target: str, vertices: list = None, vertex_group: str = None, mode: str = None,
                        axis: str = None, offset: float = None, outside_only: bool = None,
-                       max_distance: float = None, riders: list = None) -> dict:
+                       max_distance: float = None, riders: list = None, target_materials: list = None) -> dict:
     "Snap a Blender mesh's vertices onto another mesh's surface: NEAREST, PROJECT_NORMAL or PROJECT_AXIS, an offset along the surface normal, outside_only to push out only. Reports the vertices that found no surface. riders carry meshes lying on it along."
     return _blender("snap_to_surface", object=object, target=target, vertices=vertices, vertexGroup=vertex_group,
                     mode=mode, axis=axis, offset=offset, outsideOnly=outside_only, maxDistance=max_distance,
-                    riders=riders)
+                    riders=riders, targetMaterials=target_materials)
 
 
 @mcp.tool()
@@ -6913,6 +7896,7 @@ def bl_subdivide_multires(object: str, mode: str = None, levels: int = None, mod
                     memoryBudgetGB=memory_budget_gb, dryRun=dry_run or None, _timeout=900)
 
 
+@_closed
 class _CloudSample(TypedDict, total=False):
     object: str
     count: int
@@ -7129,17 +8113,18 @@ def bl_add_accessory_physics(object: str, body: str, cage_density: float = None,
 def bl_wrap_to_target(object: str = None, target: str = None, wrap_method: str = None, offset: float = None,
                       pins: dict = None, landmarks: list = None, landmark_radius: float = None,
                       smooth_iterations: int = None, reach: float = None, dry_run: bool = None, preview_id: str = None,
-                      preview_ttl_seconds: int = None) -> dict:
-    "Fit a Blender mesh onto a target surface keeping its topology (a template head onto a scan): landmark pairs moved first, pinned vertices held, relaxed and re-projected; the distance to the target before and after. With dry_run=True it previews each change with its value before and returns a preview_id; preview_id alone commits it, refused if anything changed since."
+                      preview_ttl_seconds: int = None, hold_sharp: float = None) -> dict:
+    "Fit a Blender mesh onto a target surface keeping its topology (a template head onto a scan): landmark pairs moved first, pinned vertices held, relaxed and re-projected; the distance to the target before and after. hold_sharp (0-1) keeps that share of the sharpest vertices out of the relax; relaxMoved says how far the relax moved them. With dry_run=True it previews each change with its value before and returns a preview_id; preview_id alone commits it, refused if anything changed since."
     if preview_id:
         return (_preview_commit_refusal(preview_id, object=object, target=target, wrap_method=wrap_method,
                                         offset=offset, pins=pins, landmarks=landmarks,
                                         landmark_radius=landmark_radius, smooth_iterations=smooth_iterations,
-                                        reach=reach, dry_run=dry_run, preview_ttl_seconds=preview_ttl_seconds)
+                                        reach=reach, dry_run=dry_run, preview_ttl_seconds=preview_ttl_seconds,
+                                        hold_sharp=hold_sharp)
                 or _blender("wrap_to_target", previewId=preview_id))
     return _blender("wrap_to_target", object=object, target=target, wrapMethod=wrap_method, offset=offset, pins=pins,
                     landmarks=landmarks, landmarkRadius=landmark_radius, smoothIterations=smooth_iterations,
-                    reach=reach, dryRun=dry_run or None, previewTtlSeconds=preview_ttl_seconds)
+                    reach=reach, dryRun=dry_run or None, previewTtlSeconds=preview_ttl_seconds, holdSharp=hold_sharp)
 
 
 @mcp.tool()
@@ -7158,21 +8143,23 @@ def bl_transfer_by_uv(object: str, source: str, uv_map: str = None, source_uv_ma
                     weldDistance=weld_distance, levels=levels, evaluated=evaluated)
 
 @mcp.tool()
-def bl_loft_garment(body: str, rings: list = None, armature: str = None, segments: int = None, ease: float = None,
+def bl_loft_garment(body: str = None, rings: list = None, armature: str = None, segments: int = None, ease: float = None,
                     offset: float = None, edge_length: float = None, evaluated: bool = None, name: str = None,
                     collection: str = None, garment: str = None, ease_table: dict = None, axis=None,
                     center: list = None, limb: dict = None, max_width_ratio: float = None,
                     limb_clip: float | Literal["LOOP"] = None, targets: list = None,
                     cast: Literal["FIRST", "OUTERMOST"] = None, hull: bool = None, profile=None, opening: dict = None,
                     thickness: float = None, crease_hem: bool | float = None, hem: list = None,
-                    last: dict = None) -> dict:
-    "Loft a Blender garment through body rings. Rings at bones, an axis or a limb; last {foot, ...} builds a boot. Each ring is the body's own cross-section there, eased out; targets/cast/hull, profile, opening, thickness, crease_hem and hem shape it. See mif_help."
+                    last: dict = None, outline: list = None, curl: float = None, rows: int = None,
+                    facing: Literal["-Y", "+Y"] = None, weld: dict = None) -> dict:
+    "Loft a Blender garment through body rings. Rings at bones, an axis or a limb; last {foot, ...} builds a boot; outline [[z, xLeft, xRight, y], ...] with hem [[x, z], ...] builds a hanging panel without a body; curl, rows, facing, thickness and weld shape it. Each ring is the body's own cross-section there, eased out; targets/cast/hull, profile, opening, thickness, crease_hem and hem shape it. See mif_help."
     return _blender("loft_garment", body=body, armature=armature, rings=rings, segments=segments, ease=ease,
                     offset=offset, edgeLength=edge_length, evaluated=evaluated, name=name, collection=collection,
                     garment=garment, easeTable=ease_table, axis=axis, center=center, limb=limb,
                     maxWidthRatio=max_width_ratio, limbClip=limb_clip, targets=targets, cast=cast, hull=hull,
                     profile=profile, opening=opening, thickness=thickness, creaseHem=crease_hem, hem=hem,
-                    mode="LAST" if last is not None else None, last=last)
+                    mode="LAST" if last is not None else ("OUTLINE" if outline is not None else None), last=last,
+                    outline=outline, curl=curl, rows=rows, facing=facing, weld=weld)
 
 
 @mcp.tool()
@@ -7296,6 +8283,14 @@ def bl_pose_coverage(garment: str, body: str, frames: list, compare_to: str = No
 
 
 @mcp.tool()
+def bl_top_coverage(garment: str, body: str, region: dict[str, Any] = None, reach: float = None, max_angle: float = None,
+                    limit: int = None) -> dict:
+    "Where a worn Blender garment leaves a body's top open, as seen from above: a ray straight up from each upward-facing body face (within max_angle of up, default 60; region leaves the head out) must meet the garment within reach. coveredShare by area and the open patches by position. Read-only."
+    return _blender("top_coverage", garment=garment, body=body, region=region, reach=reach, maxAngle=max_angle,
+                    limit=limit)
+
+
+@mcp.tool()
 def bl_recipe_fit_outfit(garment: str, body: str, source_body: str = None, armature: str = None, output: str = None,
                          method: str = None, align: str = None, ease: float = None, landmarks: list = None,
                          falloff: float = None, clearance: float = None, smooth: int = None, poses: list = None,
@@ -7370,13 +8365,19 @@ def bl_uv_pack(object: str = None, uv_layer: str = None, margin: float = None, r
                target_texel_density: float = None, unit: str = None, region: list = None,
                margin_method: str = None, margin_px: float = None, stack_identical: bool = None,
                hidden_faces: dict = None, stack_mirrored: bool = None, merge_small_islands: float = None,
-               objects: list[str] = None) -> dict:
+               objects: list[str] = None, include_excluded: bool = None, pack_timeout: float = None) -> dict:
     "Pack a Blender mesh's existing UV islands into the 0-1 tile WITHOUT re-unwrapping - optionally equalising them by area first, so every island gets one texel density. Reports the density spread before and after (1.0 = equal), the layout's area and bounds. texture_size packs for that texture: on [w, h] V is stretched by w / h so texels stay square and rotation is refused (the pack treats the tile as square). target_texel_density (needs texture_size, unit PX_PER_CM default) scales the layout to that density instead of the largest that fits. merge_overlap keeps overlapping islands stacked. stack_identical packs identical parts onto one place, stack_mirrored mirror-image parts; merge_small_islands (a share of the 3-D area) lays the smaller islands on one shared place; margin_px is the margin in pixels of texture_size. objects [names] packs several objects into one layout. See mif_help."
     return _blender("uv_pack", object=object, uvLayer=uv_layer, margin=margin, rotate=rotate,
                     equalizeByArea=equalize_by_area, textureSize=texture_size, mergeOverlap=merge_overlap,
                     targetTexelDensity=target_texel_density, unit=unit, region=region, marginMethod=margin_method,
                     marginPx=margin_px, stackIdentical=stack_identical, hiddenFaces=hidden_faces,
-                    stackMirrored=stack_mirrored, mergeSmallIslands=merge_small_islands, objects=objects)
+                    stackMirrored=stack_mirrored, mergeSmallIslands=merge_small_islands, objects=objects,
+                    includeExcluded=include_excluded, packTimeout=pack_timeout,
+                    # up to three packs in one call (hiddenFaces' unshrunk pass, the pack, a retry without rotation)
+                    _timeout=None if not isinstance(pack_timeout, (int, float))
+                    else max(180.0, 3 * pack_timeout + 120),
+                    _job_timeout=None if not isinstance(pack_timeout, (int, float))
+                    else max(150.0, 3 * pack_timeout + 90))
 
 
 @mcp.tool()
@@ -7432,12 +8433,13 @@ class _IslandWhere(TypedDict, total=False):    # ops_uv._islands_where: ONE rule
 def bl_uv_transform_islands(object: str, islands: list = None, faces: list = None, translate: list = None,
                             rotate: float = None, scale=None, pivot=None, match_texel_density: dict = None,
                             texture_size=None, uv_layer: str = None, align_rotation: bool = None,
-                            randomize: dict = None, arrange=None, where: _IslandWhere = None) -> dict:
+                            randomize: dict = None, arrange=None, where: _IslandWhere = None, all: bool = None,
+                            summary: bool = None) -> dict:
     "Move, rotate (degrees) and scale chosen UV islands of a Blender mesh one by one, each about its own pivot, or bring them to a texel density (match_texel_density {target, textureSize} or {toIsland}). Replies per-island UV area, density and box before and after. Also align_rotation, randomize and arrange; where chooses the islands by a rule."
     return _blender("uv_transform_islands", object=object, islands=islands, faces=faces, translate=translate,
                     rotate=rotate, scale=scale, pivot=pivot, matchTexelDensity=match_texel_density,
                     textureSize=texture_size, uvLayer=uv_layer, alignRotation=align_rotation, randomize=randomize,
-                    arrange=arrange, where=where)
+                    arrange=arrange, where=where, all=all, summary=summary)
 
 
 @mcp.tool()
@@ -7573,7 +8575,7 @@ def bl_bevel_edges(object_name: str = None, selector: dict = None, offset_uu: fl
                    dry_run: bool = None, seam_band: float = None,
                    offset: float = None, preview_id: str = None, preview_ttl_seconds: int = None,
                    finish: bool | dict = None) -> dict:
-    "Round or chamfer the selected edges with bmesh.ops.bevel (NOT bpy.ops.mesh.bevel, which needs an EDIT_MESH context and a real VIEW_3D area and therefore cannot run under blender -b). THE ADDON'S DEFAULTS, NOT A ROAD TILE'S: `selector` is required (the same keys as bl_select_edges - preview with it first), and exactly one of `offset` (Blender units) or `offset_uu` (Unreal units); segments defaults to 1, a flat chamfer (>1 rounds), profile to 0.5, and no axis is guarded unless preserve_x=true. Until 2026-09-21 this tool defaulted to a sidewalk tile's settings - 15 uu, 3 segments, the Y boundary edges, preserve_x on - and preserve_x snaps every vertex within the offset of the X extremes back onto them: measured on 5.0.1, bevelling all edges of a plain cube with it left all 96 vertices on the two X planes, the bevel beside those faces flattened, under ok:true. Pass preserve_x=true for a tile that must butt against the next one (mif_mesh_roundtrip keeps the tile defaults). clamp_overlap, loop_slide, harden_normals, miter_outer, miter_inner and spread are bmesh.ops.bevel's own options - left unset they keep the addon's defaults. THE RESULT CAN PASS THROUGH ITSELF while every guard holds: selfIntersectingFacePairs counts faces that cross and share no vertex (with the count before the bevel when there are any), and selfIntersectionNote says when the bevel made them - measured, a 0.7 BU bevel on a radius-0.5 tube's rim crossed 424 pairs unclamped on every build and 386 with clampOverlap on from Blender 4.4. shapeBefore/shapeAfter fingerprint every vertex position, because profile and offset move vertices without changing a count - compare shapeAfter to tell two bevels apart. With dry_run=True it previews each change with its value before and returns a preview_id; preview_id alone commits it, refused if anything changed since. finish (true or {minAngleDeg, triangleBudget}) is the hard-surface finish: the sharp edges when no selector is given, hardened and weighted normals, flat faces shading flat, triangles held to the budget."
+    "Round or chamfer the selected edges with bmesh.ops.bevel (NOT bpy.ops.mesh.bevel, which needs an EDIT_MESH context and a real VIEW_3D area and therefore cannot run under blender -b). THE ADDON'S DEFAULTS, NOT A ROAD TILE'S: `selector` is required (the same keys as bl_select_edges - preview with it first), and exactly one of `offset` (Blender units) or `offset_uu` (Unreal units) - or neither with finish (1% of the smallest side, 0.5 mm-2 cm: offsetDefault); segments defaults to 1, a flat chamfer (>1 rounds), profile to 0.5, and no axis is guarded unless preserve_x=true. Until 2026-09-21 this tool defaulted to a sidewalk tile's settings - 15 uu, 3 segments, the Y boundary edges, preserve_x on - and preserve_x snaps every vertex within the offset of the X extremes back onto them: measured on 5.0.1, bevelling all edges of a plain cube with it left all 96 vertices on the two X planes, the bevel beside those faces flattened, under ok:true. Pass preserve_x=true for a tile that must butt against the next one (mif_mesh_roundtrip keeps the tile defaults). clamp_overlap, loop_slide, harden_normals, miter_outer, miter_inner and spread are bmesh.ops.bevel's own options - left unset they keep the addon's defaults. THE RESULT CAN PASS THROUGH ITSELF while every guard holds: selfIntersectingFacePairs counts faces that cross and share no vertex (with the count before the bevel when there are any), and selfIntersectionNote says when the bevel made them - measured, a 0.7 BU bevel on a radius-0.5 tube's rim crossed 424 pairs unclamped on every build and 386 with clampOverlap on from Blender 4.4. shapeBefore/shapeAfter fingerprint every vertex position, because profile and offset move vertices without changing a count - compare shapeAfter to tell two bevels apart. With dry_run=True it previews each change with its value before and returns a preview_id; preview_id alone commits it, refused if anything changed since. finish (true or {minAngleDeg, triangleBudget}) is the hard-surface finish: the sharp edges when no selector is given, hardened and weighted normals, flat faces shading flat, triangles held to the budget."
     if preview_id:
         return (_preview_commit_refusal(preview_id, object_name=object_name, selector=selector, offset_uu=offset_uu,
                                         segments=segments, profile=profile, preserve_x=preserve_x,
@@ -7699,8 +8701,9 @@ def bl_create_primitive(kind: str, name: str = "", size: float = None, radius: f
                         major_radius: float = None, minor_radius: float = None,
                         align: str = None, fill_type: str = None,
                         major_segments: int = None, minor_segments: int = None, collection: str = None,
-                        align_z: list = None, align_up: list = None, inner_radius: float = None) -> dict:
-    "Create a Blender primitive mesh - kind pipe (hollow barrel), cube, sphere, icosphere, cylinder, cone, torus, plane, grid, circle or monkey; align WORLD/VIEW/CURSOR; fill_type NGON/TRIFAN/NOTHING. A cube's size is its full edge; a sphere (alias uvsphere) takes radius. A CONE takes radius1/radius2 and a TORUS takes major_radius/minor_radius - neither accepts size or radius, and passing the wrong one is refused rather than reinterpreted. align is WORLD/VIEW/CURSOR; fill_type (NGON/TRIFAN/NOTHING) applies to a circle, a cylinder and a cone, whose ends are fans by default, and is refused by name elsewhere. rotation is radians. PIPE is a HOLLOW TUBE OPEN AT BOTH ENDS (a gun barrel, a pipe, a sleeve): radius outside, inner_radius the bore (default 0.6 x radius), depth, vertices, along local Z (align_z points it), one watertight part, and the reply's bore measures openAtBothEnds - a cylinder is solid, so a barrel made from one stays capped."
+                        align_z: list = None, align_up: list = None, inner_radius: float = None,
+                        full: bool = None) -> dict:
+    "Create a Blender primitive mesh - kind pipe (hollow barrel), cube, sphere, icosphere, cylinder, cone, torus, plane, grid, circle or monkey; align WORLD/VIEW/CURSOR; fill_type NGON/TRIFAN/NOTHING. Several parts in one call: bl_batch. The reply is name, kind, verts, tris, size and location (a pipe's bore too); full=True gives the whole object record. A cube's size is its full edge; a sphere (alias uvsphere) takes radius. A CONE takes radius1/radius2 and a TORUS takes major_radius/minor_radius - neither accepts size or radius, and passing the wrong one is refused rather than reinterpreted. align is WORLD/VIEW/CURSOR; fill_type (NGON/TRIFAN/NOTHING) applies to a circle, a cylinder and a cone, whose ends are fans by default, and is refused by name elsewhere. rotation is radians. PIPE is a HOLLOW TUBE OPEN AT BOTH ENDS (a gun barrel, a pipe, a sleeve): radius outside, inner_radius the bore (default 0.6 x radius), depth, vertices, along local Z (align_z points it), one watertight part, and the reply's bore measures openAtBothEnds - a cylinder is solid, so a barrel made from one stays capped."
     # radius1/radius2 and majorRadius/minorRadius were accepted by the addon and sent by nothing, so
     # a cone or a torus could only be created at its DEFAULT dimensions over MCP. The op's own
     # docstring is explicit - "A cone takes radius1/radius2 and a torus majorRadius/minorRadius;
@@ -7714,7 +8717,14 @@ def bl_create_primitive(kind: str, name: str = "", size: float = None, radius: f
     # costs an error rather than an orphaned object. fillType applies to a circle (NGON/TRIFAN/NOTHING)
     # and the addon refuses it by name on kinds that have no such extra - a cube says so rather than
     # ignoring it.
-    return _blender("create_primitive", kind=kind, name=name or None, size=size, radius=radius,
+    # A ROUND KIND'S SEGMENTS ARE ITS VERTICES. Blender
+    # counts a cylinder's, cone's, circle's or pipe's sides as `vertices`, and the add-on refuses `segments` there; the
+    # count means one thing, so it is sent as vertices and argsRenamed says so. A sphere's segments stay segments.
+    moved = None
+    if (segments is not None and vertices is None
+            and str(kind or "").strip().lower() in ("cylinder", "cone", "circle", "pipe")):
+        vertices, segments, moved = segments, None, {"segments": "vertices"}
+    res = _blender("create_primitive", kind=kind, name=name or None, size=size, radius=radius,
                     location=location, rotation=rotation, segments=segments,
                     ringCount=ring_count, subdivisions=subdivisions, vertices=vertices,
                     depth=depth, xSubdivisions=x_subdivisions, ySubdivisions=y_subdivisions,
@@ -7722,8 +8732,52 @@ def bl_create_primitive(kind: str, name: str = "", size: float = None, radius: f
                     majorRadius=major_radius, minorRadius=minor_radius,
                     align=align, fillType=fill_type, majorSegments=major_segments, minorSegments=minor_segments,
                     collection=collection, alignZ=align_z, alignUp=align_up, innerRadius=inner_radius)
+    if moved and isinstance(res, dict):
+        res = dict(res, argsRenamed=dict(res.get("argsRenamed") or {}, **moved))
+    return res if full else _brief_primitive(res)
 
 
+# A PRIMITIVE'S REPLY SAYS WHAT WAS MADE (spec L13580, 2026-12-11): thirteen replies of a cold minigun build were 16,525
+# characters (about 1.3k each, the whole bl_object_info record), every one re-read by every later request, and the
+# worker never found bl_batch. The default is name, kind, verts, tris, the evaluated size and the world location, plus
+# anything the op said about this call (bore, warnings, notes) - and nameWasSuffixed always, because the
+# blender_modeling pack rule and the book (ch. 4, "use the name the reply returns") send the agent to that field.
+# full=True keeps the record.
+_PRIMITIVE_BRIEF_KEYS = ("ok", "name", "kind", "verts", "bore", "warnings", "nameWasSuffixed", "nameNote", "kindReadAs", "alignZErrorDeg",
+                         "argsRenamed", "error", "code")
+
+
+def _brief_primitive(res):
+    if not isinstance(res, dict) or res.get("ok") is False or not isinstance(res.get("object"), dict):
+        return res
+    obj = res["object"]
+    out = {k: res[k] for k in _PRIMITIVE_BRIEF_KEYS if k in res}
+    out.update(tris=obj.get("tris"), sizeBU=obj.get("dimensionsBU"), locationBU=obj.get("worldLocationBU"))
+    return out
+
+
+def _brief_batch_primitives(res):
+    """A bl_batch reply whose succeeded create_primitive rows carry the brief row bl_create_primitive answers, not the
+    whole object record (spec L13580: ten cylinders in one batch were ~13k characters, under the 24k cut, so all of it
+    was re-read by every later request). Said once, in resultsBriefNote."""
+    rows = res.get("results") if isinstance(res, dict) else None
+    if not isinstance(rows, list):
+        return res
+    kept, n = [], 0
+    for row in rows:
+        if (isinstance(row, dict) and row.get("ok") is True and str(row.get("op")).replace("bl_", "", 1) == "create_primitive"
+                and isinstance(row.get("result"), dict) and isinstance(row["result"].get("object"), dict)):
+            row = dict(row, result=_brief_primitive(row["result"]))
+            n += 1
+        kept.append(row)
+    if not n:
+        return res
+    return dict(res, results=kept, resultsBriefNote=(
+        "%d create_primitive result%s brief, as bl_create_primitive answers; bl_object_info reads one whole."
+        % (n, " is" if n == 1 else "s are")))
+
+
+@_closed
 class _WorldRays(TypedDict, total=False):       # ops_world._RAY_KEYS: World.cycles_visibility, one flag per ray
     camera: bool
     diffuse: bool
@@ -7794,10 +8848,11 @@ def bl_world_hdri_adjust(exposure: float = None, saturation: float = None, hue: 
 
 @mcp.tool()
 def bl_world_fog_volume(density: float = None, color: list[float] = None, anisotropy: float = None,
-                        absorption_color: list[float] = None, clear: bool = None, world: str = None) -> dict:
-    "Fill a Blender scene with fog: a Principled Volume on the world's Volume socket, read back with EEVEE's volume range; or clear it."
+                        absorption_color: list[float] = None, clear: bool = None, world: str = None,
+                        density_field: dict[str, dict[str, float | list[float]]] = None) -> dict:
+    "Fill a Blender scene with fog: a Principled Volume on the world's Volume socket, read back with EEVEE's volume range; or clear it. density_field {heightFalloff: {from, to}, noise: {scale, stretch, strength}} varies the density with height and a noise, in one call."
     return _blender("world_fog_volume", density=density, color=color, anisotropy=anisotropy,
-                    absorptionColor=absorption_color, clear=clear, world=world)
+                    absorptionColor=absorption_color, clear=clear, world=world, densityField=density_field)
 
 
 @mcp.tool()
@@ -7849,8 +8904,8 @@ def bl_create_light(type: str = "POINT", name: str = "", location: list = None,
                     angle: float = None, shadow: bool = None, diffuse_factor: float = None,
                     specular_factor: float = None, temperature: float = None,
                     use_temperature: bool = None, collection: str = None, look_at: list = None,
-                    exposure: float = None, normalize: bool = None) -> dict:
-    "Create a Blender light: type POINT, SUN, SPOT or AREA; energy in watts (a SUN's is irradiance), color [r,g,b], rotation in RADIANS. Type-specific settings are REFUSED on the wrong type rather than ignored - spot_angle on a POINT light is an error, not a no-op. rotation and spot_angle/angle are RADIANS. The response reports what the light IS, read back off the datablock. COLOUR TEMPERATURE IN KELVIN: temperature is how lighting is actually specified - 3200 tungsten, 6500 daylight - rather than as linear RGB, and it MULTIPLIES the colour rather than replacing it, so colour becomes a tint. Refused by name on a Blender without bpy.types.Light.use_temperature rather than silently ignored. Blender 5.0+: exposure (power times 2 ** exposure) and normalize (false: area not divided out)."
+                    exposure: float = None, normalize: bool = None, custom_distance: float = None) -> dict:
+    "Create a Blender light: type POINT, SUN, SPOT or AREA; energy in watts (a SUN's is irradiance), color [r,g,b], rotation in RADIANS. Type-specific settings are REFUSED on the wrong type rather than ignored - spot_angle on a POINT light is an error, not a no-op. rotation and spot_angle/angle are RADIANS. The response reports what the light IS, read back off the datablock. COLOUR TEMPERATURE IN KELVIN: temperature is how lighting is actually specified - 3200 tungsten, 6500 daylight - rather than as linear RGB, and it MULTIPLIES the colour rather than replacing it, so colour becomes a tint. Refused by name on a Blender without bpy.types.Light.use_temperature rather than silently ignored. Blender 5.0+: exposure (power times 2 ** exposure) and normalize (false: area not divided out). custom_distance: EEVEE's cutoff radius in metres; eeveeReachNote says when an AREA light outruns the one EEVEE derives."
     # EVERY accepted key is sent. param_reach asks exactly this question of the Blender half, and a
     # capability the addon accepts but no tool forwards is one an MCP caller cannot reach at all -
     # which is how cone and torus dimensions went unreachable until 2026-08-31.
@@ -7860,7 +8915,7 @@ def bl_create_light(type: str = "POINT", name: str = "", location: list = None,
                     spotBlend=spot_blend, angle=angle, shadow=shadow,
                     diffuseFactor=diffuse_factor, specularFactor=specular_factor,
                     temperature=temperature, useTemperature=use_temperature, collection=collection, lookAt=look_at,
-                    exposure=exposure, normalize=normalize)
+                    exposure=exposure, normalize=normalize, customDistance=custom_distance)
 
 
 @mcp.tool()
@@ -7876,9 +8931,9 @@ def bl_create_light_probe(name: str = "LightProbe", type: str = "SPHERE", locati
 
 
 @mcp.tool()
-def bl_set_light_probe(object: str, settings: dict) -> dict:
-    "Write an existing Blender light probe's own settings by RNA identifier - bake settings such as surfel_density, surface_bias, normal_bias, view_bias, use_data_display - each checked against this build's probe and read back; all or nothing."
-    return _blender("set_light_probe", object=object, settings=settings)
+def bl_set_light_probe(object: str, settings: dict = None, grid_resolution: list[int] = None) -> dict:
+    "Write an existing Blender light probe's own settings by RNA identifier - bake settings such as surfel_density, surface_bias, normal_bias, view_bias, use_data_display - each checked against this build's probe and read back; all or nothing. grid_resolution [x, y, z]: a volume probe's sample grid on any build."
+    return _blender("set_light_probe", object=object, settings=settings, gridResolution=grid_resolution)
 
 
 @mcp.tool()
@@ -7950,7 +9005,7 @@ def bl_move_keyframes(object: str = None, data_path: str = None, index: int = No
                       offset: float = None, scale: float = None, pivot: float = None,
                       frame_start: float = None, frame_end: float = None, target: str = None,
                       datablock: str = None, scene: bool = None) -> dict:
-    "Retime Blender keyframes - shift them by an offset, or scale the timing about a pivot. THE HANDLES MOVE WITH THE KEYS - a bezier handle is stored in ABSOLUTE frame coordinates, so moving only the key leaves its handles behind and silently reshapes the curve while the interpolation still reads BEZIER. Keys are moved in the direction of travel (later-first when shifting forwards) because Blender keeps them sorted and a key crossing one that has not moved yet makes the walk skip or revisit it. offset and scale are refused together as an ambiguous order. framesChanged reports whether the frame list actually differs, since an offset of 0 or a scale of 1 does nothing whatever the call said. A NODE TREE: target world, material or node_group with datablock (its name) works on that tree's own curves instead of an object's - data_path is the path on the tree, e.g. 'nodes[\"Mapping\"].inputs[2].default_value'. SCENE: scene true retimes every action in the file, its NLA strips, markers and frame range in one call. Call mif_help(\"bl_move_keyframes\") first."
+    "Retime Blender keyframes - shift them by an offset, or scale the timing about a pivot. THE HANDLES MOVE WITH THE KEYS - a bezier handle is stored in ABSOLUTE frame coordinates, so moving only the key leaves its handles behind and silently reshapes the curve while the interpolation still reads BEZIER. Keys are moved in the direction of travel (later-first when shifting forwards) because Blender keeps them sorted and a key crossing one that has not moved yet makes the walk skip or revisit it. offset and scale are refused together as an ambiguous order. framesChanged reports whether the frame list actually differs, since an offset of 0 or a scale of 1 does nothing whatever the call said. target object, data or shape_keys (the spelling bl_set_keyframe and bl_anim_insert_keys_bulk take) is accepted too, and the curve is still found by its path on whichever of the three holds it. A NODE TREE: target world, material or node_group with datablock (its name) works on that tree's own curves instead of an object's - data_path is the path on the tree, e.g. 'nodes[\"Mapping\"].inputs[2].default_value'. SCENE: scene true retimes every action in the file, its NLA strips, markers and frame range in one call. Call mif_help(\"bl_move_keyframes\") first."
     return _blender("move_keyframes", object=object, dataPath=data_path, index=index,
                     offset=offset, scale=scale, pivot=pivot, frameStart=frame_start,
                     frameEnd=frame_end, target=target, datablock=datablock, scene=scene)
@@ -8020,13 +9075,15 @@ def bl_list_custom_properties(object: str, bone: str = None, limit: int = None, 
 @mcp.tool()
 def bl_set_custom_property(object: str, key: str, value=None, bone: str = None,
                            min: float = None, max: float = None, description: str = None,
-                           delete: bool = None, data: bool = None, library_overridable: bool = None) -> dict:
-    "Set a custom property, and its UI range, on a Blender object or pose bone. THE TYPE IS REPORTED BACK because Blender coerces silently: an int written where a float was meant stays an int, and a driver or an exporter reading it later gets a different type than the caller thinks they stored - typeChanged names that. min/max set the UI range, without which a rig slider is not a control; if this Blender will not take the range the op says the value WAS written and the bounds were not, rather than reporting a clean success. Pass delete:true to remove one. Writing an internal key (cycles, _RNA_UI) is refused rather than allowed to collide with Blender's own storage. Call mif_help(\"bl_set_custom_property\") first."
+                           delete: bool = None, data: bool = None, library_overridable: bool = None,
+                           type: Literal["FLOAT", "INT", "BOOL", "STRING"] = None) -> dict:
+    "Set a custom property, and its UI range, on a Blender object or pose bone. THE TYPE IS REPORTED BACK because Blender coerces silently: an int written where a float was meant stays an int, and a driver or an exporter reading it later gets a different type than the caller thinks they stored - typeChanged names that. min/max set the UI range, without which a rig slider is not a control; if this Blender will not take the range the op says the value WAS written and the bounds were not, rather than reporting a clean success. Pass delete:true to remove one. Writing an internal key (cycles, _RNA_UI) is refused rather than allowed to collide with Blender's own storage. type FLOAT keeps a whole number like 1.0 a float (JSON sends it as 1), and a whole number over an existing float property stays a float. Call mif_help(\"bl_set_custom_property\") first."
     return _blender("set_custom_property", object=object, key=key, value=value, bone=bone,
                     min=min, max=max, description=description, delete=delete, data=data,
-                    libraryOverridable=library_overridable)
+                    libraryOverridable=library_overridable, type=type)
 
 
+@_closed
 class _DriverVarAdd(TypedDict, total=False):    # ops_anim._VAR_KEYS: a variable as bl_add_driver takes it
     name: str
     object: str
@@ -8041,6 +9098,7 @@ class _DriverVarAdd(TypedDict, total=False):    # ops_anim._VAR_KEYS: a variable
     space2: Literal["WORLD_SPACE", "TRANSFORM_SPACE", "LOCAL_SPACE"]
 
 
+@_closed
 class _DriverVarSet(TypedDict, total=False):    # ops_drivers._SET_VAR_KEYS: an existing variable re-pointed
     name: Required[str]
     object: str
@@ -8051,6 +9109,7 @@ class _DriverVarSet(TypedDict, total=False):    # ops_drivers._SET_VAR_KEYS: an 
     space: Literal["WORLD_SPACE", "TRANSFORM_SPACE", "LOCAL_SPACE"]
 
 
+@_closed
 class _BulkKey(TypedDict, total=False):         # ops_drivers._ROW_KEYS: one property's keys
     object: Required[str]
     dataPath: Required[str]
@@ -8063,6 +9122,7 @@ class _BulkKey(TypedDict, total=False):         # ops_drivers._ROW_KEYS: one pro
     interpolation: str
 
 
+@_closed
 class _WeightMirror(TypedDict, total=False):   # ops_weights._MIRROR_KEYS: the sides rig_weight_report compares
     axis: Literal["X", "Y", "Z"]
     tolerance: float
@@ -8108,17 +9168,20 @@ def bl_driver_diagnose(object: str = None, only_problems: bool = None, list_limi
     return _blender("driver_diagnose", object=object, onlyProblems=only_problems, listLimit=list_limit)
 
 
+@_closed
 class _DriverCurvePoint(TypedDict, total=False):    # ops_anim._driver_curve_spec: one point of a response curve
     x: Required[float]
     y: Required[float]
     handle: Literal["AUTO_CLAMPED", "VECTOR", "FREE", "ALIGNED", "AUTO"]
 
 
+@_closed
 class _DriverCurve(TypedDict, total=False):         # the driver's value (x) mapped to the property (y)
     points: Required[list[_DriverCurvePoint]]
     extrapolation: Literal["CONSTANT", "LINEAR"]
 
 
+@_closed
 class _DriverMapRange(TypedDict, total=False):      # a straight response from (inMin, outMin) to (inMax, outMax)
     inMin: float
     inMax: float
@@ -8179,7 +9242,7 @@ def bl_remove_driver(object: str, data_path: str = None, index: int = None, all:
 def bl_add_constraint(object: str, type: str, bone: str = None, target: str = None,
                       subtarget: str = None, influence: float = None,
                       constraint_name: str = None) -> dict:
-    "Add an object or bone constraint in Blender, and MEASURE that it moves the thing. Constraints are how camera and light rigs are actually built - a Track To on an empty stays correct as the target moves, which a one-shot bl_aim_object cannot - and nothing here could create one. THE MEASUREMENT IS THE DESIGN: a constraint does NOT touch obj.matrix_world, it is applied by the depsgraph at evaluation, so reading the object's own transform reports no change for every constraint that works perfectly. This samples the EVALUATED world matrix before and after and reports movedDistance and turnedRadians. hadEffect false is not automatically wrong - a Copy Location onto something already in place moves nothing - so read it beside isValid: valid and inert means nothing to do, INVALID and inert means a target that does not resolve. Call mif_help(\"bl_add_constraint\") first."
+    "Add an object or bone constraint in Blender, and MEASURE that it moves the thing. Constraints are how camera and light rigs are actually built - a Track To on an empty stays correct as the target moves, which a one-shot bl_aim_object cannot - and nothing here could create one. THE MEASUREMENT IS THE DESIGN: a constraint does NOT touch obj.matrix_world, it is applied by the depsgraph at evaluation, so reading the object's own transform reports no change for every constraint that works perfectly. This samples the EVALUATED world matrix before and after (for a bone constraint the bone's own world matrix, and measured says which) and reports movedDistance and turnedRadians. hadEffect false is not automatically wrong - a Copy Location onto something already in place moves nothing - so read it beside isValid: valid and inert means nothing to do, INVALID and inert means a target that does not resolve. Call mif_help(\"bl_add_constraint\") first."
     return _blender("add_constraint", object=object, type=type, bone=bone, target=target,
                     subtarget=subtarget, influence=influence, constraintName=constraint_name)
 
@@ -8234,7 +9297,7 @@ def bl_bake_to_keyframes(object: str = None, frame_start: int = None, frame_end:
                          clear_constraints: bool = None, clear_parents: bool = None,
                          remove_rigid_body: bool = None, allow_simulation: bool = None,
                          objects: list[str] = None, collection: str = None, list_limit: int = None) -> dict:
-    "Bake an object's evaluated motion (constraints, drivers, a simulation) into REAL keyframes an exporter will carry; frame_start/frame_end default to the scene range, step to 1. This matters more than it sounds: bl_bake_physics bakes POINT CACHES and no exporter reads them, so a rigid-body simulation authored through this bridge could be rendered here and handed to NOTHING. Constraints and drivers have the same problem one step removed - they evaluate correctly in Blender and export as a static object, because an exporter writes keyframes and a constraint is not one. THE POSTCONDITION IS THE MOTION, NOT THE KEY COUNT: the evaluated world matrix is sampled across the range before the bake and again after, and maxPositionError / maxRotationErrorRadians / motionPreserved report whether the movement survived. Producing the right NUMBER of keys while losing the motion is the normal failure when visual keying is off, and a key count cannot see it. Sources left in place keep evaluating ON TOP of the new keys - clear_constraints and remove_rigid_body exist for that, and hadConstraints/hadRigidBody say what was there. objects [names] or collection bakes many objects in ONE pass, a row per object (list_limit caps the rows). Call mif_help(\"bl_bake_to_keyframes\") first."
+    "Bake an object's evaluated motion (constraints, drivers, a simulation) into REAL keyframes an exporter will carry; frame_start/frame_end default to the scene range, step to 1. This matters more than it sounds: bl_bake_physics bakes POINT CACHES and no exporter reads them, so a rigid-body simulation authored through this bridge could be rendered here and handed to NOTHING. Constraints and drivers have the same problem one step removed - they evaluate correctly in Blender and export as a static object, because an exporter writes keyframes and a constraint is not one. THE POSTCONDITION IS THE MOTION, NOT THE KEY COUNT: the evaluated world matrix is sampled across the range before the bake and again after, and maxPositionError / maxRotationErrorRadians / maxScaleError / motionPreserved report whether the movement survived - scale included, so a bake that lost a scale animation is not preserved. Producing the right NUMBER of keys while losing the motion is the normal failure when visual keying is off, and a key count cannot see it. Sources left in place keep evaluating ON TOP of the new keys - clear_constraints and remove_rigid_body exist for that, and hadConstraints/hadRigidBody say what was there. objects [names] or collection bakes many objects in ONE pass, a row per object (list_limit caps the rows). Call mif_help(\"bl_bake_to_keyframes\") first."
     return _blender("bake_to_keyframes", object=object, frameStart=frame_start,
                     frameEnd=frame_end, step=step, visualKeying=visual_keying,
                     clearConstraints=clear_constraints, clearParents=clear_parents,
@@ -8342,10 +9405,10 @@ def bl_set_library(library: str, filepath: str = None, reload: bool = None) -> d
 @mcp.tool()
 def bl_library_override(target: str, action: str = None, kind: str = None, scope: str = None,
                         editable: list = None, fully_editable: bool = None, data: list = None,
-                        hierarchy: bool = None) -> dict:
+                        hierarchy: bool = None, rows: Literal["summary", "all"] = None) -> dict:
     "Make a library override of a linked Blender collection or object (MAKE), mark members EDITABLE or SYSTEM, RESYNC, RESET, CLEAR it back to linked data, or MAKE_LOCAL. Call mif_help(\"bl_library_override\") first."
     return _blender("library_override", target=target, action=action, kind=kind, scope=scope, editable=editable,
-                    fullyEditable=fully_editable, data=data, hierarchy=hierarchy)
+                    fullyEditable=fully_editable, data=data, hierarchy=hierarchy, rows=rows)
 
 
 @mcp.tool()
@@ -8417,7 +9480,7 @@ def bl_edit_fcurve(object: str = None, data_path: str = None, index: int = None,
                    back: float = None, mute: bool = None, lock: bool = None, hide: bool = None, target: str = None, datablock: str = None,
                    handle_left: list = None, handle_right: list = None, driver: bool = None,
                    value: float = None) -> dict:
-    "Change how a Blender curve moves BETWEEN its keys. bl_set_keyframe can set an interpolation at INSERT time and reaches three of Blender's thirteen; nothing could change one afterwards, and nothing could touch EASING at all - which is most of the craft in motion graphics, where BACK with ease-out versus LINEAR is the entire look. Retiming or re-feeling an existing animation meant deleting and re-keying it. Omit frame to apply to every key on the curve, omit index for every array element. All four enums are validated against this Blender's own RNA rather than a remembered list. amplitude and period shape an ELASTIC key (period is in FRAMES; the default spring is 0.3 of the segment and on a long one is over almost at once) and back sets a BACK key's overshoot - each is read back into keyParamsAfter, and a key whose interpolation ignores it is named in warnings. A NODE TREE: target world, material or node_group with datablock (its name) works on that tree's own curves instead of an object's - data_path is the path on the tree, e.g. 'nodes[\"Mapping\"].inputs[2].default_value'. Call mif_help(\"bl_edit_fcurve\") first."
+    "Change how a Blender curve moves BETWEEN its keys. bl_set_keyframe can set an interpolation at INSERT time and reaches three of Blender's thirteen; nothing could change one afterwards, and nothing could touch EASING at all - which is most of the craft in motion graphics, where BACK with ease-out versus LINEAR is the entire look. Retiming or re-feeling an existing animation meant deleting and re-keying it. Omit frame to apply to every key on the curve, omit index for every array element. All four enums are validated against this Blender's own RNA rather than a remembered list. amplitude and period shape an ELASTIC key (period is in FRAMES; the default spring is 0.3 of the segment and on a long one is over almost at once) and back sets a BACK key's overshoot - each is read back into keyParamsAfter, and a key whose interpolation ignores it is named in warnings. target object, data or shape_keys (the spelling bl_set_keyframe and bl_anim_insert_keys_bulk take) is accepted too, and the curve is still found by its path on whichever of the three holds it. A NODE TREE: target world, material or node_group with datablock (its name) works on that tree's own curves instead of an object's - data_path is the path on the tree, e.g. 'nodes[\"Mapping\"].inputs[2].default_value'. Call mif_help(\"bl_edit_fcurve\") first."
     return _blender("edit_fcurve", object=object, dataPath=data_path, index=index, frame=frame,
                     interpolation=interpolation, easing=easing, handleType=handle_type,
                     extrapolation=extrapolation, amplitude=amplitude, period=period, back=back, mute=mute,
@@ -8452,7 +9515,7 @@ def bl_motion_paths(object: str, bones: list = None, action: str = None, type: s
                     frame_start: int = None, frame_end: int = None, frame_before: int = None, frame_after: int = None,
                     frame_step: int = None, bake_location: str = None, display: dict = None, max_points: int = None,
                     allow_simulation: bool = None) -> dict:
-    "Calculate, update or clear a Blender motion path of an object or pose bones and return its points (frame, world position, gap to the previous), length and spacing. Call mif_help(\"bl_motion_paths\") first."
+    "Calculate, update or clear a Blender motion path of an object or pose bones and return its points (frame, world position, gap to the previous listed point), length and spacing. Points are listed every frame_step frames and thinned evenly across the whole path to max_points (first and last kept). Call mif_help(\"bl_motion_paths\") first."
     return _blender("motion_paths", object=object, bones=bones, action=action, type=type, range=range,
                     frameStart=frame_start, frameEnd=frame_end, frameBefore=frame_before, frameAfter=frame_after,
                     frameStep=frame_step, bakeLocation=bake_location, display=display, maxPoints=max_points,
@@ -8521,8 +9584,10 @@ def bl_set_object_visibility(object: str = None, hide_viewport: bool = None, hid
                              show_in_front: bool = None, show_bounds: bool = None, bounds_type: str = None,
                              hide_select: bool = None, objects: list[str] = None, pattern: str = None,
                              collection: str = None, shadow_terminator_normal_offset: float = None,
-                             shadow_terminator_geometry_offset: float = None) -> dict:
+                             shadow_terminator_geometry_offset: float = None, preview_id: str = None) -> dict:
     "Control what a Blender object is visible TO - the viewport, the render, and each ray type separately. visible_glossy=false is how you stop a softbox appearing as a white rectangle in every reflection, which is the single most common adjustment in product and archviz lighting and was unreachable here. It also answers 'why is my object missing from the render', because hide_render and visible_camera are exactly where that answer lives - the response reports appearsInRender directly. Works on EVERY object type, because ray visibility is an object property and a mesh acting as a reflector needs it as much as a lamp does. Ray visibility moved off the Cycles addon onto the object in Blender 3.0, so both spellings are tried; a flag this build does not expose is REFUSED by name rather than silently ignored, and every flag is resolved before any is written. shadow_terminator_normal_offset / shadow_terminator_geometry_offset (0..1) set the per-object shadow-terminator offsets that cure the stippled self-shadow patch on a smooth low-poly mesh (Cycles settings; the reply names renderEngine). Call mif_help(\"bl_set_object_visibility\") first."
+    if preview_id:          # the change cap's preview of an over-cap change: preview_id alone runs the stored request
+        return _blender("set_object_visibility", previewId=preview_id)
     return _blender("set_object_visibility", object=object, hideViewport=hide_viewport,
                     hideRender=hide_render, visibleCamera=visible_camera,
                     visibleDiffuse=visible_diffuse, visibleGlossy=visible_glossy,
@@ -8550,7 +9615,7 @@ def bl_list_animation_data(object: str, target: str = None) -> dict:
 @mcp.tool()
 def bl_delete_keyframe(object: str = None, data_path: str = None, frame: int = None,
                        index: int = None, target: str = None, datablock: str = None) -> dict:
-    "Remove keyframes from a Blender channel - the correction path bl_set_keyframe never had, which forced delete-and-recreate for any mistake. Omit frame to clear every key on the path; omit index to clear every array element. Counted before and after off the fcurves, because keyframe removal reports a bool that is False both for 'there was nothing there' and for 'it refused', and those are different answers. The response carries keyframesBefore, keyframesAfter, removed and countsAgree - the last is the op checking its own arithmetic against the curve rather than asking you to trust it. A NODE TREE: target world, material or node_group with datablock (its name) works on that tree's own curves instead of an object's - data_path is the path on the tree, e.g. 'nodes[\"Mapping\"].inputs[2].default_value'. Call mif_help(\"bl_delete_keyframe\") first."
+    "Remove keyframes from a Blender channel - the correction path bl_set_keyframe never had, which forced delete-and-recreate for any mistake. Omit frame to clear every key on the path; omit index to clear every array element. Counted before and after off the fcurves, because keyframe removal reports a bool that is False both for 'there was nothing there' and for 'it refused', and those are different answers. The response carries keyframesBefore, keyframesAfter, removed and countsAgree - the last is the op checking its own arithmetic against the curve rather than asking you to trust it. target object, data or shape_keys (the spelling bl_set_keyframe and bl_anim_insert_keys_bulk take) is accepted too, and the curve is still found by its path on whichever of the three holds it. A NODE TREE: target world, material or node_group with datablock (its name) works on that tree's own curves instead of an object's - data_path is the path on the tree, e.g. 'nodes[\"Mapping\"].inputs[2].default_value'. Call mif_help(\"bl_delete_keyframe\") first."
     return _blender("delete_keyframe", object=object, dataPath=data_path, frame=frame, index=index, target=target,
                     datablock=datablock)
 
@@ -8644,6 +9709,12 @@ def bl_open_file(filepath: str, discard_unsaved: bool = None, run_scripts: bool 
 
 
 @mcp.tool()
+def bl_new_file(discard_unsaved: bool = None, empty: bool = None) -> dict:
+    "File > New without restarting Blender: a clean, unsaved file read from Blender's FACTORY startup (the same on every machine; preferences and add-ons stay). empty=true leaves no objects (else the factory cube, camera and light). Like bl_open_file it DISCARDS the session, so unsaved changes are refused unless discard_unsaved is passed, and a job that still has work to do in this session refuses it. The reply names the objects and gives an empty filepath: bl_save_file with repoint_session gives the file a path."
+    return _blender("new_file", discardUnsaved=discard_unsaved, empty=empty)
+
+
+@mcp.tool()
 def bl_set_light(object: str, type: str = None, energy: float = None, color: list = None,
                  radius: float = None, size: float = None, size_y: float = None,
                  shape: str = None, spot_angle: float = None, spot_blend: float = None,
@@ -8651,8 +9722,9 @@ def bl_set_light(object: str, type: str = None, energy: float = None, color: lis
                  specular_factor: float = None, location: list = None,
                  rotation: list = None, temperature: float = None,
                  use_temperature: bool = None, energy_scale: float = None, stops: float = None,
-                 look_at: list = None, exposure: float = None, normalize: bool = None) -> dict:
-    "Change a Blender light that already exists - energy, colour, cone, area size, shadow, or its TYPE. Until this existed a light could be created and never adjusted, which is most of lighting work. Type-specific settings are validated against the type the light will BE after the call, so retyping to SPOT and setting spot_angle together is legal while spot_angle on a POINT light is refused. Every refusal fires before any write. The response carries before, after and changedFields, so you can see what actually moved - including a property Blender DISCARDS on a retype. rotation and spot_angle/angle are RADIANS. Call mif_help(\"bl_set_light\") first. COLOUR TEMPERATURE IN KELVIN: temperature is how lighting is actually specified - 3200 tungsten, 6500 daylight - rather than as linear RGB, and it MULTIPLIES the colour rather than replacing it, so colour becomes a tint. Refused by name on a Blender without bpy.types.Light.use_temperature rather than silently ignored. Blender 5.0+: exposure (power times 2 ** exposure) and normalize (false: area not divided out)."
+                 look_at: list = None, exposure: float = None, normalize: bool = None,
+                 custom_distance: float = None, single_user: bool = None) -> dict:
+    "Change a Blender light that already exists - energy, colour, cone, area size, shadow, or its TYPE. Until this existed a light could be created and never adjusted, which is most of lighting work. Type-specific settings are validated against the type the light will BE after the call, so retyping to SPOT and setting spot_angle together is legal while spot_angle on a POINT light is refused. Every refusal fires before any write. The response carries before, after and changedFields, so you can see what actually moved - including a property Blender DISCARDS on a retype. rotation and spot_angle/angle are RADIANS. Call mif_help(\"bl_set_light\") first. COLOUR TEMPERATURE IN KELVIN: temperature is how lighting is actually specified - 3200 tungsten, 6500 daylight - rather than as linear RGB, and it MULTIPLIES the colour rather than replacing it, so colour becomes a tint. Refused by name on a Blender without bpy.types.Light.use_temperature rather than silently ignored. Blender 5.0+: exposure (power times 2 ** exposure) and normalize (false: area not divided out). custom_distance: EEVEE's cutoff radius in metres; eeveeReachNote says when an AREA light outruns the one EEVEE derives. Light data shared with other objects (a linked duplicate): the reply lists them in alsoChanged with dataUsers; single_user true gives this light its own copy first."
     # EVERY accepted key is forwarded, and every optional one defaults to None so _blender drops it.
     # A concrete default here would be sent on every call, and set_light refuses a per-type key on
     # the wrong type - which is exactly how six UE tools were made uncallable on 2026-09-03.
@@ -8662,7 +9734,8 @@ def bl_set_light(object: str, type: str = None, energy: float = None, color: lis
                     diffuseFactor=diffuse_factor, specularFactor=specular_factor,
                     location=location, rotation=rotation,
                     temperature=temperature, useTemperature=use_temperature, energyScale=energy_scale,
-                    stops=stops, lookAt=look_at, exposure=exposure, normalize=normalize)
+                    stops=stops, lookAt=look_at, exposure=exposure, normalize=normalize,
+                    customDistance=custom_distance, singleUser=single_user)
 
 
 @mcp.tool()
@@ -8930,10 +10003,11 @@ def bl_scene_keyframe_summary(objects: list[str] = None, frame_start: float = No
 @mcp.tool()
 def bl_motion_path_to_curve(object: str, bone: str = None, frame_start: int = None, frame_end: int = None,
                             step: int = None, curve_type: Literal["POLY", "BEZIER"] = None, curve_name: str = None,
-                            bake_location: Literal["HEADS", "TAILS"] = None) -> dict:
-    "Write the world-space path a Blender object or pose bone travels over a frame range as a new POLY or BEZIER curve object, each point read back."
+                            bake_location: Literal["HEADS", "TAILS"] = None, max_points: int = None) -> dict:
+    "Write the world-space path a Blender object or pose bone travels over a frame range as a new POLY or BEZIER curve object, each point read back; pointList returns up to max_points of them (default 50, 0 for none), thinned evenly across the path."
     return _blender("motion_path_to_curve", object=object, bone=bone, frameStart=frame_start, frameEnd=frame_end,
-                    step=step, curveType=curve_type, curveName=curve_name, bakeLocation=bake_location)
+                    step=step, curveType=curve_type, curveName=curve_name, bakeLocation=bake_location,
+                    maxPoints=max_points)
 
 
 @mcp.tool()
@@ -9031,8 +10105,9 @@ def bl_render_still(file_path: str = None, frame: float = None, samples: int = N
                     region_px: list = None, crop: bool = None, mode: str = None, clay_color: list = None,
                     wire_color: list = None, wire_px: float = None, silhouette: Any = None, preview: bool = None,
                     solo_light: str = None, cast_check: Any = None, camera: str = None,
-                    allow_cpu_fallback: bool = None) -> dict:
-    "Render the current frame to a file. BLOCKS Blender's main thread for the whole render, so start small - a heavy frame exceeds the addon's job timeout and reads as a hung bridge. render() returns FINISHED whether or not a file appeared, so the file is stat'd afterwards and wroteFile/fileBytes are measurements rather than the operator's opinion. PASS return_image=True TO SEE THE RENDER: it comes back as an image block, scaled to preview_max_px on its longest edge (default 1024, at most 1568) and to preview_max_bytes of PNG (default 512 KB), smaller rather than refused; imageBlocks describes it and filePath stays the full file. With _image 'data' it comes back the old way, as `image`, a base64 PNG in the text at preview_max_px (default 128), omitted if its PNG exceeds preview_max_bytes (default 30000); imageOmittedReason then directs the caller to reduce preview_max_px or inspect file_path. renderedWidth/renderedHeight always describe the full artifact. A frame that would step a live simulation is refused unless allow_simulation. COMPUTE BACKEND (2026-10-05): compute_backend CPU (or NONE, Blender's word for it), OPTIX, CUDA, HIP, METAL or ONEAPI chooses Cycles' device for this in-process still - the choice that bl_render_animation's gpu option makes in its own process. It writes compute_device_type, a USER PREFERENCE and not a scene setting: it stays for every later Cycles render in this Blender session (and is kept if the preferences are saved), and the reply's computeBackend says so with preferenceWas / preferenceNow, the devices ticked and the scene's device. A backend that lists no device here is REFUSED with the backends that do, the preference put back and nothing rendered - measured headless on 5.2.2 with no GPU: compute_device_type takes CUDA though CUDA lists nothing, and Cycles then renders on the CPU in silence. Refused too on a scene that does not render with Cycles. Measured: NONE on the CPU on 4.2.23, 4.4.0, 5.0.1 and 5.2.2; a GPU backend's success path was not run (no GPU on that host). DEVICE GUARD: a Cycles scene asking for the GPU while compute_device_type enables no device (every fresh Blender) is REFUSED - it would render on the CPU in silence, 69.27 s against 1.10 s a frame - unless allow_cpu_fallback=True, which renders on the CPU and says so (cpuFallback); every Cycles reply's `device` names the scene device, backend, enabled devices and rendersOn. CAMERA: camera='Name' renders through that camera for this render only; scene.camera is put back after (a failed render too) and cameraOverride reads it back. MODE adds the debug renders normals, flat, materialId, objectId and uvChecker (see mif_help); sceneReadBack says the scene is as it was."
+                    allow_cpu_fallback: bool = None, normal_space: str = None,
+                    review_regions: list[dict] = None, review_asset: _StillReview = None) -> dict:
+    "Render the current frame to a file. BLOCKS Blender's main thread for the whole render, so start small - a heavy frame exceeds the addon's job timeout and reads as a hung bridge. render() returns FINISHED whether or not a file appeared, so the file is stat'd afterwards and wroteFile/fileBytes are measurements rather than the operator's opinion. PASS return_image=True TO SEE THE RENDER: it comes back as an image block, scaled to preview_max_px on its longest edge (default 1024, at most 1568) and to preview_max_bytes of PNG (default 512 KB), smaller rather than refused; imageBlocks describes it and filePath stays the full file. With _image 'data' it comes back the old way, as `image`, a base64 PNG in the text at preview_max_px (default 128), omitted if its PNG exceeds preview_max_bytes (default 30000); imageOmittedReason then directs the caller to reduce preview_max_px or inspect file_path. renderedWidth/renderedHeight always describe the full artifact. A frame that would step a live simulation is refused unless allow_simulation. COMPUTE BACKEND (2026-10-05): compute_backend CPU (or NONE, Blender's word for it), OPTIX, CUDA, HIP, METAL or ONEAPI chooses Cycles' device for this in-process still - the choice that bl_render_animation's gpu option makes in its own process. It writes compute_device_type, a USER PREFERENCE and not a scene setting: it stays for every later Cycles render in this Blender session (and is kept if the preferences are saved), and the reply's computeBackend says so with preferenceWas / preferenceNow, the devices ticked and the scene's device. A backend that lists no device here is REFUSED with the backends that do, the preference put back and nothing rendered - measured headless on 5.2.2 with no GPU: compute_device_type takes CUDA though CUDA lists nothing, and Cycles then renders on the CPU in silence. Refused too on a scene that does not render with Cycles. Measured: NONE on the CPU on 4.2.23, 4.4.0, 5.0.1 and 5.2.2; a GPU backend's success path was not run (no GPU on that host). DEVICE GUARD: a Cycles scene asking for the GPU while compute_device_type enables no device (every fresh Blender) is REFUSED - it would render on the CPU in silence, 69.27 s against 1.10 s a frame - unless allow_cpu_fallback=True, which renders on the CPU and says so (cpuFallback); every Cycles reply's `device` names the scene device, backend, enabled devices and rendersOn. CAMERA: camera='Name' renders through that camera for this render only; scene.camera is put back after (a failed render too) and cameraOverride reads it back. MODE adds the debug renders normals (normal_space world or camera), flat, materialId and objectId (no antialiasing: each pixel one id's colour) and uvChecker (see mif_help); sceneReadBack says the scene is as it was."
     # THE ADD-ON'S OWN DEFAULTS (128 px, 30,000 bytes) ARE FOR BASE64 IN TEXT. A block is fitted here (_with_pictures), so the
     # add-on hands over a big preview rather than withholding one: 10 of the 25 previews asked for in a 22-run measurement
     # came back imageOmitted, and a model said so ("the preview was too large to come back to me").
@@ -9045,7 +10120,8 @@ def bl_render_still(file_path: str = None, frame: float = None, samples: int = N
                    _timeout=600.0, computeBackend=compute_backend, region=region, regionPx=region_px, crop=crop,
                    mode=mode, clayColor=clay_color, wireColor=wire_color, wirePx=wire_px, silhouette=silhouette,
                    preview=preview, soloLight=solo_light, castCheck=cast_check, camera=camera,
-                   allowCpuFallback=allow_cpu_fallback)
+                   allowCpuFallback=allow_cpu_fallback, normalSpace=normal_space, reviewRegions=review_regions,
+                   reviewAsset=review_asset)
     if block and isinstance(res, dict):
         res = dict(res, _imageLimits=[preview_max_px, preview_max_bytes])
     return res
@@ -9056,13 +10132,17 @@ def bl_compare_to_reference(image: str = None, reference: str = None, compare_px
                             threshold: float = None, reference_mask: str = None, image_mask: str = None,
                             subject_key: dict = None, views: list = None, overlay: str = None,
                             overwrite: bool = None, image_subject_key: Any = None, reference_subject_key: Any = None,
-                            regions: list = None, full_resolution: bool = None, difference_image: str = None, rows: list[float] = None) -> dict:
+                            regions: list = None, full_resolution: bool = None, difference_image: str = None, rows: list[float] = None,
+                            normalize: str = None, edge_band: Any = None, candidates: list = None, fit: Any = None,
+                            overlay_style: str = None, overlay_opacity: float = None, landmarks: dict = None) -> dict:
     "TURN 'match this reference' INTO A NUMBER. Returns silhouetteIoU (intersection over union of the two subject masks - ignores colour and lighting entirely and asks only whether the subject occupies the same space in frame, which is the number for matching a blockout) and meanAbsDiff (per-pixel luminance difference - sensitive to lighting and materials, so useful for 'is this the same shot' and useless for 'is this the same shape'). Reported separately rather than blended, because one score would hide which of the two moved. RENDER WITH A TRANSPARENT FILM FIRST (bl_set_render_settings film_transparent) - with an opaque background every pixel counts as subject, the mask becomes the whole frame, and IoU is 1.0 by definition; the op detects that and returns null with degenerateMask explaining, rather than a meaningless number. This is PIXEL similarity, not semantic similarity: a render matching a blockout's silhouette exactly with entirely wrong materials scores well and should."
     return _blender("compare_to_reference", image=image, reference=reference,
                     comparePx=compare_px, threshold=threshold, referenceMask=reference_mask, imageMask=image_mask,
                     subjectKey=subject_key, views=views, overlay=overlay, overwrite=overwrite,
                     imageSubjectKey=image_subject_key, referenceSubjectKey=reference_subject_key, regions=regions,
-                    fullResolution=full_resolution, differenceImage=difference_image, rows=rows)
+                    fullResolution=full_resolution, differenceImage=difference_image, rows=rows, normalize=normalize,
+                    edgeBand=edge_band, candidates=candidates, fit=fit, overlayStyle=overlay_style,
+                    overlayOpacity=overlay_opacity, landmarks=landmarks)
 
 
 @mcp.tool()
@@ -9076,6 +10156,26 @@ def bl_solve_camera_from_reference(object: str = None, objects: list = None, ref
                     referenceMask=reference_mask, subjectKey=subject_key, threshold=threshold, direction=direction,
                     views=views, lens=lens, apply=apply, camera=camera, comparePx=compare_px,
                     searchDegrees=search_degrees, setResolution=set_resolution, _timeout=600.0)
+
+
+@mcp.tool()
+def bl_reference_sheet(action: str, sheet: str, views: list[dict[str, Any]], scale: dict[str, float] = None, floor_y: float = None,
+                       band: str = None, out_dir: str = None, camera_prefix: str = None, distance: float = None,
+                       landmark_names: list[str] = None, key: dict[str, Any] = None, heights: list[float] = None,
+                       group_tolerance: float = None, overwrite: bool = None) -> dict:
+    "Read a turnaround sheet's views in Blender: action 'crop' writes each view's crop at one shared pixel band, an orthographic camera framed to it exactly and a landmarks file to fill in; action 'mask' keys a view cell's outline, fills it and registers it by landmarks into a scoring camera's frame, naming a view whose width disagrees."
+    return _blender("reference_sheet", action=action, sheet=sheet, views=views, scale=scale, floorY=floor_y, band=band,
+                    outDir=out_dir, cameraPrefix=camera_prefix, distance=distance, landmarkNames=landmark_names,
+                    key=key, heights=heights, groupTolerance=group_tolerance, overwrite=overwrite)
+
+
+@mcp.tool()
+def bl_clay_gate_sheet(views: list[dict[str, Any]], out: str, tiles: list[dict[str, Any]] = None, date: str = None, clay_color: list[float] = None,
+                       samples: int = None, overlay_opacity: float = None, tile_size: int = None,
+                       overwrite: bool = None) -> dict:
+    "A dated stage-gate sheet in Blender: per orthographic view (views [{name, cropImage, camera}]) the reference crop, a clay render framed and sized exactly like it and the clay at overlay_opacity over it, then close-up clay tiles ([{name, camera, size}]) and the date drawn on; out gets the date in its name. Renders block Blender while they run."
+    return _blender("clay_gate_sheet", views=views, out=out, tiles=tiles, date=date, clayColor=clay_color,
+                    samples=samples, overlayOpacity=overlay_opacity, tileSize=tile_size, overwrite=overwrite)
 
 
 @mcp.tool()
@@ -9105,11 +10205,11 @@ def bl_set_color_management(view_transform: str = None, look: str = None, exposu
 def bl_render_animation(frame_start: int = None, frame_end: int = None,
                         frame_step: int = None, scene: str = None, gpu: bool = None,
                         gpu_backend: str = None, memory_limit_gb: float = None, region: list = None,
-                        region_px: list = None, crop: bool = None) -> dict:
-    "Render a frame RANGE out of process and return immediately with a jobId to poll - the only shape that works, because every addon op runs on Blender's main thread under a 150s job timeout, so an in-process animation render freezes the bridge and the MCP gives up while the render carries on. It renders the SAVED .blend, not this session, so it refuses on an unsaved or dirty file rather than silently rendering the wrong scene - save with bl_save_file repoint_session true, since a plain save writes a copy and leaves the session unsaved; there is deliberately no output override, because -o would desynchronise the frame paths from the ones progress is measured against. Every expected frame path is stat'd BEFORE the render so a leftover file from an earlier run cannot be counted as progress. Poll with bl_render_status. gpu=true switches Cycles to the GPU with the OptiX denoiser for this job only, by injecting a script that runs after the file loads and before the first frame. Its warnings name every simulation that will not animate in that render (bl_render_info outOfProcessSimulations): bake_physics, then save, then render. gpu:true tries OPTIX, CUDA, HIP, METAL, ONEAPI in turn and keeps the first that lists a device; gpu_backend (with gpu:true) uses only that one - pass CUDA where OptiX lists the card but its kernel fails to load and no frame renders. On the GPU the job also turns on persistent data and, off OptiX, the denoiser on the GPU where the build has it - measured 18.5 s to 4.1 s for 12 frames on an RTX 4080 SUPER with CUDA, frames unchanged; the job log names what was applied. One heavy job at a time machine-wide (MIF_MAX_CHILD_JOBS, default 1): refused while another holds the slot; memory_limit_gb ends the render's process tree past that (default half of RAM, 0 none)."
+                        region_px: list = None, crop: bool = None, list_overwritten: bool = None) -> dict:
+    "Render a frame RANGE out of process and return immediately with a jobId to poll - the only shape that works, because every addon op runs on Blender's main thread under a 150s job timeout, so an in-process animation render freezes the bridge and the MCP gives up while the render carries on. It renders the SAVED .blend, not this session, so it refuses on an unsaved or dirty file rather than silently rendering the wrong scene - save with bl_save_file repoint_session true, since a plain save writes a copy and leaves the session unsaved; there is deliberately no output override, because -o would desynchronise the frame paths from the ones progress is measured against. Every expected frame path is stat'd BEFORE the render so a leftover file from an earlier run cannot be counted as progress. Poll with bl_render_status. gpu=true switches Cycles to the GPU with the OptiX denoiser for this job only, by injecting a script that runs after the file loads and before the first frame. Its warnings name every simulation that will not animate in that render (bl_render_info outOfProcessSimulations): bake_physics, then save, then render. gpu:true tries OPTIX, CUDA, HIP, METAL, ONEAPI in turn and keeps the first that lists a device; gpu_backend (with gpu:true) uses only that one - pass CUDA where OptiX lists the card but its kernel fails to load and no frame renders. On the GPU the job also turns on persistent data and, off OptiX, the denoiser on the GPU where the build has it - measured 18.5 s to 4.1 s for 12 frames on an RTX 4080 SUPER with CUDA, frames unchanged; the job log names what was applied. One heavy job at a time machine-wide (MIF_MAX_CHILD_JOBS, default 1): refused while another holds the slot; memory_limit_gb ends the render's process tree past that (default half of RAM, 0 none). existingFramesOverwritten is {count, first, last}; list_overwritten true adds every path."
     return _blender("render_animation", frameStart=frame_start, frameEnd=frame_end,
                     frameStep=frame_step, scene=scene, gpu=gpu, gpuBackend=gpu_backend, memoryLimitGB=memory_limit_gb,
-                    region=region, regionPx=region_px, crop=crop)
+                    region=region, regionPx=region_px, crop=crop, listOverwritten=list_overwritten)
 
 
 @mcp.tool()
@@ -9204,10 +10304,10 @@ def bl_lod_chain_report(objects: list[str] = None, collection: str = None, max_r
 
 @mcp.tool()
 def bl_collision_hull_check(objects: list[str] = None, collection: str = None, max_vertices: int = None,
-                            tolerance: float = None, list_limit: int = None) -> dict:
-    "Check Blender UCX_/UBX_/USP_/UCP_ collision meshes: closed, convex, within the vertex limit, the right shape, naming a real mesh, and how much of it they cover. Read-only."
+                            tolerance: float = None, list_limit: int = None, exempt: _HullExempt = None) -> dict:
+    "Check Blender UCX_/UBX_/USP_/UCP_ collision meshes: closed, convex, within the vertex limit, the right shape, naming a real mesh, and how much of it they cover. Read-only. exempt {slots, materials} leaves out of the coverage the source's parts meant to stand outside its hulls (a kit piece's proud trim, the frame and sill of an opening): a vertex whose every face uses one of those material slots or materials."
     return _blender("collision_hull_check", objects=objects, collection=collection, maxVertices=max_vertices,
-                    tolerance=tolerance, listLimit=list_limit)
+                    tolerance=tolerance, listLimit=list_limit, exempt=exempt)
 
 
 @mcp.tool()
@@ -9246,6 +10346,7 @@ def bl_list_strips(scene: str = None, limit: int = None) -> dict:
     return _blender("list_strips", scene=scene, limit=limit)
 
 
+@_closed
 class _SeqCache(TypedDict, total=False):        # ops_video._CACHE_LEVELS: set_sequencer's cache
     raw: bool
     preprocessed: bool
@@ -9493,12 +10594,13 @@ def bl_create_mesh(vertices: list = None, faces: list = None, edges: list = None
                    materials: list = None, uvs: dict = None, vertex_groups: dict = None, smooth: bool | list = None,
                    name: str = None, location: list = None, rotation: list = None, scale: list = None,
                    collection: str = None, take_over_name: bool = None, replace_data: bool = None,
-                   file: str = None, recalc_normals: bool = None) -> dict:
+                   file: str = None, recalc_normals: bool = None, all_users: bool = None) -> dict:
     "Build a Blender mesh object from vertex, face and loose-edge lists, with optional per-face material slots, UV layers, vertex groups and smooth flags. Call mif_help(\"bl_create_mesh\") first."
     return _blender("create_mesh", vertices=vertices, faces=faces, edges=edges, materialIndices=material_indices,
                     materials=materials, uvs=uvs, vertexGroups=vertex_groups, smooth=smooth, name=name,
                     location=location, rotation=rotation, scale=scale, collection=collection,
-                    takeOverName=take_over_name, replaceData=replace_data, file=file, recalcNormals=recalc_normals)
+                    takeOverName=take_over_name, replaceData=replace_data, file=file, recalcNormals=recalc_normals,
+                    allUsers=all_users)
 
 
 @mcp.tool()
@@ -9569,6 +10671,7 @@ def bl_cloth_settle(object: str, max_frames: int = None, settle_speed: float = N
                     _timeout=900.0)
 
 
+@_closed
 class _TextCharFormat(TypedDict, total=False):   # ops_curve4._CHAR_KEYS: one range of a text's body
     start: Required[int]
     length: int
@@ -9580,6 +10683,7 @@ class _TextCharFormat(TypedDict, total=False):   # ops_curve4._CHAR_KEYS: one ra
     kerning: float
 
 
+@_closed
 class _TextFrame(TypedDict, total=False):        # ops_curve4._BOX_KEYS: one text box the body flows through
     x: float
     y: float
@@ -9587,12 +10691,14 @@ class _TextFrame(TypedDict, total=False):        # ops_curve4._BOX_KEYS: one tex
     height: float
 
 
+@_closed
 class _MappingCurve(TypedDict, total=False):     # ops_nodes._curvemap_plan: one curve of a CurveMapping
     component: str
     points: Required[list[list[float]]]
     handles: str | list[str]
 
 
+@_closed
 class _BoidRule(TypedDict, total=False):         # ops_curve4._RULE_KEYS: one rule of a boid state
     type: Required[Literal["GOAL", "AVOID", "AVOID_COLLISION", "SEPARATE", "FLOCK", "FOLLOW_LEADER",
                            "AVERAGE_SPEED", "FIGHT"]]
@@ -9998,6 +11104,7 @@ def bl_batch(ops: list = None, continue_on_error: bool = None, budget_seconds: f
         dry_run = dry_run if dry_run is not None else loaded.get("dry_run")
         preview_ttl_seconds = (preview_ttl_seconds if preview_ttl_seconds is not None
                                else loaded.get("preview_ttl_seconds"))
+    results, results_note = _batch_results_read(results)
     refusal = _batch_results_refusal(results)
     if refusal:
         return refusal
@@ -10008,18 +11115,52 @@ def bl_batch(ops: list = None, continue_on_error: bool = None, budget_seconds: f
         if ops is not None or dry_run or preview_ttl_seconds:
             return {"ok": False, "endpoint": "batch", "nothingWritten": True,
                     "error": "a commit takes preview_id alone - the ops were fixed when they were previewed. NOTHING was run."}
+        # THE COMMIT KEEPS THE RESULTS MODE OF THE CALL THAT ISSUED THE PREVIEW (FOUND 2026-12-05: a results='errors'
+        # batch capped at 25, then its previewId committed alone, answered 281,000 characters). results beside
+        # preview_id still wins.
+        if results is None:
+            results = _BL_BATCH_PREVIEW_RESULTS.pop(preview_id, None)
         reply = _blender("batch", previewId=preview_id)
-        return _fit_batch_reply(_errors_only(reply) if results == "errors" else reply)
+        if not (isinstance(reply, dict) and reply.get("generativeAllowed") is False):
+            _BL_BATCH_PREVIEW_OPS.pop(preview_id, None)        # spent, or refused for good; kept while the switch holds
+        return _with_results_note(_fit_batch_reply(_errors_only(reply) if results == "errors" else reply), results_note)
     ops, refused = _bl_batch_ops(ops)
     if refused:
         return {"ok": False, "endpoint": "batch", "error": refused}
     reply = _blender("batch", ops=ops, continueOnError=continue_on_error, budgetSeconds=budget_seconds,
                      stopOnBudget=stop_on_budget, dryRun=dry_run or None, previewTtlSeconds=preview_ttl_seconds,
                      _timeout=_bl_batch_read_timeout(ops))
-    out = _fit_batch_reply(_errors_only(reply) if results == "errors" else reply)
+    _remember_batch_results(reply, results)
+    _remember_batch_ops(reply, ops)
+    out = _fit_batch_reply(_errors_only(reply) if results == "errors" else _brief_batch_primitives(reply))
     if file is not None and isinstance(out, dict):
         out["file"] = os.path.abspath(file)
-    return out
+    return _with_results_note(out, results_note)
+
+
+# previewId -> the results mode of the bl_batch call that was answered it, for its commit (bl_batch preview_id).
+_BL_BATCH_PREVIEW_RESULTS = {}
+
+
+def _remember_batch_results(reply, results):
+    pid = reply.get("previewId") if isinstance(reply, dict) else None
+    if isinstance(pid, str) and pid and results:
+        if len(_BL_BATCH_PREVIEW_RESULTS) >= 256:                  # previews live 10 minutes; keep the newest
+            _BL_BATCH_PREVIEW_RESULTS.pop(next(iter(_BL_BATCH_PREVIEW_RESULTS)))
+        _BL_BATCH_PREVIEW_RESULTS[pid] = results
+
+
+# previewId -> the op names its batch runs, for the generative switch at commit time (_batch_preview_ops).
+_BL_BATCH_PREVIEW_OPS = {}
+
+
+def _remember_batch_ops(reply, ops):
+    pid = reply.get("previewId") if isinstance(reply, dict) else None
+    if isinstance(pid, str) and pid and isinstance(ops, list):
+        if len(_BL_BATCH_PREVIEW_OPS) >= 256:
+            _BL_BATCH_PREVIEW_OPS.pop(next(iter(_BL_BATCH_PREVIEW_OPS)))
+        _BL_BATCH_PREVIEW_OPS[pid] = tuple(dict.fromkeys(
+            e.get("op") or e.get("endpoint") for e in ops if isinstance(e, dict) and (e.get("op") or e.get("endpoint"))))
 
 
 # The add-on ops whose own `timeout` parameter is how long the op may run (a generation waits on its server), so a batch
@@ -10108,6 +11249,8 @@ def _bl_batch_ops(ops):
                           "under params, or all beside op. NOTHING was run." % (i, ", ".join(sorted(extra))))
         if params is None:
             params = extra
+        if isinstance(params, dict) and (entry.get("op") or entry.get("endpoint")) == "describe_op":
+            params = _batch_describe_op_params(params)
         if isinstance(params, dict):
             params = _backend_op_params("blender", entry.get("op") or entry.get("endpoint"), params)
             # ONE KEY FOR THE OBJECT IN EVERY OP OF A BATCH (FOUND 2026-11-09): an entry spelled object_name reached the
@@ -10118,6 +11261,24 @@ def _bl_batch_ops(ops):
                 params = {("object" if k == "object_name" else k): v for k, v in params.items()}
         out.append(dict({k: entry[k] for k in ("op", "endpoint") if k in entry}, params=params))
     return out, None
+
+
+# describe_op NAMES THE OP IT DESCRIBES `op`, WHICH IS ALSO THE BATCH ROW'S OWN KEY (FOUND 2026-12-10): {op: describe_op,
+# op: X} cannot be written in the flat form, and op_name or name was refused as an unknown param. In a batch row the
+# described op may be given as target (or op_name / opName / name); a tool name is read as the op it posts, as
+# bl_describe_op reads it. The nested form {op: describe_op, params: {op: X}} always worked and still does.
+_DESCRIBE_OP_TARGET_KEYS = ("target", "op_name", "opName", "name")
+
+
+def _batch_describe_op_params(params):
+    given = [k for k in _DESCRIBE_OP_TARGET_KEYS if k in params]
+    if "op" in params or len(given) != 1:
+        return params            # op already named, or none/two of the aliases: the add-on refuses by name
+    out = {("op" if k == given[0] else k): v for k, v in params.items()}
+    named = out["op"]
+    if isinstance(named, str) and named.strip().startswith("bl_"):
+        out["op"] = _bl_tool_op(named.strip()) or named
+    return out
 
 
 @mcp.tool()
@@ -10400,12 +11561,12 @@ def bl_object_array(object: str, pattern: Literal["LINE", "GRID", "CIRCLE"] = No
 def bl_object_scatter(objects: list[str], target: str, count: int, seed: int = None, min_distance: float = None,
                       align_to_normal: bool = None, rotation_random: float = None, scale_range: list[float] = None,
                       max_slope_deg: float = None, linked: bool = None, collection: str = None,
-                      max_attempts: int = None, limit: int = None) -> dict:
+                      max_attempts: int = None, limit: int = None, forest_floor: _ForestFloor = None) -> dict:
     "Scatter copies of Blender objects over a mesh surface - rocks on a slope, props on a floor - at least a minimum distance apart, optionally turned to the surface, every placement read back."
     return _blender("object_scatter", objects=objects, target=target, count=count, seed=seed,
                     minDistance=min_distance, alignToNormal=align_to_normal, rotationRandom=rotation_random,
                     scaleRange=scale_range, maxSlopeDeg=max_slope_deg, linked=linked, collection=collection,
-                    maxAttempts=max_attempts, limit=limit)
+                    maxAttempts=max_attempts, limit=limit, forestFloor=forest_floor)
 
 
 @mcp.tool()
@@ -10429,12 +11590,12 @@ def bl_set_object_properties(settings: dict[str, Any], object: str = None, objec
 def bl_render_batch(output_dir: str, frames: list[int] = None, cameras: list[str] = None, prefix: str = None,
                     overwrite: bool = None, sheet: str = None, columns: int = None, resolution_x: int = None,
                     resolution_y: int = None, samples: int = None, max_seconds: float = None,
-                    allow_simulation: bool = None) -> dict:
+                    allow_simulation: bool = None, review_asset: _BatchReview = None) -> dict:
     "Render a set of Blender cameras and frames in one call, a file each, and tile them into a contact sheet - each render measured on disk, the camera and frame put back."
     return _blender("render_batch", outputDir=output_dir, frames=frames, cameras=cameras, prefix=prefix,
                     overwrite=overwrite, sheet=sheet, columns=columns, resolutionX=resolution_x,
                     resolutionY=resolution_y, samples=samples, maxSeconds=max_seconds,
-                    allowSimulation=allow_simulation, _timeout=900.0)
+                    allowSimulation=allow_simulation, reviewAsset=review_asset, _timeout=900.0)
 
 
 @mcp.tool()
@@ -10756,7 +11917,7 @@ def bl_create_view_layer(name: str, copy_from: str = None, use: bool = None) -> 
 
 @mcp.tool()
 def bl_delete_view_layer(name: str) -> dict:
-    "Remove a Blender view layer, refusing to remove the last one - a scene with no view layer cannot be rendered at all, and the API will happily let you get there."
+    "Remove a Blender view layer, refusing to remove the last one."
     return _blender("delete_view_layer", name=name)
 
 
@@ -10850,6 +12011,7 @@ def bl_create_mask(name: str, layers: list, compositor: bool = None, strip: str 
     return _blender("create_mask", name=name, layers=layers, compositor=compositor, strip=strip, scene=scene)
 
 
+@_closed
 class _CompositorEffect(TypedDict, total=False):  # ops_nodes._plan_effects: one effect of 5.3's stack
     group: str
     name: str
@@ -11014,13 +12176,14 @@ def bl_bake_gradient_mask(object: str, start: list[float], end: list[float],
 
 
 @mcp.tool()
-def bl_set_node_property(group: str, node: str, properties: dict = None, inputs: dict = None,
+def bl_set_node_property(group: str = None, node: str = None, properties: dict = None, inputs: dict = None,
                          label: str = None, location: list = None, items: dict = None,
-                         base_path: str = None, hide_unused_sockets: bool = None, curve: dict | list = None) -> dict:
+                         base_path: str = None, hide_unused_sockets: bool = None, curve: dict | list = None,
+                         material: str = None) -> dict:
     "Change a Blender node that ALREADY EXISTS - its PROPERTIES (enums, toggles, vector fields: a Math node's operation, a Noise Texture's dimensions) and its INPUT SOCKETS (a Noise Texture's Scale, a Bump's Strength and Distance, a Mix Shader's Factor). Both were write-once until they came here: properties until 2026-09-07, input sockets until 2026-09-20, when a plaster variant could not re-tune its PeelBump for want of this call. ADDRESSED LIKE EVERY OTHER NODE OP: `group` takes a node group by name, or 'scene:compositor', 'scene:world', 'material:<name>', 'world:<name>'. `inputs` is {socket: value} keyed by the socket's name, its identifier (Value_001 - a Math node's three inputs are all called Value) or its index, converted exactly as bl_add_group_node's `inputs` are: finite numbers only, a vector or colour needs ALL its components ([r,g,b] into a colour keeps its alpha), a datablock socket takes a NAME. It is applied AFTER `properties`, because a data_type or operation decides which of several same-named sockets is live, and a LINKED input is refused - Blender reads the link and never the value (remove the link with bl_link_group_nodes remove=true first). inputsApplied is read BACK off each socket. ALL OR NOTHING: every property and input is snapshotted first and put back if any key refuses, so a refusal's 'The node was NOT changed.' is true - it was not until 2026-09-20. Unknown or read-only property names are refused BY NAME with that node type's settable list attached, enums validate against their own items, and values are read back rather than echoed. A property that holds a DATABLOCK - a Texture Coordinate's object, an Image node's image - takes the datablock's NAME; null clears it. A group node's node_tree stays with bl_add_group_node's node_group, which checks the kind of tree. ITEMS: items={collection, add [{name, type, format}], rename {old: new}, remove [names]} edits a node's item collection - a simulation or repeat zone's state items, capture, bake, menu and index-switch items, a File Output node's slots (with a per-slot image format) - each type from the build's own list, and base_path sets a File Output's folder on any build."
     return _blender("set_node_property", group=group, node=node, properties=properties,
                     inputs=inputs, label=label, location=location, items=items, basePath=base_path,
-                    hideUnusedSockets=hide_unused_sockets, curve=curve)
+                    hideUnusedSockets=hide_unused_sockets, curve=curve, material=material)
 
 
 @mcp.tool()
@@ -11059,14 +12222,16 @@ def bl_set_viewport_shading(shading: str = None, use_scene_lights: bool = None,
                             use_scene_world: bool = None, studio_light: str = None,
                             show_overlays: bool = None, show_gizmos: bool = None,
                             color_type: str = None, show_xray: bool = None, show_cavity: bool = None,
-                            show_grid: bool = None, overlay: dict[str, _RnaValue] = None) -> dict:
-    "Set the Blender 3D viewport shading: WIREFRAME, SOLID, MATERIAL or RENDERED. This is what makes lighting work VISIBLE - SOLID ignores materials and lamps entirely, so a correctly lit scene looks grey. MATERIAL preview uses a studio light and does NOT show your scene's lamps; only RENDERED runs the render engine, so it is the only mode in which a flickering light actually flickers. The reply reads the shading back, colorType and studioLight included, and a call with no arguments changes nothing and reports the current shading."
+                            show_grid: bool = None, overlay: dict[str, _RnaValue] = None,
+                            compositor: str = None) -> dict:
+    "Set the Blender 3D viewport shading: WIREFRAME, SOLID, MATERIAL or RENDERED. This is what makes lighting work VISIBLE - SOLID ignores materials and lamps entirely, so a correctly lit scene looks grey. MATERIAL preview uses a studio light and does NOT show your scene's lamps; only RENDERED runs the render engine, so it is the only mode in which a flickering light actually flickers. The reply reads the shading back, colorType and studioLight included, and a call with no arguments changes nothing and reports the current shading. compositor DISABLED, CAMERA or ALWAYS runs the scene's compositor live in the viewport (needs a window, like overlay)."
     return _blender("set_viewport_shading", shading=shading, useSceneLights=use_scene_lights,
                     useSceneWorld=use_scene_world, studioLight=studio_light,
                     showOverlays=show_overlays, showGizmos=show_gizmos, colorType=color_type, showXray=show_xray,
-                    showCavity=show_cavity, showGrid=show_grid, overlay=overlay)
+                    showCavity=show_cavity, showGrid=show_grid, overlay=overlay, compositor=compositor)
 
 
+@_closed
 class _VolumeDisplay(TypedDict, total=False):   # ops_miscplus.op_set_volume display: Volume.display by RNA name
     density: float
     wireframe_type: str
@@ -11077,6 +12242,7 @@ class _VolumeDisplay(TypedDict, total=False):   # ops_miscplus.op_set_volume dis
     slice_depth: float
 
 
+@_closed
 class _VolumeRender(TypedDict, total=False):    # ops_miscplus.op_set_volume render: Volume.render by RNA name
     precision: str
     space: str
@@ -11084,6 +12250,7 @@ class _VolumeRender(TypedDict, total=False):    # ops_miscplus.op_set_volume ren
     clipping: float
 
 
+@_closed
 class _VolumeSequence(TypedDict, total=False):  # ops_miscplus._VOLUME_SEQUENCE_KEYS
     frameStart: int
     frameOffset: int
@@ -11091,6 +12258,7 @@ class _VolumeSequence(TypedDict, total=False):  # ops_miscplus._VOLUME_SEQUENCE_
     mode: str
 
 
+@_closed
 class _MetaEdit(TypedDict, total=False):        # ops_miscplus._META_EDIT_KEYS
     index: Required[int]
     type: str
@@ -11102,6 +12270,7 @@ class _MetaEdit(TypedDict, total=False):        # ops_miscplus._META_EDIT_KEYS
     negative: bool
 
 
+@_closed
 class _MetaAdd(TypedDict, total=False):         # ops_create._META_ELEMENT_KEYS and _META_CHAIN_KEYS
     type: str
     co: list[float]
@@ -11116,6 +12285,7 @@ class _MetaAdd(TypedDict, total=False):         # ops_create._META_ELEMENT_KEYS 
     smoothPath: bool
 
 
+@_closed
 class _ProfileFrames(TypedDict, total=False):   # ops_miscplus._PROFILE_FRAME_KEYS
     start: Required[int]
     end: Required[int]
@@ -11193,9 +12363,10 @@ def bl_capture_views(folder: str, objects: list[str] = None,
 
 
 @mcp.tool()
-def bl_frame_viewport(object: str = None, camera: bool = None) -> dict:
-    "Point the Blender viewport at one object, at everything, or through the scene camera. Framing matters when a person is watching a build happen - work that happens off-screen is work nobody can see."
-    return _blender("frame_viewport", object=object, camera=camera)
+def bl_frame_viewport(object: str = None, camera: bool | str = None, fit: bool = None,
+                      all_views: bool = None) -> dict:
+    "Point the Blender viewport at one object, at everything, or through the scene camera. Framing matters when a person is watching a build happen - work that happens off-screen is work nobody can see. camera true looks through the scene camera; a camera object's name makes it the scene camera first. fit fits the camera's frame to the view, and all_views puts every 3D view in the window through it."
+    return _blender("frame_viewport", object=object, camera=camera, fit=fit, allViews=all_views)
 
 
 @mcp.tool()
@@ -11223,11 +12394,12 @@ def bl_transform_object(object: str, location: list = None, rotation: list = Non
 @mcp.tool()
 def bl_duplicate_object(objects: list | str = None, names: list = None, suffix: str = None, linked: bool = None,
                         collection: str = None, offset: list = None, rotation: list = None, scale: list = None,
-                        include_children: bool = None, hide: str = None, visible: bool = None, object: str = None) -> dict:
+                        include_children: bool = None, hide: str = None, visible: bool = None, object: str = None,
+                        results: Literal["names", "errors", "full"] = None) -> dict:
     "Duplicate Blender objects under new names (names, or suffix): a full copy with its own mesh, or linked (the same mesh, as Alt+D); offset, rotation (radians) and scale; include_children; hide original or copy; visible shows every copy."
     return _blender("duplicate_object", objects=objects, object=object, names=names, suffix=suffix, linked=linked,
                     collection=collection, offset=offset, rotation=rotation, scale=scale,
-                    includeChildren=include_children, hide=hide, visible=visible)
+                    includeChildren=include_children, hide=hide, visible=visible, results=results)
 
 
 @mcp.tool()
@@ -11297,10 +12469,11 @@ def bl_separate_mesh(object: str = None, mode: str = None, faces=None, vertex_gr
 
 @mcp.tool()
 def bl_convert_object(object: str, target: str = "MESH", keep_original: bool = False,
-                      drop_instances: bool = False, pose: str = None, particle_system: str = None) -> dict:
+                      drop_instances: bool = False, pose: str = None, particle_system: str = None,
+                      weld: bool | float = None) -> dict:
     "Convert a Blender object to another type - a curve or text to a MESH, a mesh to a CURVE - with its WHOLE modifier stack baked in. Target HAIR_PARTICLES or HAIR_CURVES converts hair between Curves and a particle system. Call mif_help(\"bl_convert_object\") first."
     return _blender("convert_object", object=object, target=target, keepOriginal=keep_original,
-                    dropInstances=drop_instances, pose=pose, particleSystem=particle_system)
+                    dropInstances=drop_instances, pose=pose, particleSystem=particle_system, weld=weld)
 
 
 @mcp.tool()
@@ -11315,6 +12488,7 @@ def bl_rename_bones(object: str = None, renames: dict = None, dry_run: bool = Fa
                     previewTtlSeconds=preview_ttl_seconds, sides=sides)
 
 
+@_closed
 class _UvUdimAssign(TypedDict, total=False):  # ops_uvplus._ASSIGN_KEYS: one row of uv_udim_tiles' assign
     tile: int | list[int]
     islands: list[int]
@@ -11386,7 +12560,7 @@ def bl_bake_denoise_image(image: str, image_name: str = None, object: str = None
 
 
 @mcp.tool()
-def bl_bake_texture(object: str, type: str = "AO", width: int = 512, height: int = 512,
+def bl_bake_texture(object: str, type: str = "AO", width: int = None, height: int = None,
                     image_name: str = None, filepath: str = None, uv_layer: str = None,
                     margin: int = 4, samples: int = 16, keep_node: bool = False,
                     device: str = None, ao_distance: float = None, colorspace: str = None, float: bool = None,
@@ -11403,6 +12577,12 @@ def bl_bake_texture(object: str, type: str = "AO", width: int = 512, height: int
     # docstring already promised "Render engine, device, samples and selection are all restored
     # afterwards" - so the tool DESCRIBED a device it gave no way to choose. Unset leaves the
     # addon's "CPU", which is the safe default on a machine with no usable GPU compute device.
+    # AN IMAGE'S SIZE ONLY FOR AN IMAGE (FOUND 2026-12-06): width and height defaulted to 512 in the signature, so a
+    # target COLOR_ATTRIBUTE call that sent neither was refused "['width', 'height'] shape an image" - the server's own
+    # default, refused by the add-on. They default to 512 x 512 for an image target only.
+    if str(target or "IMAGE").strip().upper() != "COLOR_ATTRIBUTE":
+        width = 512 if width is None else width
+        height = 512 if height is None else height
     return _blender("bake_texture", object=object, type=type, width=width, height=height,
                     imageName=image_name, filepath=filepath, uvLayer=uv_layer,
                     margin=margin, samples=samples, keepNode=keep_node or None,
@@ -11443,6 +12623,7 @@ def bl_boolean_op(target: str, cutter: str | list[str], operation: str = "differ
                     deleteCutter=delete_cutter, solver=solver, materialMode=material_mode, cleanup=cleanup)
 
 
+@_closed
 class _GraphSocket(TypedDict, total=False):  # ops_nodes2.graph_spec: one interface socket
     name: str
     inOut: Literal["INPUT", "OUTPUT"]
@@ -11452,6 +12633,7 @@ class _GraphSocket(TypedDict, total=False):  # ops_nodes2.graph_spec: one interf
     max: float
 
 
+@_closed
 class _GraphPanel(TypedDict, total=False):  # ops_nodes2.graph_spec: one interface panel (4.0+)
     name: str
     open: bool
@@ -11460,12 +12642,14 @@ class _GraphPanel(TypedDict, total=False):  # ops_nodes2.graph_spec: one interfa
     sockets: list[int]
 
 
+@_closed
 class _GraphValue(TypedDict, total=False):  # ops_nodes2.graph_spec: a socket value by index
     i: int
     id: str
     value: Any
 
 
+@_closed
 class _GraphNode(TypedDict, total=False):  # ops_nodes2.graph_spec: one node
     name: str
     type: str
@@ -11485,6 +12669,7 @@ class _GraphNode(TypedDict, total=False):  # ops_nodes2.graph_spec: one node
     curveMapping: dict[str, Any]
 
 
+@_closed
 class _NodeGraphSpec(TypedDict, total=False):  # what bl_list_group_nodes spec=true returns
     format: str
     treeType: Literal["GeometryNodeTree", "ShaderNodeTree", "CompositorNodeTree"]
@@ -11497,9 +12682,10 @@ class _NodeGraphSpec(TypedDict, total=False):  # what bl_list_group_nodes spec=t
 
 
 @mcp.tool()
-def bl_build_node_graph(spec: _NodeGraphSpec, group: str = None, tree: str = None, replace: bool = None) -> dict:
+def bl_build_node_graph(spec: _NodeGraphSpec = None, group: str = None, tree: str = None, replace: bool = None,
+                        spec_file: str = None) -> dict:
     "Build a whole Blender node graph from a spec (what bl_list_group_nodes spec=true returns) into a new node group, or into an existing tree with replace, then read it back against the spec."
-    return _blender("build_node_graph", spec=spec, group=group, tree=tree, replace=replace)
+    return _blender("build_node_graph", spec=spec, group=group, tree=tree, replace=replace, specFile=spec_file)
 
 
 @mcp.tool()
@@ -11548,10 +12734,11 @@ def bl_material_preview_render(material: str, shape: Literal["SPHERE", "CUBE", "
                     world=world, filepath=filepath)
 
 
-_ImgGenerated = TypedDict("_ImgGenerated", {"width": int, "height": int, "type": str, "color": list[float],
-                                            "float": bool}, total=False)   # ops_mat4._GEN_KEYS
+_ImgGenerated = _closed(TypedDict("_ImgGenerated", {"width": int, "height": int, "type": str, "color": list[float],
+                                                    "float": bool}, total=False))   # ops_mat4._GEN_KEYS
 
 
+@_closed
 class _ImgLevels(TypedDict, total=False):        # ops_mat4._LEVELS_KEYS
     inBlack: float
     inWhite: float
@@ -11560,17 +12747,19 @@ class _ImgLevels(TypedDict, total=False):        # ops_mat4._LEVELS_KEYS
     outWhite: float
 
 
+@_closed
 class _ImgHsv(TypedDict, total=False):           # ops_mat4._HSV_KEYS: hue in degrees, factors
     hue: float
     saturation: float
     value: float
 
 
-_TileAdd = TypedDict("_TileAdd", {"tile": Required[int], "label": str, "color": list[float], "width": int,
-                                  "height": int, "float": bool, "alpha": bool, "generatedType": str},
-                     total=False)                 # ops_mat4._ADD_KEYS
+_TileAdd = _closed(TypedDict("_TileAdd", {"tile": Required[int], "label": str, "color": list[float], "width": int,
+                                          "height": int, "float": bool, "alpha": bool, "generatedType": str},
+                             total=False))        # ops_mat4._ADD_KEYS
 
 
+@_closed
 class _RampStop(TypedDict, total=False):         # ops_material._check_ramp_stops
     position: Required[float]
     color: Required[list[float]]
@@ -11579,6 +12768,7 @@ class _RampStop(TypedDict, total=False):         # ops_material._check_ramp_stop
 _LsValue = bool | int | float | str | list[float] | list[bool]
 
 
+@_closed
 class _LsAdd(TypedDict, total=False):            # ops_mat4._MOD_KEYS
     kind: Required[Literal["COLOR", "ALPHA", "THICKNESS", "GEOMETRY"]]
     type: Required[str]
@@ -11587,6 +12777,7 @@ class _LsAdd(TypedDict, total=False):            # ops_mat4._MOD_KEYS
     ramp: list[_RampStop]
 
 
+@_closed
 class _LsEdit(TypedDict, total=False):
     kind: Required[Literal["COLOR", "ALPHA", "THICKNESS", "GEOMETRY"]]
     name: Required[str]
@@ -11594,6 +12785,7 @@ class _LsEdit(TypedDict, total=False):
     ramp: list[_RampStop]
 
 
+@_closed
 class _LsRemove(TypedDict, total=False):
     kind: Required[Literal["COLOR", "ALPHA", "THICKNESS", "GEOMETRY"]]
     name: Required[str]
@@ -11677,9 +12869,10 @@ def bl_set_linestyle_modifiers(line_style: str = None, line_set: str = None, vie
 def bl_create_material(name: str, reuse: bool = False, base_color: list = None,
                        metallic: float = None, roughness: float = None,
                        skip_linked_inputs: bool = False, copy_from: str = None,
-                       base_color_from_attribute: str | Literal[False] | None = None) -> dict:
+                       base_color_from_attribute: str | Literal[False] | None = None,
+                       surface_preset: str = None, bark: dict[str, float | str] = None) -> dict:
     "Create a Blender material with a Principled BSDF - base_color [r,g,b] or [r,g,b,a], metallic and roughness can be set inline. Before this the addon could assign material slot NAMES and could not create a material or set a single shading value. `reuse` makes it get-or-create and STILL APPLIES the inline values, which is right when you mean to set them and fatal when you are only fetching the material: a Principled input that some node DRIVES ignores its default value completely, so writing one is refused rather than silently doing nothing. `skip_linked_inputs` is for the get-or-create case - a driven input is left alone and NAMED in skippedLinkedInputs alongside the node driving it, while every unlinked value is still written normally. It is off by default so the refusal still catches a caller who meant it. The case this exists for: a pipeline calls create_material with the same literal values in several stages purely to fetch the material, then a later stage wires a procedural pattern into Base Color, and every one of those earlier calls starts failing - which is exactly what made a staged scene build unrunnable in its own documented stage order until 2026-09-07. Base Color can read a color attribute: base_color_from_attribute names it, through one Attribute node; false takes it out."
-    return _blender("create_material", name=name, reuse=reuse, baseColor=base_color,
+    return _blender("create_material", name=name, reuse=reuse, baseColor=base_color, surfacePreset=surface_preset, bark=bark,
                     metallic=metallic, roughness=roughness,
                     skipLinkedInputs=skip_linked_inputs, copyFrom=copy_from,
                     baseColorFromAttribute=base_color_from_attribute)
@@ -11779,10 +12972,11 @@ def bl_describe_material(material: str, links: bool = False, nodes: bool = False
 
 @mcp.tool()
 def bl_assign_material_to_faces(object: str, slot: int = None, faces: list = None,
-                                from_slot: int = None, material: str = None) -> dict:
+                                from_slot: int = None, material: str = None, where: dict = None,
+                                z_band: list = None) -> dict:
     "Point a range of polygons at one of a Blender object's material SLOTS. bl_set_material_slots decides which materials a mesh has and in what order; this decides which faces use which. Omit faces to assign every polygon, or pass from_slot to move every face CURRENTLY on that slot - the operation you want after the slot list is reordered or resized. A from_slot no polygon uses is REFUSED rather than reported as changed:0, unlike an empty faces list: asking for nothing is a request, but believing faces live on an empty slot is a wrong assumption about the mesh."
     return _blender("assign_material_to_faces", object=object, slot=slot, faces=faces,
-                    fromSlot=from_slot, material=material)
+                    fromSlot=from_slot, material=material, where=where, zBand=z_band)
 
 
 @mcp.tool()
@@ -11959,19 +13153,68 @@ def bl_bisect_plane(object: str, plane_co: list, axis: str = None, plane_no: lis
 @mcp.tool()
 def bl_set_shading(object: str, smooth: bool = None, indices: list = None,
                    auto_smooth_angle: float = None, weighted_normals: bool = None,
-                   weighted_normals_mode: str = None, keep_sharp: bool = None, unit: str = None) -> dict:
+                   weighted_normals_mode: str = None, keep_sharp: bool = None, unit: str = None,
+                   remove_smooth_by_angle: bool = None, ignore_sharp: bool = None) -> dict:
     "Smooth or flat shading, the auto-smooth angle, and weighted normals - none of which the addon addressed at all, so setting flat shading per polygon was a raw Python loop. Hard-surface game assets need it constantly: it is the difference between a bevelled edge reading as a crease and reading as a smear. AUTO-SMOOTH MOVED IN 4.1 AND THE OLD PROPERTY IS GONE - mesh.use_auto_smooth and auto_smooth_angle were REMOVED and replaced by a Smooth by Angle geometry-nodes modifier, so writing the old property on a 4.1+ build raises, and swallowing that would report success having changed nothing on exactly the builds most people run. Both routes are implemented and the response says which was taken, which matters because the 4.1+ one is a MODIFIER: it shows in the modifier list, applies on export, and can be removed. weighted_normals adds the modifier that fixes a bevelled corner shading wrong no matter what the smooth flags say."
     return _blender("set_shading", object=object, smooth=smooth, indices=indices,
                     autoSmoothAngle=auto_smooth_angle, weightedNormals=weighted_normals,
-                    weightedNormalsMode=weighted_normals_mode, keepSharp=keep_sharp, unit=unit)
+                    weightedNormalsMode=weighted_normals_mode, keepSharp=keep_sharp, unit=unit,
+                    removeSmoothByAngle=remove_smooth_by_angle, ignoreSharp=ignore_sharp)
 
 
 @mcp.tool()
 def bl_objects_overlap(a: str, b: str, tolerance: float = None, max_samples: int = None,
-                       evaluated: bool = None, instances: bool = None) -> dict:
-    "Do two Blender objects' GEOMETRIES intersect, not their bounding boxes? An AABB test says two objects overlap when they do not: measured on 3.6, 4.4 and 5.0, a 2m cube rotated 45 degrees about Z and a 1m cube at (1.45,1.45,0) have world AABBs that DO intersect and geometry that never touches. Both answers are returned, so aabbWouldHaveLied shows you the disagreement. SIX VERDICTS, because 'do they overlap' is several questions: DISJOINT, NEAR (gap within tolerance), TOUCHING (surfaces meet, no shared volume), INTERSECTING, A_INSIDE_B and B_INSIDE_A. CONTAINMENT IS THE CASE A SURFACE TEST CANNOT SEE - overlap() reports face-to-face intersection only, so a cube entirely inside another returns ZERO pairs and len(overlap()) alone calls it DISJOINT, the exact opposite of the truth. Trees are built in WORLD space from a transformed bmesh, never BVHTree.FromObject, which silently ignores matrix_world - two cubes FIVE UNITS APART report 2 overlap pairs through it - and which segfaults Blender 3.6 outright on a non-mesh object. facePairs is a yes/no signal and NOT a contact count: two identical coincident cubes return 2 pairs, not 36. An object that draws instances - Geometry Nodes instances, particles, instancing - answers with instancesNote: instances are not part of any evaluated mesh, so this does not see them (measured on 3.6-5.2)."
+                       evaluated: bool = None, instances: bool = None, where: bool | dict[str, float] = None,
+                       frames: list[int] = None) -> dict:
+    "Do two Blender objects' GEOMETRIES intersect, not their bounding boxes? An AABB test says two objects overlap when they do not: measured on 3.6, 4.4 and 5.0, a 2m cube rotated 45 degrees about Z and a 1m cube at (1.45,1.45,0) have world AABBs that DO intersect and geometry that never touches. Both answers are returned, so aabbWouldHaveLied shows you the disagreement. SIX VERDICTS, because 'do they overlap' is several questions: DISJOINT, NEAR (gap within tolerance), TOUCHING (surfaces meet, no shared volume), INTERSECTING, A_INSIDE_B and B_INSIDE_A. CONTAINMENT IS THE CASE A SURFACE TEST CANNOT SEE - overlap() reports face-to-face intersection only, so a cube entirely inside another returns ZERO pairs and len(overlap()) alone calls it DISJOINT, the exact opposite of the truth. Trees are built in WORLD space from a transformed bmesh, never BVHTree.FromObject, which silently ignores matrix_world - two cubes FIVE UNITS APART report 2 overlap pairs through it - and which segfaults Blender 3.6 outright on a non-mesh object. facePairs is a yes/no signal and NOT a contact count: two identical coincident cubes return 2 pairs, not 36. An object that draws instances - Geometry Nodes instances, particles, instancing - answers with instancesNote: instances are not part of any evaluated mesh, so this does not see them (measured on 3.6-5.2). frames [ints] answers the verdict at each frame (framesByVerdict, overlappingFrames), the scene's frame put back."
     return _blender("objects_overlap", a=a, b=b, tolerance=tolerance, maxSamples=max_samples,
-                    evaluated=evaluated, instances=instances)
+                    evaluated=evaluated, instances=instances, where=where, frames=frames)
+
+
+@mcp.tool()
+def bl_join_step(object: str, other: str, line: list[list[float]] = None, vertex_group: str = None, samples: int = None,
+                 offset: float = None, side: str = None, tolerance: float = None, evaluated: bool = None) -> dict:
+    "Measure the height step where one Blender surface meets another along a line (world points, or the object's own edge chain in vertex_group): each surface's top read just to its side of the line, the step per sample, the worst, and where it changes sign (a warped corner). tolerance refuses a worse step; evaluated (default true) reads the modifier result. Read only. See mif_help."
+    return _blender("join_step", object=object, other=other, line=line, vertexGroup=vertex_group, samples=samples,
+                    offset=offset, side=side, tolerance=tolerance, evaluated=evaluated)
+
+
+@mcp.tool()
+def bl_regions_from_texture(object: str, image: str = None, colors: list[list[float]] = None, clusters: int = None,
+                            crease_weight: float = None, smoothness: float = None, min_island_share: float = None,
+                            materials: list[str] = None, iterations: int = None) -> dict:
+    "Turn a baked colour texture into clean Blender material regions: each face is labelled by the colour under its UVs (colors [[r, g, b], ...] or clusters N found by k-means), the labels are relaxed on the face graph so a border is cheap along a concave crease (crease_weight 0-1) and dear across smooth surface (smoothness), islands under min_island_share of the area join their neighbour, and material_index is written to materials (one per region, made if missing). image defaults to the one Image Texture image the object's materials use; iterations caps the relaxation passes. Reply: regions {material, color, faces, areaShare, islands}, relabeledShare, islandsAbsorbed."
+    return _blender("regions_from_texture", object=object, image=image, colors=colors, clusters=clusters,
+                    creaseWeight=crease_weight, smoothness=smoothness, minIslandShare=min_island_share,
+                    materials=materials, iterations=iterations)
+
+
+@mcp.tool()
+def bl_loft_strip_on_surface(reference: str, tip: list[float] | int = None, vertex_group: str = None, faces: list[int] = None,
+                             row_spacing: float = None, columns: int = None, edge_step: float = None,
+                             offset: float = None, tuck_under: list[str] = None, tuck_depth: float = None,
+                             name: str = None, collection: str = None) -> dict:
+    "Loft a quad strip along a region of a reference mesh in Blender (a fur lock, a feather, a strap): rows across the region (vertex_group, or faces) at even geodesic distances (row_spacing, m) from its tip (a world point or a vertex index), the first a short tip edge, columns points evenly spaced across each, lying on the reference's surface at offset along its normal. edge_step steps the two side columns down into the surface; tuck_under names touching strips - where this one is the smaller, its vertices near them go tuck_depth under. One UV island. Reply: rows, levelsM, deviation from the surface, tucked; name and collection place the new object."
+    return _blender("loft_strip_on_surface", reference=reference, tip=tip, vertexGroup=vertex_group, faces=faces,
+                    rowSpacing=row_spacing, columns=columns, edgeStep=edge_step, offset=offset, tuckUnder=tuck_under,
+                    tuckDepth=tuck_depth, name=name, collection=collection)
+
+
+@mcp.tool()
+def bl_retopo_regions(object: str, target_faces: int = None, min_separation: float = None, band_rings: int = None,
+                      relax_iterations: int = None, split: bool = None, name: str = None, collection: str = None) -> dict:
+    "One quad retopology of a closed Blender mesh whose material borders land on the source's borders: a copy decimated, its triangles joined into quads, a SIMPLE subdivision wrapped onto the source (about target_faces quads), each low face given the material of the source face under it, the low border vertices snapped onto the source's border edges (min_separation apart), a band of band_rings rings either side relaxed (relax_iterations) back onto the source, doublets dissolved. split also makes one object per material, sharing their border positions. Reply: quadShare, deviation, the border snap distances, doublets, faces per material; name and collection place the result."
+    return _blender("retopo_regions", object=object, targetFaces=target_faces, minSeparation=min_separation,
+                    bandRings=band_rings, relaxIterations=relax_iterations, split=split, name=name,
+                    collection=collection, _timeout=600.0)
+
+
+@mcp.tool()
+def bl_camera_clearance(object: str = None, frames: list[int] = None, step: int = None, objects: list[str] = None,
+                        min_distance: float = None, evaluated: bool = None, list_limit: int = None) -> dict:
+    "Measure how close an animated Blender object - the scene camera by default - comes to the scene at every frame, the scene evaluated at each frame (other objects' animation, armatures, constraints), read-only: the frame is put back. object is what moves (its world origin is measured from); frames [start, end] (default the scene's range) every step frames, at most 2000; objects the meshes to measure against (default every visible mesh but the object and its children); min_distance in metres (default 0.5) lists the frames closer than it or inside a mesh; evaluated applies modifiers (default true); list_limit caps the rows (default 50). Reply: closest {frame, object, distance, inside, at, nearest}, close, closeRanges, insideFrames, clears."
+    return _blender("camera_clearance", object=object, frames=frames, step=step, objects=objects,
+                    minDistance=min_distance, evaluated=evaluated, listLimit=list_limit)
 
 
 @mcp.tool()
@@ -12018,20 +13261,30 @@ def bl_batch_rename(kind: str, names: list = None, match: str = None, find: str 
                     regex: bool = None, case_sensitive: bool = None, prefix: str = None, suffix: str = None,
                     remove_prefix: str = None, remove_suffix: str = None, case: str = None,
                     skip_if_prefixed: bool = None, armature: str = None, dry_run: bool = None,
-                    limit: int = None, from_object: bool = None) -> dict:
+                    limit: int = None, from_object: bool = None, object: str = None,
+                    objects: list[str] = None) -> dict:
     "Rename many Blender datablocks of one kind (objects, meshes, materials, images, actions, collections, bones...) by find/replace or regex, prefix, suffix, strip and case; a rename onto a name in use is refused with the pair. See mif_help. kind MESH with from_object renames each mesh used by exactly one object to that object's name (shared meshes are listed in sharedSkipped)."
     return _blender("batch_rename", kind=kind, names=names, match=match, find=find, replace=replace, regex=regex,
                     caseSensitive=case_sensitive, prefix=prefix, suffix=suffix, removePrefix=remove_prefix,
                     removeSuffix=remove_suffix, case=case, skipIfPrefixed=skip_if_prefixed, armature=armature,
-                    fromObject=from_object, dryRun=dry_run, limit=limit)
+                    fromObject=from_object, dryRun=dry_run, limit=limit, object=object, objects=objects)
 
 
 @mcp.tool()
 def bl_manage_external_data(action: str = None, method: str = None, directory: str = None, kinds: list = None,
-                            missing_only: bool = None, limit: int = None, names: list = None) -> dict:
+                            missing_only: bool = None, limit: int = None, names: list = None,
+                            list_all: bool = None) -> dict:
     "A .blend's external files: REPORT every path (exists, packed, relative), PACK named files (names ['IMAGE:Wood']), PACK_ALL, UNPACK (all or names), MAKE_RELATIVE, MAKE_ABSOLUTE, FIND_MISSING in a folder - counts before and after, missing files named. See mif_help."
     return _blender("manage_external_data", action=action, method=method, directory=directory, kinds=kinds,
-                    missingOnly=missing_only, limit=limit, names=names)
+                    missingOnly=missing_only, limit=limit, names=names, listAll=list_all)
+
+
+@mcp.tool()
+def bl_set_image_path(images: list[str] = None, image: str = None, pattern: str = None, filepath: str = None,
+                      directory: str = None, reload: bool = None, allow_missing: bool = None) -> dict:
+    "Point image datablocks at other files: filepath for one image, or directory for several (each takes its own file name there); images/image by name or a name pattern. Every new file is checked before any image changes; reloads by default; before/after path, bytes and pixel size per image. See mif_help."
+    return _blender("set_image_path", images=images, image=image, pattern=pattern, filepath=filepath,
+                    directory=directory, reload=reload, allowMissing=allow_missing)
 
 
 @mcp.tool()
@@ -12063,7 +13316,7 @@ def bl_list_library_assets(library: str = None, folder: str = None, file: str = 
 def bl_set_collection_exporter(action: str = None, collection: str = None, format: str = None,
                                filepath: str = None, settings: dict = None, index: int = None,
                                all: bool = None) -> dict:
-    "Blender 4.2+ collection exporters kept in the .blend: LIST, ADD (FBX, GLTF, USD, OBJ, ALEMBIC, PLY, STL with a path and settings), EDIT, REMOVE, EXPORT one collection's or all - file, size and a newer mtime per exporter. See mif_help."
+    "Blender 4.2+ collection exporters kept in the .blend: LIST, ADD (FBX, GLTF, USD, OBJ, ALEMBIC, PLY, STL with a path and settings), EDIT, REMOVE, EXPORT one collection's or all. See mif_help."
     return _blender("set_collection_exporter", action=action, collection=collection, format=format,
                     filepath=filepath, settings=settings, index=index, all=all)
 
@@ -12078,10 +13331,11 @@ def bl_set_keying_set(action: str = None, name: str = None, paths: list = None, 
 @mcp.tool()
 def bl_set_custom_normals(object: str, source: str, proxy: str | dict = None, center: list = None,
                           direction: list = None, vertex_group: str = None, mix: float = None, live: bool = None,
-                          keep_proxy: bool = None) -> dict:
-    "Write a Blender mesh's custom split normals from a PROXY mesh, a SPHERE center, one DIRECTION, FROM_FACES, SMOOTH, or CLEAR them - masked by a vertex group, mixed; the angle each corner moved read back. proxy {build: {...}} makes a smoothed proxy; live keeps a Data Transfer modifier instead of baking. See mif_help."
+                          keep_proxy: bool = None, objects: list = None, tolerance: float = None) -> dict:
+    "Write a Blender mesh's custom split normals from a PROXY mesh, a SPHERE center, one DIRECTION, FROM_FACES, SMOOTH, WELDED (one shared normal per point where object and objects meet within tolerance), or CLEAR them - masked by a vertex group, mixed; the angle each corner moved read back. proxy {build: {...}} makes a smoothed proxy; live keeps a Data Transfer modifier instead of baking. See mif_help."
     return _blender("set_custom_normals", object=object, source=source, proxy=proxy, center=center,
-                    direction=direction, vertexGroup=vertex_group, mix=mix, live=live, keepProxy=keep_proxy)
+                    direction=direction, vertexGroup=vertex_group, mix=mix, live=live, keepProxy=keep_proxy,
+                    objects=objects, tolerance=tolerance)
 
 
 @mcp.tool()
@@ -12227,11 +13481,21 @@ def bl_retarget_action(source: str = None, target: str = None, action: str = Non
 
 
 @mcp.tool()
+def bl_anim_style_report(object: str, action: str = None, reference_action: str = None, frame_start: int = None,
+                         frame_end: int = None, bones: list[str] = None, name_prefix: str = None, all: bool = None,
+                         max_bones: int = None, hold_tolerance: float = None, max_lag: int = None,
+                         max_points: int = None, max_channels: int = None) -> dict:
+    "Measure a Blender action's animation style on an object or armature: keys per second and on ones/twos/threes, holds, ease from the Bezier handles, spacing, arc smoothness, parent-to-child overlap lag; a reference action compared. Read only."
+    return _blender("anim_style_report", object=object, action=action, referenceAction=reference_action,
+                    frameStart=frame_start, frameEnd=frame_end, bones=bones, namePrefix=name_prefix, all=all,
+                    maxBones=max_bones, holdTolerance=hold_tolerance, maxLag=max_lag, maxPoints=max_points,
+                    maxChannels=max_channels, _timeout=900.0)
+@mcp.tool()
 def bl_pose_seams(object: str, action: str = None, actions: list = None, frame_range: list = None, bones: list = None,
                   name_prefix: str = None, all: bool = None, turn_deg: float = None, twist_deg: float = None,
                   fix: bool = None, fade_bones_above_deg: float = None, fade_frames: int = None, max_passes: int = None,
                   max_rows: int = None) -> dict:
-    "Scan a Blender armature's actions for one-frame pose seams and twist flips (frame, bones, degrees); fix fades them out over a few frames and reports the largest per-frame turn and twist jump before and after. Call mif_help(\"bl_pose_seams\") first."
+    "Scan a Blender armature's actions for one-frame pose seams and twist flips (frame, bones, degrees); fix fades them out over a few frames and reports the largest per-frame turn and twist jump before and after. A twist is read against the bone's rest and judged only where defined: a frame swinging more than 150 degrees from rest is counted in twistUndefined, not called a flip. Call mif_help(\"bl_pose_seams\") first."
     return _blender("pose_seams", object=object, action=action, actions=actions, frameRange=frame_range, bones=bones,
                     namePrefix=name_prefix, all=all, turnDeg=turn_deg, twistDeg=twist_deg, fix=fix,
                     fadeBonesAboveDeg=fade_bones_above_deg, fadeFrames=fade_frames, maxPasses=max_passes,
@@ -12252,7 +13516,7 @@ def bl_self_clipping(object: str, limb_bones: list, body_bones: list = None, arm
 def bl_extract_root_motion(armature: str, action: str = None, hips: str = None, root: str = None, mode: str = None,
                            axes: str = None, yaw: bool = None, feet: list = None, frame_range: list = None,
                            create_root: bool = None) -> dict:
-    "Move a Blender clip's hips travel (and yaw) onto a root bone - made when the rig has none - or remove it (IN_PLACE); the feet's world positions are compared before and after. The pair of Unreal's extract_root_motion. See mif_help."
+    "Move a Blender clip's hips travel (and yaw) onto a root bone - made when the rig has none - or remove it (IN_PLACE); the feet's world positions are compared before and after. See mif_help."
     return _blender("extract_root_motion", armature=armature, action=action, hips=hips, root=root, mode=mode,
                     axes=axes, yaw=yaw, feet=feet, frameRange=frame_range, createRoot=create_root)
 
@@ -12271,7 +13535,7 @@ def bl_set_freestyle(enabled: bool = None, view_layer: str = None, line_thicknes
 def bl_set_sun_position(latitude: float, longitude: float, object: str = None, date: str = None, time: str = None,
                         utc_offset: float = None, dst: bool = None, north_offset: float = None, sky: Any = None,
                         distance: float = None, strength: float = None, key_frame: int = None) -> dict:
-    "Aim a Blender Sun light (and a sky texture's sun) from latitude, longitude, date, local time and UTC offset - azimuth, elevation, sunrise and sunset back; key_frame keys it for a time-lapse. Pairs with Unreal's set_sun_time. See mif_help."
+    "Aim a Blender Sun light (and a sky texture's sun) from latitude, longitude, date, local time and UTC offset - azimuth, elevation, sunrise and sunset back; key_frame keys it for a time-lapse. See mif_help."
     return _blender("set_sun_position", latitude=latitude, longitude=longitude, object=object, date=date, time=time,
                     utcOffset=utc_offset, dst=dst, northOffset=north_offset, sky=sky, distance=distance,
                     strength=strength, keyFrame=key_frame)
@@ -12282,6 +13546,8 @@ class _Silhouette(TypedDict, total=False):     # ops_lookdev.silhouette_plan, _S
     color: list[float]
     background: list[float]
     collections: dict[str, list[float]]
+    objects: dict[str, list[float]]
+    materials: dict[str, list[float]]
 
 
 @mcp.tool()
@@ -12324,6 +13590,7 @@ def bl_silhouette_stats(groups: dict[str, list[str] | _GroupPick] | list[_NamedG
                     _timeout=600.0)
 
 
+@_closed
 class _CastCheck(TypedDict, total=False):      # look_studio / render_still castCheck {threshold}; other keys unread
     threshold: float
 
@@ -12333,9 +13600,9 @@ def bl_look_studio(subject: str | list[str] = None, hdri: str = None, hdri_stren
                    hdri_rotation: float = None, neutral_hdri: bool = None, background: list[float] = None,
                    lights: bool = None, light_scale: float = None, floor: bool = None, camera: bool = None,
                    azimuth: float = None, elevation: float = None, lens: float = None,
-                   cast_check: bool | _CastCheck = None, remove: bool = None) -> dict:
+                   cast_check: bool | _CastCheck = None, remove: bool = None, preset: str = None) -> dict:
     "A neutral Blender review stage in one call: HDRI light with its colour taken out and hidden from the camera (a flat backdrop instead), key, fill and rim lights, a floor and a camera framed on the subject; remove takes it all out. See mif_help."
-    return _blender("look_studio", subject=subject, hdri=hdri, hdriStrength=hdri_strength, hdriRotation=hdri_rotation,
+    return _blender("look_studio", preset=preset, subject=subject, hdri=hdri, hdriStrength=hdri_strength, hdriRotation=hdri_rotation,
                     neutralHdri=neutral_hdri, background=background, lights=lights, lightScale=light_scale,
                     floor=floor, camera=camera, azimuth=azimuth, elevation=elevation, lens=lens, castCheck=cast_check,
                     remove=remove, _timeout=600.0)
@@ -12366,7 +13633,8 @@ def bl_bake_vertex_animation(object: str, folder: str, frame_range: list = None,
                              normals: bool = None, unreal_axes: bool = None, max_frames: int = None) -> dict:
     "Bake a deforming Blender mesh (cloth, a fixed-topology fluid, shape keys, nodes) over frames into vertex animation textures - offsets and normals, a row per frame, a column per vertex - and a rest mesh with VAT_UV; a changing vertex count is refused. Pair of Unreal's bake_vertex_animation. See mif_help."
     return _blender("bake_vertex_animation", object=object, folder=folder, frameRange=frame_range, name=name,
-                    format=format, normals=normals, unrealAxes=unreal_axes, maxFrames=max_frames, _timeout=600.0)
+                    format=format, normals=normals, unrealAxes=unreal_axes, maxFrames=max_frames, _timeout=600.0,
+                    _job_timeout=570.0)       # the add-on's own job wait, under the read: else 150 s (X-24)
 
 
 @mcp.tool()
@@ -12400,33 +13668,38 @@ def bl_bake_texture_set(object: str = None, types: list = None, folder: str = No
                         max_ray_distance: float = None, cage: str = None, green_channel: str = None,
                         pack_orm: bool = None, out_of_process: bool = None, job_id: str = None,
                         memory_limit_gb: float = None, baked_material: str = None,
-                        assign_baked: bool = None, compute_backend: str = None, wait: Any = None,
+                        assign_baked: bool = None, assign_link: str = None, compute_backend: str = None, wait: Any = None,
                         ao_against: str = None, include: list = None, pieces: list = None,
                         explode: float = None, match: dict = None, fix_normals: bool = None,
                         check_islands: bool = None, single_slot: bool = None, lit_against: str = None,
-                        coverage: str = None, smooth_target: bool = None) -> dict:
+                        coverage: str = None, smooth_target: bool = None, allow_overlap: bool = None,
+                        series: dict = None, objects: list[str] = None, quality: str = None,
+                        from_screen: dict = None) -> dict:
     "Bake a Blender mesh's maps in one job, out of process; job_id polls it. See mif_help."
     return _blender("bake_texture_set", object=object, types=types, folder=folder, pattern=pattern, width=width,
                     height=height, samples=samples, margin=margin, uvLayer=uv_layer, source=source,
                     extrusion=extrusion, maxRayDistance=max_ray_distance, cage=cage, greenChannel=green_channel,
                     packOrm=pack_orm, outOfProcess=out_of_process, jobId=job_id, memoryLimitGB=memory_limit_gb,
-                    bakedMaterial=baked_material, assignBaked=assign_baked, computeBackend=compute_backend,
+                    bakedMaterial=baked_material, assignBaked=assign_baked, assignLink=assign_link,
+                    computeBackend=compute_backend,
                     wait=wait, aoAgainst=ao_against, include=include, pieces=pieces,
                     explode=explode, match=match, fixNormals=fix_normals,
                     checkIslands=check_islands, singleSlot=single_slot, litAgainst=lit_against,
-                    coverage=coverage, smoothTarget=smooth_target, _timeout=600.0)
+                    coverage=coverage, smoothTarget=smooth_target, allowOverlap=allow_overlap, series=series,
+                    quality=quality, fromScreen=from_screen,
+                    objects=objects, _timeout=600.0)
 
 
 @mcp.tool()
 def bl_roblox_pbr_bake(object: str, folder: str, size: int = 1024, pattern: str = None, uv_layer: str = None,
                        unwrap: bool = None, angle_limit_deg: float = None, pack_margin: float = None, samples: int = None,
                        margin: int = None, studs_per_unit: float = None, material: str = None,
-                       emissive: bool = None) -> dict:
+                       emissive: bool = None, hidden_faces: dict[str, Any] = None, ao: bool | dict[str, Any] = None) -> dict:
     "Bake a Blender mesh its own Roblox PBR set in one call: fresh unwrap in 0-1, texels per stud, color, OpenGL normal, roughness, metalness and an emissive mask as JPG, and the mesh left with one material reading them. Call mif_help(\"bl_roblox_pbr_bake\") first."
     return _blender("roblox_pbr_bake", object=object, folder=folder, size=size, pattern=pattern, uvLayer=uv_layer,
                     unwrap=unwrap, angleLimitDeg=angle_limit_deg, packMargin=pack_margin, samples=samples,
                     margin=margin, studsPerUnit=studs_per_unit, material=material, emissive=emissive,
-                    _timeout=1800.0, _job_timeout=1770.0)
+                    hiddenFaces=hidden_faces, ao=ao, _timeout=1800.0, _job_timeout=1770.0)
 
 
 @mcp.tool()
@@ -12470,9 +13743,11 @@ def bl_ray_cast(origin: list = None, direction: list = None, target: list = None
 
 
 @mcp.tool()
-def bl_closest_point_on_mesh(object: str, point: list, distance: float = None, evaluated: bool = None) -> dict:
+def bl_closest_point_on_mesh(object: str, point: list = None, distance: float = None, evaluated: bool = None,
+                             points: list = None) -> dict:
     "The nearest point ON a Blender mesh to a point in space - the other half of bl_ray_cast, for when there is no obvious direction to cast in: snapping to a surface, measuring clearance, finding which face something sits over. World in, world out, with the same local-space conversion and the same inverse-transpose normal. Also returns signedOffset - positive means the query point is outside that face, negative behind it - which answers 'is this inside the mesh' without a second cast. Answers on the MODIFIER RESULT by default (what renders); evaluated:false answers on the object's own base mesh instead, and `against` says which was used, beside `modifiers`. An object that draws instances - Geometry Nodes instances, particles, instancing - answers with instancesNote: instances are not part of any evaluated mesh, so this does not see them (measured on 3.6-5.2)."
-    return _blender("closest_point_on_mesh", object=object, point=point, distance=distance, evaluated=evaluated)
+    return _blender("closest_point_on_mesh", object=object, point=point, points=points, distance=distance,
+                    evaluated=evaluated)
 
 
 @mcp.tool()
@@ -12544,6 +13819,7 @@ def bl_warp_to_reference(object: str, points: list, views: list = None, radius: 
                     _timeout=600.0)
 
 
+@_closed
 class _MaskLayerSettings(TypedDict, total=False):  # ops_io3.op_edit_mask settings
     invert: bool
     alpha: float
@@ -12695,12 +13971,14 @@ def bl_export_scene(file: str, objects: list = None, object: str = None,
                     _timeout=_bl_call_budget(timeout_seconds)[1])
 
 
+@_closed
 class _ClipRange(TypedDict, total=False):       # ops_handoff2.op_anim_clip_split clips
     name: Required[str]
     frameStart: Required[float]
     frameEnd: Required[float]
 
 
+@_closed
 class _BundleDatablock(TypedDict, total=False):  # ops_fileplus.op_asset_bundle datablocks
     kind: Required[Literal["OBJECT", "MATERIAL", "COLLECTION", "NODE_GROUP", "ACTION", "WORLD", "IMAGE", "MESH",
                            "BRUSH"]]
@@ -12832,7 +14110,8 @@ def bl_export_mesh(object_name: str = None, file: str = None, object_types: list
                    animations_only: bool = None, objects: list = None, global_scale: float = None,
                    apply_scale_options: str = None, path_mode: str = None, embed_textures: bool = None,
                    facing_body=None, split_shape_corners: bool = None, lod_groups: bool = None,
-                   profile: str = None, garment: bool | dict = None) -> dict:
+                   profile: str = None, garment: bool | dict = None, full: bool = None,
+                   color_attributes: list[str] = None, colors_type: str = None, delivery_zip: bool | str = None) -> dict:
     "Export Blender objects to FBX for reimport into Unreal - object_name, or objects for one file in which every mesh keeps the scene origin as its pivot. garment welds sewn panels, thickness at export. The two axis arguments are set for you: axis_up='Z', axis_forward='Y', which are NOT the operator defaults ('Y' / '-Z', the Maya convention). They change the file's declared axes, not its vertex data (measured on 5.0.1): the defaults write UpAxis Y and a -90 degree X rotation on the model node over the same vertices, the pins UpAxis Z and no rotation. An importer that applies the file's axis header places the two the same - Unreal's FBX import did - and one that ignores it is left with the defaults' mesh turned 90 degrees, the pins' upright."
     # THE FOUR OVERRIDES BELOW WERE UNREACHABLE, and they are the ones that decide what UNREAL
     # receives rather than what Blender thinks it exported. The addon has always mapped them onto
@@ -12857,7 +14136,7 @@ def bl_export_mesh(object_name: str = None, file: str = None, object_types: list
     # alsoInMifBridge (the free MifBlender only): an FBX for Unreal, Unity or Roblox is where MifBridge does the next step
     kind = {None: "unreal-export", "unreal": "unreal-export", "unity": "unity-export",
             "roblox": "roblox-export"}.get(profile.strip().lower() if isinstance(profile, str) else profile)
-    return _also_in_mifbridge(_blender("export_mesh", object=object_name, file=file, objectTypes=object_types,
+    res = _also_in_mifbridge(_blender("export_mesh", object=object_name, file=file, objectTypes=object_types,
                     overwrite=overwrite, localSpace=local_space,
                     addLeafBones=add_leaf_bones, armatureDeformOnly=armature_deform_only,
                     primaryBoneAxis=primary_bone_axis, secondaryBoneAxis=secondary_bone_axis,
@@ -12868,7 +14147,37 @@ def bl_export_mesh(object_name: str = None, file: str = None, object_types: list
                     bakeAnimForceKeying=bake_anim_force_keying, animationsOnly=animations_only, objects=objects,
                     globalScale=global_scale, applyScaleOptions=apply_scale_options, pathMode=path_mode,
                     embedTextures=embed_textures, facingBody=facing_body, splitShapeCorners=split_shape_corners,
-                    lodGroups=lod_groups, profile=profile, garment=garment), kind)
+                    lodGroups=lod_groups, profile=profile, garment=garment, colorAttributes=color_attributes,
+                    colorsType=colors_type, zip=delivery_zip), kind)
+    return res if full else _brief_exported(res)
+
+
+# AN EXPORT REPLY SAYS WHAT WAS WRITTEN, NOT EVERYTHING ABOUT IT (token cost, 2026-12-06): exported[] carried each
+# object's whole bl_object_info record - visibility flags, bounds in two units, the transform and its matrix - about a
+# thousand tokens an object, on every re-export of a five-mesh outfit. The default row is what an export is checked by;
+# full=True gives the records, and bl_object_info reads any one of them.
+_EXPORT_BRIEF_KEYS = ("name", "type", "verts", "tris", "materialSlots", "armatureModifier")
+
+
+def _brief_exported(res):
+    """An export_mesh reply with each exported[] row cut to _EXPORT_BRIEF_KEYS (a material slot to its material name);
+    returned as it was when there are no rows to cut."""
+    rows = res.get("exported") if isinstance(res, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return res
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            out.append(r)
+            continue
+        row = {k: r[k] for k in _EXPORT_BRIEF_KEYS if k in r}
+        slots = row.get("materialSlots")
+        if isinstance(slots, list):
+            row["materialSlots"] = [(x.get("material") if isinstance(x, dict) and "material" in x else x)
+                                    for x in slots]
+        out.append(row)
+    return dict(res, exported=out, exportedBrief="each row is name, type, verts, tris, materialSlots and "
+                                                 "armatureModifier; full=True gives each object's whole record")
 
 
 @mcp.tool()
@@ -12880,7 +14189,7 @@ def bl_create_scene(name: str, copy_from: str = None, type: str = None) -> dict:
 
 
 @mcp.tool()
-def bl_delete_scene(name: str) -> dict:
+def bl_delete_scene(name: str = None, preview_id: str = None) -> dict:
     "Remove a Blender scene by name - the counterpart bl_create_scene never had, so a scene made through the bridge lived for the rest of the session and was written into the .blend if the file was saved. REFUSED in three cases, each of which makes a file Blender cannot use: the scene does not exist (named separately so a typo does not read as a policy refusal), it is the LAST scene, or it is the ACTIVE one, which would leave bpy.context.scene dangling - switch away first with bl_set_current_scene. THE OBJECTS DO NOT GO WITH IT: removing a scene unlinks its master collection and its objects stay in bpy.data.objects with zero users, purged on the next save-and-reload rather than now - so `objectsUnlinked` is what was unlinked, NOT what was deleted."
     # ops_scene.py:op_delete_scene. The count has to be read from scene.objects BEFORE the remove:
     # that is a view onto a datablock the call is about to free, so taking it after answers nothing.
@@ -12890,6 +14199,8 @@ def bl_delete_scene(name: str) -> dict:
     # 4.4.0, 5.0.1 and 5.2.1 LTS: every one has a window under -b
     # and window.scene is assignable. The refusal stands on its own merits; the reason is now the
     # true one and it names the op that clears it.
+    if preview_id:          # the change cap's preview of a scene removal over the cap: preview_id alone runs it
+        return _blender("delete_scene", previewId=preview_id)
     return _blender("delete_scene", name=name)
 
 
@@ -12961,11 +14272,13 @@ def bl_clear_scene(object_type: str = None, purge_orphans: bool = None, dry_run:
 
 
 @mcp.tool()
-def bl_run_python(code: str = "", file: str = "", return_locals: bool = False, fresh: bool = False) -> dict:
-    "Run Python on Blender's main thread: code (bpy, bmesh and math imported) or a .py file; stdout, stderr and what the code assigns to `result` come back. Refused while the MifBlender add-on's preferences do not allow it. The escape hatch for everything MifBlender has no first-class op for - prefer a first-class op whenever one exists, because those have checked parameters and this does not. Names persist between calls until a .blend loads; fresh=True runs one call in a clean namespace, and namesFromEarlierCalls lists any earlier call's names the code read."
+def bl_run_python(code: str = "", file: str = "", return_locals: bool = False, fresh: bool = False,
+                  timeout_seconds: float = None) -> dict:
+    "Run Python on Blender's main thread: code (bpy, bmesh and math imported) or a .py file; stdout, stderr and what the code assigns to `result` come back. Refused while the MifBlender add-on's preferences do not allow it. The escape hatch for everything MifBlender has no first-class op for - prefer a first-class op whenever one exists, because those have checked parameters and this does not. Names persist between calls until a .blend loads; fresh=True runs one call in a clean namespace, and namesFromEarlierCalls lists any earlier call's names the code read. timeout_seconds (default 600, 0 = none) stops a runaway script: timedOut true."
     reply = _asset_tools_once(_python_hint("blender", _blender("run_python", code=code or None, file=file or None,
                                                                returnLocals=return_locals or None,
-                                                               fresh=fresh or None), code=code))
+                                                               fresh=fresh or None,
+                                                               timeoutSeconds=timeout_seconds), code=code))
     _py_record("blender", code, file, reply)
     return reply
 
@@ -13062,6 +14375,7 @@ _MODES = ("generative", "non-generative")
 # backend -> {"project", "mode", "where"} once read this session; None until then. mode is one of _MODES, "unset" (not
 # chosen yet), or "unknown" (the editor answered but could not say - an add-on older than project_mode).
 _PM = {"unreal": None, "blender": None}
+_PM_BASE = {"unreal": None}   # the editor (BASE) _PM["unreal"] was read from: another editor reads its own (mcp#10)
 _PM_TOUCHED = set()   # backends that answered a call while their mode was unread
 _PM_NOTED = set()     # (backend, project) pairs this session has already carried the note for
 _PM_PROBING = False
@@ -13217,6 +14531,12 @@ def _generative_refusal(op, params):
             if _is_gen_op(entry_op):
                 named, index = entry_op, i
                 break
+    if named is None and op == "batch" and params.get("previewId") and params.get("ops") is None:
+        # A COMMIT CARRIES THE previewId ALONE (1.5.6, found in an audit): the ops it runs were fixed at preview, so a
+        # capped batch holding a generative op previewed while the switch was on committed after it was turned off.
+        # The add-on's own preference still refused there; the server's switch and the Unreal project's did not.
+        named = next((o for o in _batch_preview_ops(params["previewId"]) if _is_gen_op(o)), None)
+        index = "previewId"
     if named is None:
         return None
     if _gen_block() not in ("server", "unreal"):
@@ -13227,8 +14547,27 @@ def _generative_refusal(op, params):
     reply = _gen_off_reply(named, by)
     if index is None:
         return dict(reply, endpoint=op)
+    if index == "previewId":
+        reply["error"] = ("previewId %s commits a batch that runs %s. %s NOTHING in the batch was run, and the preview "
+                          "is still usable once generative tools are on." % (params["previewId"], named, reply["error"]))
+        return dict(reply, endpoint="batch")
     reply["error"] = "ops[%d]: %s NOTHING in the batch was run." % (index, reply["error"])
     return dict(reply, endpoint="batch")
+
+
+def _batch_preview_ops(pid):
+    """The op names a batch previewId will run: remembered from the bl_batch reply that issued it, else - only while a
+    switch the add-on cannot see (the server's, the Unreal project's) holds generative ops off - read from the add-on's
+    list_previews. () when neither knows, as with an add-on older than 1.5.6, whose own preference still applies."""
+    known = _BL_BATCH_PREVIEW_OPS.get(pid)
+    if known is not None:
+        return known
+    if _gen_block() not in ("server", "unreal"):
+        return ()
+    listed = _blender("list_previews", previewId=pid)
+    row = listed.get("preview") if isinstance(listed, dict) else None
+    ops = row.get("ops") if isinstance(row, dict) else None
+    return tuple(o for o in ops if isinstance(o, str)) if isinstance(ops, list) else ()
 
 
 def _gen_models_used(op, params):
@@ -13334,8 +14673,9 @@ def _read_project_doc(path):
     except FileNotFoundError:
         return {}, None
     except (OSError, ValueError) as exc:
-        return {}, "%s could not be read (%s); recording a setting rewrites it" % (path, exc)
-    return (doc, None) if isinstance(doc, dict) else ({}, "%s holds no JSON object; recording a setting rewrites it" % path)
+        return {}, "%s could not be read (%s); fix it or move it aside before recording a setting" % (path, exc)
+    return (doc, None) if isinstance(doc, dict) else ({}, "%s holds no JSON object; fix it or move it aside before "
+                                                          "recording a setting" % path)
 
 
 def _read_mode_file(path):
@@ -13352,11 +14692,15 @@ def _read_mode_file(path):
 def _ue_project_mode(refresh=False):
     """The running editor's project's mode, read from <projectDir>/MifBridgeProject.json once a session (refresh reads it
     again). None when no editor answered."""
-    if _PM.get("unreal") is not None and not refresh:
+    # PER EDITOR, NOT PER SESSION (audit mcp#10, 2026-12-11): after mif_editor use switched to another editor, the first
+    # project's mode (its generative switch, changeCap and roadmap) was still the one read, so the gate judged the new
+    # project by the old project's file. The cache now holds only for the editor it was read from.
+    if _PM.get("unreal") is not None and not refresh and _PM_BASE["unreal"] == BASE:
         return _PM["unreal"]
     paths = _post("project_paths")
     if not isinstance(paths, dict) or paths.get("ok") is False:
         return None
+    _PM_BASE["unreal"] = BASE
     pdir = paths.get("projectDir")
     if not isinstance(pdir, str) or not os.path.isdir(pdir):
         # the editor answered, but its project folder is not on this machine (or it did not say): nothing to read
@@ -13385,7 +14729,14 @@ def _ue_set_mode(mode=None, change_cap=None, roadmap=None):
     state = _ue_project_mode(refresh=True)
     if not state or not state.get("where"):
         return {"ok": False, "error": (state or {}).get("error") or "no Unreal editor answered project_paths"}
-    doc = dict(_read_project_doc(state["where"])[0])
+    doc, unreadable = _read_project_doc(state["where"])
+    if unreadable:
+        # AN UNREADABLE FILE IS NOT REPLACED (audit mcp#14, 2026-12-11): one stray comma made the read {} and this write
+        # then replaced the whole file, losing the roadmap, the change cap and any key a newer MifBridge wrote.
+        return {"ok": False, "where": state["where"],
+                "error": "%s - NOTHING was written: the file holds settings this would lose. Fix the JSON (or move the "
+                         "file aside) and record the setting again." % unreadable}
+    doc = dict(doc)
     if mode is not None:
         doc["generativeMode"] = mode
     if change_cap is not None:
@@ -13507,11 +14858,22 @@ def _picture_files(value, path):
     return _picture_files(value.get(head), rest) if isinstance(value, dict) else []
 
 
+def _bare_blender_op(name, registry):
+    """Dispatch and picture conversion must agree on which tool an op name denotes."""
+    return (name and name not in registry and name not in _UNLOADED and not name.startswith("bl_")
+            and ("bl_" + name in registry or "bl_" + name in _UNLOADED))
+
+
 def _with_pictures(name, arguments, blocks):
     """blocks with a picture tool's image blocks added and its base64 out of the text. Anything unexpected is said in
     imageNote, beside the path that is already in the reply: a picture that cannot be shown must not fail a call that worked."""
     tool = arguments.get("tool") if name == "mif_call" else name
-    specs = _PICTURE_TOOLS.get(tool.strip()) if isinstance(tool, str) else None
+    if not isinstance(tool, str):
+        return blocks
+    tool = tool.strip()
+    if name == "mif_call" and _bare_blender_op(tool, _sdk.registry(mcp) or {}):
+        tool = "bl_" + tool
+    specs = _PICTURE_TOOLS.get(tool)
     mode = _IMAGE_MODE.get()
     first = next((b for b in blocks if getattr(b, "type", None) == "text"), None)
     if specs is None or mode == "data" or first is None or first.text[:1] != "{":
@@ -13536,6 +14898,7 @@ def _with_pictures(name, arguments, blocks):
     if here not in sys.path:
         sys.path.insert(0, here)
     image = importlib.import_module("mif_media.image")
+    image.JPEG_TO_PNG = image.JPEG_TO_PNG or image.make_jpeg_to_png(_ffmpeg_exe, _childproc.run)   # L13470: scale a big JPG
     gif = importlib.import_module("mif_media.gif")
     shown, sent, notes = [], [], []
     if isinstance(inline, str):
@@ -13544,7 +14907,17 @@ def _with_pictures(name, arguments, blocks):
                     "imageHeight", "previewNote", "downscaledFrom"):
             reply.pop(key, None)
         try:
-            shown.append((source, image.fit(base64.b64decode(inline), source, limits[0], limits[1])))
+            # Allow for base64 expansion, escaped metadata and the MCP envelope on 1 MiB clients.
+            room = 1024 * 1024 - 8192 - len(json.dumps(json.dumps(reply)))
+            budget = max(0, room // 4 * 3)
+            raw = base64.b64decode(inline)
+            requested = int(limits[1] or image.DEFAULT_MAX_BYTES)
+            if len(raw) > budget and requested > budget:
+                notes.append("Preview reduced to fit a 1 MiB reply. The render is unchanged.")
+            if budget >= 4096:
+                shown.append((source, image.fit(raw, source, limits[0], min(requested, budget))))
+            else:
+                notes.append("No room for a preview alongside the render metadata.")
         except (gif.Refusal, ValueError, OSError, zlib.error) as exc:
             notes.append(str(exc))
     for path in files[:_IMAGES_PER_CALL]:
@@ -14378,6 +15751,8 @@ def _load_file_backend(name, module, doc, preview=False):
         return "%s backend: not loaded (names taken: %s)" % (name, ", ".join(clash))
     _UNLOADED.update(mod.TOOLS)
     mod.BLENDER = _blender
+    if hasattr(mod, "UNREAL"):     # a backend that sends to Unreal (Godot's gd_send_scene) gets this server's transport
+        mod.UNREAL = _post
     packs[name] = dict(mod.PACK)
     return "%s backend: %d tools held back (%s)" % (name, len(mod.TOOLS), doc)
 
@@ -14402,8 +15777,9 @@ def _load_minecraft():
 
 
 def _load_godot():
-    """The Godot editor backend: the MifBridge editor plugin's loopback listener, a
-    preview in 1.5 (mif_godot.backend.PREVIEW) loaded only when MIF_PREVIEW_BACKENDS names godot."""
+    """The Godot editor backend: the MifBridge editor plugin's loopback listener. Live since
+    1.5.3 (backends.json status, mif_godot.backend.PREVIEW False), so it loads without MIF_PREVIEW_BACKENDS; its pack
+    stays held back like Unity's and Roblox's."""
     return _load_file_backend("godot", "mif_godot.tools", "mif_enable_pack('godot') loads them", preview=_status_preview("godot"))
 
 
@@ -14721,7 +16097,7 @@ def _register_template_prompts():
 
 @mcp.tool()
 def mif_list_packs() -> dict:
-    "List the tool packs, how many tools each has and whether it is loaded server-side. Load one with mif_enable_pack; if your client never shows the new tools, mif_call reaches any tool by name."
+    "List the tool packs, how many tools each has and whether it is loaded server-side. mif_call reaches any tool by name with no pack loaded; mif_enable_pack only adds one to your own tool list."
     packs = _packs()
     if packs.get("__error__"):
         return {"error": "packs.json unreadable: %s" % packs["__error__"], "path": _PACKS_PATH}
@@ -14783,8 +16159,14 @@ async def mif_enable_pack(pack: str) -> dict:
                 added.append(tool)
     # FROM THE LEAN DEFAULT, A BLENDER PACK BRINGS CORE'S NEUTRAL TOOLS TOO - what MIF_TOOL_PACKS naming it would have
     # loaded at startup, so enabling a pack mid-session and naming it at the start end in the same tool list.
+    # They count in total too (audit mcp#30, 2026-12-11): added counted them and total did not, so from the lean start
+    # every Blender pack answered alreadyLoaded -4.
     if _blender_only(resolved):
+        counted = {t for pid in resolved for t in packs[pid].get("tools") or []}
         for tool in (packs.get("core") or {}).get("neutral") or []:
+            if tool in _GEN_HIDDEN or tool in counted:
+                continue
+            total += 1
             fn = _UNLOADED.pop(tool, None)
             if fn is not None:
                 mcp.add_tool(fn)
@@ -14792,7 +16174,7 @@ async def mif_enable_pack(pack: str) -> dict:
     notified = False
     if added:
         try:
-            await mcp.get_context().session.send_tool_list_changed()
+            await _sdk.current_context(mcp).session.send_tool_list_changed()
             notified = True
         except Exception:  # noqa: BLE001
             notified = False
@@ -15167,6 +16549,12 @@ async def mif_call(tool: str, args: dict | None = None) -> Any:
         return {"ok": False, "error": "this FastMCP no longer exposes its tool registry, so mif_call cannot "
                                       "dispatch. Restart the client with the pack named in MIF_TOOL_PACKS."}
     registered_now = False
+    prefixed = None
+    if _bare_blender_op(name, registry):
+        # A BLENDER OP NAME IS ITS TOOL: mif_call('apply_transform') - the add-on op,
+        # the name bl_batch and bl_describe_op take - was refused 6 times in one run, with Unreal tools as the closest
+        # names. No tool has that bare name and bl_<name> is one, so the call is that tool's, and the reply says so.
+        prefixed, name = name, "bl_" + name
     if name not in registry and name in _GEN_HIDDEN and name in _GEN3D_NAMES:
         # A HIDDEN gen3d TOOL IS REFUSED NAMING ITS SWITCH (spec 1.5): MIF_GENERATIVE=off or a non-generative project, or an
         # empty MIF_GEN3D_PROVIDERS - the gen3d gate's own words - never "no MifBridge tool named". Nothing is sent.
@@ -15280,11 +16668,11 @@ async def mif_call(tool: str, args: dict | None = None) -> Any:
             refusal["argsRenamed"] = renamed
         return _first_call_note(refusal, name, registered_now)
     if controls:
-        ctx = mcp.get_context()
+        ctx = _sdk.current_context(mcp)
         result = await _rc_run(name, controls, lambda: manager.call_tool(name, args, context=ctx, convert_result=False),
                                ctx)
     else:
-        result = await manager.call_tool(name, args, context=mcp.get_context(), convert_result=False)
+        result = await manager.call_tool(name, args, context=_sdk.current_context(mcp), convert_result=False)
     if renamed and isinstance(result, dict):
         # MERGED, NOT REPLACED: an op reports the values it read under another spelling there too (transform_selection's
         # componentType VERT read as VERTEX), and a call that renamed a key as well must keep both lessons.
@@ -15294,6 +16682,8 @@ async def mif_call(tool: str, args: dict | None = None) -> Any:
                                                                            "as a one-item list")
     if deprecated and isinstance(result, dict):
         result = dict(result, deprecatedParams=deprecated, deprecatedNote=_deprecation_note(name, deprecated))
+    if prefixed and isinstance(result, dict):
+        result = dict(result, toolResolved={prefixed: name})
     return _first_call_note(result, name, registered_now)
 
 
@@ -15398,6 +16788,7 @@ def main():
     parser.add_argument("--debug", action="store_true", help="log request/response to stderr")
     args = parser.parse_args()
     DEBUG = args.debug or os.environ.get("MIF_BRIDGE_DEBUG", "").lower() in ("1", "true", "yes")
+    print(_start_line(), file=sys.stderr, flush=True)       # always: a bug report names the SDK it started on (L13546)
     _log(f"starting; ue={BASE} timeout={TIMEOUT}s token={'from MIF_BRIDGE_TOKEN' if TOKEN is not None else _CRED.bridge_tokens()[1]}")
     # Reported, never dialled: connecting to Blender at startup would block the
     # MCP handshake whenever Blender is closed. bl_* tools connect lazily.
@@ -15445,7 +16836,7 @@ def bl_collect_vdb_frames(destination: str, object: str = None, folder: str = No
 # characters (bl_mesh_quality), re-read by every later request. A cold Haiku worker building one prop read twelve of them:
 # 77,438 characters, half of everything its tools returned. The brief form is the call shape alone; the
 # full form stays the default, because every trimmed description promises "Full notes: mif_help('<name>')".
-def _brief_help(name: str):
+def _help_signature(name: str):
     import inspect as _inspect
     fn = globals().get(name) if callable(globals().get(name)) else None
     fn = fn or _UNLOADED.get(name) or _EXT_TOOL_FNS.get(name)
@@ -15462,10 +16853,18 @@ def _brief_help(name: str):
                else getattr(ann, "__name__", None) or str(ann).replace("typing.", ""))
         call[pname] = ann + ("" if prm.default is _inspect.Parameter.empty
                              else " = %s" % json.dumps(prm.default, default=str))
+    return call, [k for k, v in sig.parameters.items() if v.default is _inspect.Parameter.empty]
+
+
+def _brief_help(name: str):
+    shape = _help_signature(name)
+    if shape is None:
+        return None
+    call, required = shape
     full = _registered_description(name) or ""
     lead = _lead(name, full).split(" Full notes: mif_help(")[0]
     out = {"tool": name, "brief": True, "lead": lead[:600], "call": call,
-           "required": [k for k, v in sig.parameters.items() if v.default is _inspect.Parameter.empty],
+           "required": required,
            "fullHelp": "mif_help('%s') - %d more characters of traps and citations; a wrong parameter is refused "
                        "unsent with the accepted list, so call first and read this after a refusal" % (name, len(full))}
     return _with_pack_rules(name, out)
@@ -15486,6 +16885,11 @@ def mif_help(tool: str = "", brief: bool = False) -> dict:
                 "note": "pass one of these as `tool` for its full documentation, a template's name for its questions, "
                         "or a skill's name for its text."}
     name = tool.strip()
+    if "," in name:
+        names = list(dict.fromkeys(part.strip() for part in name.split(",") if part.strip()))
+        if not names:
+            return {"error": "Supply tool names separated by commas."}
+        return {"results": [mif_help(part, brief=brief) for part in names]}
     if brief:
         shape = _brief_help(name)
         if shape is not None:
@@ -15578,11 +16982,19 @@ def mif_help(tool: str = "", brief: bool = False) -> dict:
     skills = _skills()
     if key in skills:
         return {"skill": key, "description": skills[key]["description"], "text": skills[key]["text"]}
+    # Use mif_call's spelling and bare Blender op matching across everything help can answer.
+    topics = known.union(store, packs, _pack_aliases(), skills, _templates())
+    topics.update(t["prompt"] for tid, t in _templates().items() if tid != "__error__" and t.get("prompt"))
+    topics = {k for k in topics if not k.startswith("__")}
+    near = _closest_tools(key, topics)
+    # Keep partial-name lookups useful after the best matches.
+    near.extend(sorted(k for k in topics if key in k.lower() and k not in near)[:12 - len(near)])
     if key.startswith("mifbridge-") and not any(not k.startswith("ext_") for k in skills):
         return {"error": "%r looks like a skill, and this package has no skills/ folder - the skills ship in the "
-                         "repository zip, not the store package (looked in %s)." % (name, _SKILLS_DIR)}
+                         "repository zip, not the store package (looked in %s)." % (name, _SKILLS_DIR),
+                "didYouMean": near}
 
-    near = sorted(k for k in store if name.lower() in k.lower())[:12]
+
     return {"error": "no tool named %r. Either the name is wrong, or it is an ENDPOINT name rather "
                      "than an MCP tool name - describe_endpoint {name} answers for those." % name,
             "didYouMean": near}

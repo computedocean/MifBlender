@@ -26,7 +26,9 @@ BLENDER VERSIONS. A graph spec names node types by bl_idname, so a type this bui
 made, naming it. The zones name their release: simulation 3.6, repeat 4.0, for-each element 4.3, closures 5.0. A group's
 interface is tree.inputs / tree.outputs on 3.6 and tree.interface from 4.0 (_iface_new and _iface_spec take both).
 """
+import json
 import math
+import os
 
 import bpy
 
@@ -293,6 +295,7 @@ def _check_spec(spec, tail, what="spec"):
         if extra:
             raise MifOpError("%s node '%s' has unknown key(s) %s. %s" % (what, row["name"], extra, tail))
         names.append(row["name"])
+        _check_socket_rows(what, row, tail)
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:
         raise MifOpError("%s names node(s) %s more than once. %s" % (what, dup, tail))
@@ -421,6 +424,45 @@ def _set_curves(node, cm):
         node.mapping.use_clip = bool(cm["useClip"])
     if rows:
         N._curvemap_write(node, rows)
+
+
+def _check_socket_rows(what, row, tail):
+    """A node's inputs / outputs rows, refused before anything is built (spec L13925, found 2026-12-10): an input written
+    {"id": "Transmission Weight", "value": 1} built, then the read-back raised KeyError 'i' and the call answered failed
+    with the tree in the scene. An input is found by id or by index, so either is enough; an output is written by
+    index only, so it needs i."""
+    for side in ("inputs", "outputs"):
+        rows = row.get(side)
+        if rows is None:
+            continue
+        if not isinstance(rows, list):
+            raise MifOpError("%s node '%s' %s is a list of {i, id, value}, got %r. %s" % (what, row["name"], side, rows,
+                                                                                        tail))
+        for k, v in enumerate(rows):
+            i_ok = isinstance(v, dict) and isinstance(v.get("i"), int) and not isinstance(v.get("i"), bool)
+            id_ok = isinstance(v, dict) and isinstance(v.get("id"), str) and bool(v.get("id"))
+            bad = (not isinstance(v, dict) or "value" not in v or (side == "outputs" and not i_ok)
+                   or (side == "inputs" and not (i_ok or id_ok)) or (v.get("i") is not None and not i_ok))
+            if bad:
+                need = ("i (the output's index)" if side == "outputs"
+                        else "i (the socket's index) or id (its identifier)")
+                raise MifOpError("%s node '%s' %s[%d] is {%s, value}, got %r. %s"
+                                 % (what, row["name"], side, k, need, v, tail))
+
+
+def _socket_values(node_row, side, got_row):
+    """{socket index: value} of a spec row's inputs or outputs. A row given by id alone takes its index from the built
+    tree's row for the same node (by identifier); an id the built tree does not list (a linked socket, or one with no
+    value) is not compared, as an index it does not list is not."""
+    id_to_i = {v.get("id"): int(v["i"]) for v in (got_row or {}).get(side) or [] if v.get("i") is not None}
+    out = {}
+    for v in node_row.get(side) or []:
+        i = v.get("i")
+        if i is None:
+            i = id_to_i.get(v.get("id"))
+        if i is not None:
+            out[int(i)] = v.get("value")
+    return out
 
 
 def _find_in(node, coll, idx, ident):
@@ -601,8 +643,8 @@ def spec_differences(want, got):
             if _norm(val) != _norm((b.get("properties") or {}).get(key)):
                 diffs.append("%s.%s reads %r, spec %r" % (name, key, (b.get("properties") or {}).get(key), val))
         for side in ("inputs", "outputs"):
-            av = {int(v["i"]): v.get("value") for v in a.get(side) or []}
-            bv = {int(v["i"]): v.get("value") for v in b.get(side) or []}
+            av = _socket_values(a, side, b)
+            bv = _socket_values(b, side, b)
             for i, val in av.items():
                 if i in bv and _norm(val) != _norm(bv[i]):
                     diffs.append("%s %s %d reads %r, spec %r" % (name, side[:-1], i, bv[i], val))
@@ -645,7 +687,27 @@ def _panel_rows(spec):
 
 # ------------------------------------------------------------------------------------------------ build_node_graph
 
-BUILD_NODE_GRAPH_PARAMS = ("spec", "group", "tree", "replace")
+BUILD_NODE_GRAPH_PARAMS = ("spec", "specFile", "group", "tree", "replace")
+
+
+def _spec_from_file(params, tail):
+    """spec or specFile (a .json path), never both (1.5.6, spec L13809, found 2026-12-10): a 22 KB generated spec had to
+    pass inline through the caller's context on every rebuild. Read here, then checked as an inline spec is."""
+    path = params.get("specFile")
+    if path is None:
+        return params.get("spec")
+    if params.get("spec") is not None:
+        raise MifOpError("pass spec (inline) OR specFile (a .json path), not both. %s" % tail)
+    if not isinstance(path, str) or not path:
+        raise MifOpError("specFile is a .json file's path, got %r. %s" % (path, tail))
+    full = bpy.path.abspath(path)
+    if not os.path.isfile(full):
+        raise MifOpError("specFile '%s' is not a file (read as '%s'). %s" % (path, full, tail))
+    try:
+        with open(full, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise MifOpError("specFile '%s' is not readable JSON: %s. %s" % (path, str(exc)[:200], tail))
 
 
 def op_build_node_graph(params):
@@ -657,6 +719,8 @@ def op_build_node_graph(params):
                        type (bl_idname), location, width, label, parent, mute, hide, properties, nodeGroup,
                        pairedOutput, items {collection: [{name, type}]}, inputs [{i, id, value}], outputs [{i,
                        value}] (a Value or RGB node's own value), colorRamp, curveMapping}], links [[fromNode, outputIndex, toNode, inputIndex]], groups {name: spec}}
+      specFile (str)   instead of spec: a .json file holding it (a generator's output, so a big spec does not pass
+                       inline); refused beside spec, or when missing or not JSON
       group (str)      build into a NEW node group of this name (refused when one exists); or
       tree (str)       build into a tree the resolver reaches - a node group, scene:compositor, scene:world,
                        material:<name>, world:<name>, light:<name> - whose nodes are REPLACED (replace: true is
@@ -672,7 +736,7 @@ def op_build_node_graph(params):
     """
     reject_unknown(params, BUILD_NODE_GRAPH_PARAMS, "build_node_graph")
     tail = "NOTHING was changed."
-    spec = params.get("spec")
+    spec = _spec_from_file(params, tail)
     _check_spec(spec, tail)
     gname = take(params, "group", kind=str)
     tname = take(params, "tree", kind=str)

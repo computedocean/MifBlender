@@ -1318,7 +1318,102 @@ def op_object_array(params):
 
 
 OBJECT_SCATTER_PARAMS = ("objects", "target", "count", "seed", "minDistance", "alignToNormal", "rotationRandom",
-                         "scaleRange", "maxSlopeDeg", "linked", "collection", "maxAttempts", "limit")
+                         "scaleRange", "maxSlopeDeg", "linked", "collection", "maxAttempts", "limit", "forestFloor")
+
+
+_FLOOR_FIELDS = ("trees", "rocks", "timber", "clearings", "traffic", "wet", "families")
+_FLOOR_COLORS = {"grass": (.16, .22, .05), "litter": (.18, .08, .025),
+                 "moss": (.052, .12, .028), "plant": (.10, .17, .045)}
+
+
+def _floor_plan(raw, srcs, target):
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise MifOpError("forestFloor takes roles and optional fields. NOTHING was created.")
+    reject_unknown(raw, _FLOOR_FIELDS + ("roles", "groundAttribute"), "forestFloor")
+    roles = raw.get("roles")
+    if (not isinstance(roles, dict) or set(roles) != {s.name for s in srcs}
+            or any(not isinstance(r, str) or r not in _FLOOR_COLORS for r in roles.values())):
+        raise MifOpError("forestFloor.roles maps every source name to grass, moss, litter or plant. NOTHING was created.")
+    plan = {"roles": roles}
+    for field in _FLOOR_FIELDS:
+        entries = raw.get(field, [])
+        if not isinstance(entries, list):
+            raise MifOpError("forestFloor.%s takes a list of [x,y,radius] or object names." % field)
+        anchors = []
+        for entry in entries:
+            if isinstance(entry, str):
+                obj = get_object(entry)
+                x, y = obj.matrix_world.translation[:2]
+                radius = max(obj.dimensions[:2]) * .5
+            elif isinstance(entry, list) and len(entry) == 3:
+                x, y, radius = finite_floats(entry, field)
+            else:
+                raise MifOpError("forestFloor.%s takes [x,y,radius] or an object name." % field)
+            if radius <= 0:
+                raise MifOpError("forestFloor.%s needs a positive radius." % field)
+            anchors.append((x, y, radius))
+        plan[field] = anchors
+    attr = take(raw, "groundAttribute", default=None, kind=str)
+    if attr is not None:
+        require_editable(target.data)
+        if (not attr.strip() or len(attr.encode("utf-8")) > 63 or target.data.attributes.get(attr) is not None
+                or target.data.users != 1 or target.modifiers):
+            raise MifOpError("groundAttribute needs a fresh name on a single-user mesh without modifiers.")
+        plan["groundAttribute"] = attr
+    return plan
+
+
+def _floor_weights(plan, x, y, up):
+    """One world XY field for placement and the optional ground tint."""
+    def influence(key, scale=1.):
+        best = 0.
+        for cx, cy, radius in plan[key]:
+            t = max(0., 1 - math.hypot(x-cx, y-cy) / (scale * radius))
+            best = max(best, t*t*(3 - 2*t))
+        return best
+    canopy = influence("trees") * (1 - influence("clearings"))
+    trunk, log = influence("trees", .22), influence("timber")
+    rock, rim = influence("rocks"), influence("rocks", 1.8)
+    exposed = max(rock, 1 - max(0., up))
+    path = influence("traffic")
+    damp = min(1., .12 + .53*canopy + .32*log + .42*rim + .6*influence("wet"))
+    family = influence("families")
+    open_area = 1 - canopy
+    free = (1 - path) * (1 - trunk) * (1 - rock) * (1 - log) * max(0., up)
+    weights = {
+        "litter": free * (.04 + .8*canopy + .16*log),
+        "moss": free * damp * min(1., .13 + .48*canopy + .95*rim + .6*log),
+        "grass": free * (.06 + .94*open_area) * (1 - .7*exposed) * (1 - .6*damp),
+        "plant": free * (.04 + .96*family) * (.45 + .55*damp),
+    }
+    soil = (.105, .065, .035)
+    total = sum(weights.values())
+    tint = tuple((soil[k] + sum(w * _FLOOR_COLORS[r][k] for r, w in weights.items())) /
+                 (1 + total) * (1 - .32*damp) for k in range(3))
+    return weights, tint
+
+
+def _floor_attribute(target, plan):
+    mesh = target.data
+    mw = target.matrix_world
+    normal = mw.to_3x3().inverted_safe().transposed()
+    sign = -1 if mw.to_3x3().determinant() < 0 else 1
+    values = []
+    for vertex in mesh.vertices:
+        x, y, _ = mw @ vertex.co
+        up = sign * (normal @ vertex.normal).normalized().z
+        _, rgb = _floor_weights(plan, x, y, up)
+        values.extend((*rgb, 1.))
+    attr = mesh.color_attributes.new(name=plan["groundAttribute"], type="FLOAT_COLOR", domain="POINT")
+    try:
+        attr.data.foreach_set("color", values)
+        mesh.update()
+        return attr.name
+    except Exception:
+        mesh.color_attributes.remove(attr)
+        raise
 
 
 def op_object_scatter(params):
@@ -1378,6 +1473,7 @@ def op_object_scatter(params):
     linked = take_bool(params, "linked", default=True)
     limit = _limit(params, tail)
     colls = _target_collections(params, target, tail)
+    floor = _floor_plan(params.get("forestFloor"), srcs, target)
     dg = bpy.context.evaluated_depsgraph_get()
     ev = target.evaluated_get(dg)
     me = ev.to_mesh()
@@ -1407,17 +1503,32 @@ def op_object_scatter(params):
         acc += t[4]
         cum.append(acc)
     rng = random.Random(seed)
-    placed, tried, rejected = [], 0, 0
-    buckets = {}
-    while len(placed) < count and tried < attempts:
-        tried += 1
+    def draw_surface():
         k = min(bisect.bisect_left(cum, rng.random() * total), len(tris) - 1)
         a, b, c, n, _area = tris[k]
         u, v = rng.random(), rng.random()
         if u + v > 1.0:
             u, v = 1.0 - u, 1.0 - v
         p = a + (b - a) * u + (c - a) * v
+        return p, n
+
+    if floor and "plant" in floor["roles"].values() and not floor["families"]:
+        families = max(1, min(24, count // 10))
+        for _ in range(families):
+            parent, _ = draw_surface()
+            floor["families"].append((parent.x, parent.y, max(.25, math.sqrt(total / families) * .5)))
+    environmental = 0
+    placed, tried, rejected = [], 0, 0
+    buckets = {}
+    while len(placed) < count and tried < attempts:
+        tried += 1
+        p, n = draw_surface()
         src = srcs[rng.randrange(len(srcs))]
+        if floor:
+            weights, _ = _floor_weights(floor, p.x, p.y, n.z)
+            if rng.random() >= weights[floor["roles"][src.name]]:
+                environmental += 1
+                continue
         turn = rng.random() * spin
         scale = sr[0] + (sr[1] - sr[0]) * rng.random()
         if min_d > 0:
@@ -1451,7 +1562,19 @@ def op_object_scatter(params):
            "maxPlacementError": round(err, 9), "collections": [c.name for c in colls],
            "copies": [{"name": d.name, "source": s.name, "location": _r(p), "normal": _r(n)}
                       for d, s, p, n in made[:limit]], "copiesTruncated": len(made) > limit}
-    if len(made) < count:
+    if floor:
+        info = {"rejectedByEnvironment": environmental, "families": floor["families"],
+                "bySource": {src.name: sum(s == src for _, s, _, _ in made) for src in srcs}}
+        if floor.get("groundAttribute"):
+            try:
+                info["groundAttribute"] = _floor_attribute(target, floor)
+            except Exception as exc:
+                info["groundError"] = str(exc)
+        out["forestFloor"] = info
+        if len(made) < count:
+            out["shortNote"] = "%d of %d placed within %d attempts after habitat and spacing tests" % (
+                len(made), count, attempts)
+    elif len(made) < count:
         out["shortNote"] = ("%d of %d placed: minDistance %g left no room within %d attempts - lower it or raise "
                             "maxAttempts" % (len(made), count, min_d, attempts))
     return out
@@ -1521,6 +1644,26 @@ def op_set_cursor(params):
     if pivot is not None:
         sc.tool_settings.transform_pivot_point = pivot
     after = _cursor_state(sc)
+    # COMPARED, NOT ECHOED (1.5.6, audit A-15): the reply was the state read back, never held against what was asked,
+    # so a write Blender did not keep answered ok. The location and pivot must read back as asked; the rotation as the
+    # same orientation (an Euler has more than one spelling, so the matrices are compared).
+    off = []
+    if loc is not None and any(abs(a - b) > 1e-4 * max(1.0, abs(b)) for a, b in zip(sc.cursor.location, loc)):
+        off.append("location %s read back %s" % (_r(loc), after["location"]))
+    if rot is not None or obj_rot is not None:
+        want_m = Euler(euler, "XYZ").to_matrix()
+        got_m = sc.cursor.matrix.to_3x3()
+        if any(abs(want_m[i][j] - got_m[i][j]) > 1e-4 for i in range(3) for j in range(3)):
+            off.append("rotation %s read back %s" % (_r(euler), after["rotation"]))
+    if pivot is not None and after["pivotPoint"] != pivot:
+        off.append("pivotPoint %s read back %s" % (pivot, after["pivotPoint"]))
+    if off:
+        c = sc.cursor
+        c.location, c.rotation_mode = before["location"], before["rotationMode"]
+        c.matrix = Matrix.Translation(before["location"]) @ Euler(before["rotation"], "XYZ").to_matrix().to_4x4()
+        sc.tool_settings.transform_pivot_point = before["pivotPoint"]
+        raise MifOpError("the cursor did not take what was asked: %s. The cursor and pivot are put back as they "
+                         "were. %s" % ("; ".join(off), tail))
     return {"before": before, "after": after, "changed": before != after}
 
 

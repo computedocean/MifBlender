@@ -30,10 +30,13 @@ import re
 
 OFF_ENV = "MIF_BOOK"                       # MIF_BOOK=off (or 0, false, no) turns the lookup off
 OFF_VALUES = ("off", "0", "false", "no")
-DEFAULT_MAX_CHARS = 6000                   # about 1,500 tokens of excerpt
+# ONE SECTION BY DEFAULT (2026-12-11, audit T-01): book replies were 24-61% of all reply characters in a benchmark's
+# public-arm runs (26.6k of 43.5k in one), each re-read on every later request. Three sections in 6,000 characters
+# measured 6.3-7.8k a reply; the best section in 3,500 measures 2.2-4.8k, and `more` still names the next five.
+DEFAULT_MAX_CHARS = 3500                   # about 900 tokens of excerpt (6,000 until 2026-12-11)
 MIN_MAX_CHARS = 500
 MAX_MAX_CHARS = 40000
-DEFAULT_LIMIT = 3
+DEFAULT_LIMIT = 1                          # 3 until 2026-12-11
 MAX_LIMIT = 8
 HEADING_WEIGHT = 3
 CHAPTER_PRIOR = 1.0                        # score x (1 + this x the share of query words in the chapter title)
@@ -303,7 +306,7 @@ def search(book_dir, query, chapter=None, max_chars=None, limit=None):
     if max_chars is None:
         max_chars = DEFAULT_MAX_CHARS
     if isinstance(max_chars, bool) or not isinstance(max_chars, int) or not MIN_MAX_CHARS <= max_chars <= MAX_MAX_CHARS:
-        raise BookError("maxChars must be a whole number from %d to %d (default %d, about 1,500 tokens), got %r"
+        raise BookError("maxChars must be a whole number from %d to %d (default %d, about 900 tokens), got %r"
                         % (MIN_MAX_CHARS, MAX_MAX_CHARS, DEFAULT_MAX_CHARS, max_chars))
     if limit is None:
         limit = DEFAULT_LIMIT

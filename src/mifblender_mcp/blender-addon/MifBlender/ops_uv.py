@@ -430,6 +430,45 @@ def _px_per_cm(density):
     return round(density / 100.0, 4) if density is not None else None
 
 
+def _islands_read_back(obj, name, before, buf_before, buf_after, w, h):
+    """The reply's per-island rows and island count after a write, MATCHED BY FACE, never by island index.
+
+    FOUND 2026-12-10 (spec L13995): collapsing 89 rim islands onto one pivot merged them, so the islands re-measured
+    after the write were numbered afresh and the old index 128 was gone - KeyError from the read-back, and the call
+    answered failed for a layer it HAD written. Each changed island is now measured over its own faces in the written
+    buffer (its world area does not change), and the islands it ended up in are found by face. A read-back that still
+    fails is a note on an ok reply: the write landed, and a failure would tell the caller it had not."""
+    me = obj.data
+    out = {}
+    try:
+        after = {}
+        for i, b in before.items():
+            uva = sum(_poly_uv_area(buf_after, me, f) for f in b["faces"])
+            after[i] = {"island": i, "faces": b["faces"], "uva": uva, "a3": b["a3"],
+                        "density": _density(uva, b["a3"], w, h)}
+        out["islands"] = _island_rows_out(before, after, buf_before, buf_after, me)
+        rows_now, n_now = _measure(obj, name, None, w, h)
+        out["islandCountAfter"] = n_now
+        face_now = {f: r["island"] for r in rows_now for f in r["faces"]}
+        joined = {}
+        for i, b in before.items():
+            joined.setdefault(face_now.get(b["faces"][0]) if b["faces"] else None, []).append(i)
+        merged = [{"islandAfter": k, "from": v} for k, v in sorted(joined.items(), key=lambda kv: str(kv[0]))
+                  if k is not None and len(v) > 1]
+        for row in out["islands"]:
+            faces = before[row["island"]]["faces"]
+            row["islandAfter"] = face_now.get(faces[0]) if faces else None
+        if merged:
+            out["mergedIslands"] = merged
+            out["mergeNote"] = ("%d of the changed islands now share UV corners with another and were measured as %d "
+                                "island(s) after the write; each row above is still its own faces before and after"
+                                % (sum(len(m["from"]) for m in merged), len(merged)))
+    except Exception as exc:                                    # noqa: BLE001 - the write landed: say so, never fail it
+        out["readBackError"] = "%s: %s" % (type(exc).__name__, str(exc)[:300])
+        out["readBackNote"] = "the UV layer WAS written; only the read-back of the islands after it failed"
+    return out
+
+
 def _island_rows_out(before, after, buf_before, buf_after, me):
     out = []
     for i in sorted(before):
@@ -458,7 +497,8 @@ def _uv_pair_or_number(raw, key, what):
 
 
 _TRANSFORM_KEYS = ("object", "name", "uvLayer", "layer", "islands", "faces", "where", "translate", "rotate", "scale",
-                   "pivot", "matchTexelDensity", "textureSize", "alignRotation", "randomize", "arrange")
+                   "pivot", "matchTexelDensity", "textureSize", "alignRotation", "randomize", "arrange", "all",
+                   "summary")
 # where's own keys: the two face rules delete_mesh_elements runs, the share of an island's faces that must match, and
 # everything else handed to select_faces as its criteria (it refuses a key it does not know, by name).
 _WHERE_RULES = ("occludedBy", "insideOf")
@@ -620,11 +660,19 @@ def op_uv_transform_islands(params):
       randomize {seed, translate [du, dv] (largest offset), rotate (largest turn, degrees), scale (largest change, e.g.
                              0.1 = +-10%)} - a different value per island from the seed (Blender's Randomize
                              Transform), which breaks the repeat of a tiling material over a kit's identical pieces
+      all (true)             every island, moved as ONE piece: pivot CENTER is the whole layout's box centre (MEDIAN
+                             its mean corner, [u, v] that point) - scale [-1, 1] with pivot [0.5, 0.5] is the u -> 1-u
+                             mirror of the layer. Excludes islands, faces, where and arrange; the reply's all says
+                             the count and the pivot used
+      summary (true)         counts and bounds only: summary {islandsChanged, faces, uvAreaBefore, uvAreaAfter,
+                             boxBefore, boxAfter, densityScale [min, max]} in place of the per-island rows
       arrange {columns (default the square root, rounded up), margin (default 0.01)} - after everything else, the
                              islands laid out in a grid over the 0-1 tile in island order, one uniform scale for all of
                              them so their relative density holds (Blender 5.0's Arrange Islands, on every build)
     Applied in that order: the density scale, scale, rotate (with alignRotation and randomize), translate, arrange. Reply: per island its UV area, texel density
-    (px/cm on textureSize) and box [umin, vmin, umax, vmax] before and after.
+    (px/cm on textureSize) and box [umin, vmin, umax, vmax] before and after, measured over the island's own faces, and
+    islandAfter (the island those faces are in after the write); islandCountAfter, and mergedIslands + mergeNote when a
+    move joined islands. A read-back that fails after the write answers readBackError + readBackNote on an ok reply.
     """
     what = "changed"
     reject_unknown(params, _TRANSFORM_KEYS, "uv_transform_islands")
@@ -689,9 +737,23 @@ def op_uv_transform_islands(params):
         raise MifOpError("nothing to do: pass translate, rotate, scale, matchTexelDensity, alignRotation, randomize or "
                          "arrange. NOTHING was changed.")
 
+    # THE WHOLE LAYER AND A SHORT REPLY (1.5.6, spec L13089, found 2026-12-06): a u -> 1-u flip of a whole layer (to
+    # mirror a part with right-handed tangents) had no typed route, and 277 islands echoed ~30k characters.
+    whole = take_bool(params, "all", default=False)
+    summary = take_bool(params, "summary", default=False)
+    if whole:
+        given = [k for k in ("islands", "faces", "where") if params.get(k) is not None]
+        if given:
+            raise MifOpError("all takes every island; %s chooses some - pass one or the other. NOTHING was changed."
+                             % " and ".join(given))
+        if params.get("arrange") is not None:
+            raise MifOpError("all moves the layer as one piece; arrange lays islands out one by one - pass one or the "
+                             "other. NOTHING was changed.")
     all_rows, n_islands = _measure(obj, name, None, w, h)
     where_out = None
-    if params.get("where") is not None:
+    if whole:
+        chosen = list(range(n_islands))
+    elif params.get("where") is not None:
         chosen, where_out = _islands_where(params, obj, all_rows, what)
     else:
         chosen = _chosen_islands(params, obj, all_rows, n_islands, what)
@@ -738,6 +800,17 @@ def op_uv_transform_islands(params):
         bpy.ops.object.mode_set(mode="OBJECT")     # an edit-mode bmesh would overwrite the write on the way out
     buf = _read_uvs(me, name)
     new = array.array("f", buf)
+    layer_pivot = None
+    if whole and isinstance(pivot, str):
+        # ONE PIVOT FOR THE LAYER: CENTER is the whole layout's box centre and MEDIAN its mean corner, so scale [-1, 1]
+        # mirrors the layer in place rather than each island about its own centre
+        every = _island_loops(me, [f for i in chosen for f in by_index[i]["faces"]])
+        if every:
+            if pivot == "CENTER":
+                u0, v0, u1, v1 = _island_box(buf, every)
+                layer_pivot = (0.5 * (u0 + u1), 0.5 * (v0 + v1))
+            else:
+                layer_pivot = _island_median(buf, every)
     extra = {}
     for i in chosen:
         loops = _island_loops(me, by_index[i]["faces"])
@@ -758,7 +831,9 @@ def op_uv_transform_islands(params):
         cos_r = sin_r = None
         if rotate is not None or turn:
             cos_r, sin_r = math.cos(math.radians(total)), math.sin(math.radians(total))
-        if pivot == "CENTER":
+        if layer_pivot is not None:
+            pu, pv = layer_pivot
+        elif pivot == "CENTER":
             u0, v0, u1, v1 = _island_box(buf, loops)
             pu, pv = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
         elif pivot == "MEDIAN":
@@ -796,13 +871,12 @@ def op_uv_transform_islands(params):
                 new[2 * li + 1] = (new[2 * li + 1] - pv) * s + cv
         arranged = {"columns": cols, "rows": rows_n, "margin": margin, "scale": round(s, 6)}
     _write_uvs(me, name, new)
-    after_rows = {r["island"]: r for r in _measure(obj, name, set(chosen), w, h)[0]}
     out = {"object": obj.name, "layer": name, "textureSize": [int(w), int(h)],
            "pivot": pivot if isinstance(pivot, str) else list(pivot),
            "applied": {"translate": list(translate) if translate else None, "rotate": rotate,
                        "scale": list(scale) if scale else None, "matchTexelDensity": match_out},
-           "islandCount": n_islands,
-           "islands": _island_rows_out({i: by_index[i] for i in chosen}, after_rows, buf, new, me)}
+           "islandCount": n_islands}
+    out.update(_islands_read_back(obj, name, {i: by_index[i] for i in chosen}, buf, new, w, h))
     if factors:
         out["densityScale"] = {str(i): round(k, 6) for i, k in factors.items()}
     if align or rnd_spec is not None:
@@ -812,8 +886,31 @@ def op_uv_transform_islands(params):
         out["arranged"] = arranged
     if where_out is not None:
         out["where"] = where_out
+    if whole:
+        out["all"] = {"islands": len(chosen), "pivot": [round(v, 6) for v in layer_pivot] if layer_pivot
+                      else out["pivot"]}
+    if summary:
+        _summarize_islands(out)
     out.update(shared_data_note(obj))
     return out
+
+
+def _summarize_islands(out):
+    """summary: counts and bounds in place of the per-island rows (and the per-island maps)."""
+    rows = out.pop("islands", None) or []
+    out.pop("perIsland", None)
+    dens = out.pop("densityScale", None)
+
+    def union(key):
+        boxes = [r[key] for r in rows if r.get(key)]
+        if not boxes:
+            return None
+        return [min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)]
+    out["summary"] = {"islandsChanged": len(rows), "faces": sum(r["faces"] for r in rows),
+                      "uvAreaBefore": round(sum(r["uvAreaBefore"] for r in rows), 6),
+                      "uvAreaAfter": round(sum(r["uvAreaAfter"] for r in rows), 6),
+                      "boxBefore": union("boxBefore"), "boxAfter": union("boxAfter"),
+                      "densityScale": ([round(min(dens.values()), 6), round(max(dens.values()), 6)] if dens else None)}
 
 
 _STITCH_KEYS = ("object", "name", "uvLayer", "layer", "mode", "islands", "faces", "threshold")
@@ -1107,8 +1204,8 @@ def op_uv_straighten_islands(params):
         if me.uv_layers.get(prev_layer) is not None:
             me.uv_layers.active = me.uv_layers[prev_layer]
         selection_restore(snap)
-    after_rows = {r["island"]: r for r in _measure(obj, name, set(chosen), w, h)[0]}
-    rows = _island_rows_out({i: by_index[i] for i in chosen}, after_rows, buf, new, me)
+    back = _islands_read_back(obj, name, {i: by_index[i] for i in chosen}, buf, new, w, h)
+    rows = back.pop("islands", [])
     for row in rows:
         faces = by_index[row["island"]]["faces"]
         row["startFace"] = starts[row["island"]]
@@ -1118,6 +1215,7 @@ def op_uv_straighten_islands(params):
         row["edgeSpreadAfter"] = _edge_spread(new, me, faces)
     out = {"object": obj.name, "layer": name, "mode": mode, "textureSize": [int(w), int(h)],
            "islandCount": n_islands, "islands": rows}
+    out.update(back)
     crooked = [r["island"] for r in rows if r["rightAngleErrorAfter"] > 1.0]
     if crooked:
         out["straightenNote"] = ("island(s) %s still have a corner more than 1 degree off square - Follow Active Quads "

@@ -1176,6 +1176,8 @@ def rbx_anim_upload(target: Any, display_name: str, confirm: bool = False, rig: 
         return dict(w, step="rbxmx")
     up = T.rbx_asset_upload(w["file"], display_name, confirm=True, asset_type="Animation")
     out = {"file": w["file"], "upload": {k: up.get(k) for k in ("ok", "assetId", "moderationState", "error", "refusedRule")}}
+    if up.get("logWriteFailed"):
+        out["logWriteFailed"] = True
     if not up.get("ok"):
         return dict(out, ok=False, ran=up.get("ran"), error="the upload failed: %s" % up.get("error"))
     if rig is None:
@@ -1932,6 +1934,8 @@ def rbx_audio_upload(file: str, display_name: str, confirm: bool = False, wait_s
     # uploaded true with its id, so a caller re-checks it instead of uploading it again.
     aid = up.get("assetId")
     out = {"uploaded": True, "assetId": aid, "moderationState": up.get("moderationState"), "fileSeconds": secs}
+    if up.get("logWriteFailed"):
+        out["logWriteFailed"] = True
     recheck = ("the audio asset %s exists (uploaded, permanent): do NOT upload it again. Re-check it later with "
                "rbx_sound(props={\"SoundId\": \"rbxassetid://%s\"}) then rbx_audio_inspect on that Sound (a new asset is "
                "often still in moderation)" % (aid, aid))

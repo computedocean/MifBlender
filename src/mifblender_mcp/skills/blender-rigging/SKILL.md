@@ -31,9 +31,9 @@ Before you use a pack's tools for the first time, read that pack's traps in `TRA
 
 ## Tools
 
-Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. `mif_call('mif_enable_pack', {'pack': '<pack>'})` puts a whole pack in every later request; only do that for a pack you will use many times.
+Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. No pack needs enabling first: `mif_enable_pack` only adds a pack's tools to your own list, which rewrites the cached prompt on the next request.
 
-### Blender: Control Rigs (`blender_rigging`, 40 tools)
+### Blender: Control Rigs (`blender_rigging`, 42 tools)
 
 - `bl_add_control_rig`: Add FK and IK control bones over an existing Blender deform skeleton, its names ...
 - `bl_add_hook`: Hook a Blender mesh's, curve's or lattice's points to an object, a bone or a ...
@@ -65,6 +65,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_rig_weight_repair`: Fill the vertices of a Blender skin that no deform bone holds
 - `bl_rig_weight_report`: Read a Blender skin's weights against its armature
 - `bl_rigify_snap`: Snap a generated Rigify rig's limb IK_TO_FK or FK_TO_IK with its own UI ...
+- `bl_roblox_fit_cage`: Move a Roblox layered-clothing outer cage out over a garment in Blender ...
 - `bl_set_armature_properties`: Set a Blender armature's display and pose options
 - `bl_set_bone_collections`: List, create, rename, remove, move, assign, unassign, show, solo and nest a ...
 - `bl_set_bone_properties`: Write existing Blender bones' properties
@@ -72,6 +73,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_set_rigify_type`: Write Rigify rig types and their parameters on metarig bones
 - `bl_shape_key_delta_report`: Read each Blender shape key's offsets
 - `bl_shape_key_split_sides`: Split a Blender shape key into one key per side of a mirror plane, eased across ...
+- `bl_top_coverage`: Where a worn Blender garment leaves a body's top open, as seen from above
 - `bl_transfer_shape_keys`: Carry shape keys from a Blender mesh onto one of DIFFERENT topology through ...
 - `bl_weights_smooth`: Smooth a Blender skin's vertex groups in place along its edges
 - `bl_wrap_to_target`: Fit a Blender mesh onto a target surface keeping its topology

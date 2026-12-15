@@ -475,13 +475,24 @@ def _d_set_xform(T, a):
     return {"path": path, "readback": st, "filledFromCurrent": filled or None, "mismatch": compare_xform(x, st["xform"])}
 
 
+def missing_target(error, args):
+    """Only an explicit failed lookup of this target proves absence. Tool names may prefix the error."""
+    for kind in ("actor", "entity"):
+        path = refpath(args.get(kind))
+        if path:
+            for prefix in ("no %s " % kind, "no %s at " % kind, "no object at "):
+                message = prefix + path
+                if str(error) == message or str(error).endswith(": " + message):
+                    return True
+    return False
+
+
 def _gone(T, full, args):
-    """True when the read of something just removed raises (it is not there), False when it answers."""
     try:
         T.read(full, args)
         return False
     except StepError as e:
-        if e.kind != "error":
+        if e.kind != "error" or not missing_target(e, args):
             raise
         return True
 
@@ -492,7 +503,8 @@ def _d_delete_actor(T, a):
     said = T.call(LEVEL + ".RemoveFromScene", {"actor": ref(path)}, destroy=True)
     gone = _gone(T, ACTOR + ".GetLabel", {"actor": ref(path)})
     return {"path": path, "label": label, "removedSaid": said, "inLevelAfter": not gone,
-            "mismatch": [] if gone else ["actor still answers after RemoveFromScene"]}
+            "mismatch": (["RemoveFromScene did not report success"] if said is not True else [])
+                        + ([] if gone else ["actor still answers after RemoveFromScene"])}
 
 
 def place_device(T, label, asset, x):
@@ -744,6 +756,8 @@ def _d_call(T, a):
             s_before = {"readError": str(e)[:200]}
     value = T.call(name, args, destroy=bool(row.get("destructive")))
     out = {"tool": name, "mode": row["mode"], "value": value, "filledFromCurrent": filled or None, "mismatch": []}
+    if name == ASSET + ".ValidateAssets":
+        out["mismatch"] = CAT.validation_gaps(args, value)
     if row["mode"] != "write":
         return out
     if state and s_args is None:
@@ -1061,8 +1075,8 @@ def _remove_placed(T, placed):
                 pass
             continue
         try:
-            T.call(LEVEL + ".RemoveFromScene", {"actor": ref(p)}, destroy=True)
-            if _gone(T, ACTOR + ".GetLabel", {"actor": ref(p)}):
+            said = T.call(LEVEL + ".RemoveFromScene", {"actor": ref(p)}, destroy=True)
+            if said is True and _gone(T, ACTOR + ".GetLabel", {"actor": ref(p)}):
                 removed.append(p)
         except StepError:
             pass

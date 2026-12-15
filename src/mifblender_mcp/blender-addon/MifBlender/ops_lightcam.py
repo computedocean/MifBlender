@@ -28,8 +28,8 @@ import time
 import bpy
 import mathutils
 
-from .ops_common import (remove_objects, data_name_report, INFLUENCE_BOOL, INFLUENCE_INT, INFLUENCE_MAP, MifOpError, PANO_FIELDS, basis_space,
-                         camera_readback, check_axis_dict, exclude_rows, finite_floats,
+from .ops_common import (remove_objects, data_name_report, eevee_light_reach, eevee_reach_note, INFLUENCE_BOOL, INFLUENCE_INT, INFLUENCE_MAP, MifOpError, PANO_FIELDS, basis_space,
+                         camera_readback, check_axis_dict, exclude_rows, finite_floats, finite_int,
                          get_object, light_readback, limit_rows, object_info, pano_holder,
                          refuse_unsupported_shadow, reject_unknown, rnd, rotation_euler_values, rotation_mode_note,
                          selection_restore, selection_snapshot, shadow_attr, take, take_bool, take_float, take_int,
@@ -45,6 +45,8 @@ _LIGHT_KEYS = {
     "temperature", "useTemperature",
     # 5.0+ (2026-12-02): exposure multiplies the power by 2 ** exposure, normalize off stops dividing by the emitter's area.
     "exposure", "normalize",
+    # 1.5.6 (L12838): EEVEE's influence radius, set where the light is made - on and the distance, in one key.
+    "customDistance",
 }
 # collection is the CREATE call's alone: where a new light is linked. set_light changes one that exists and never
 # moves it, so _SET_LIGHT_KEYS builds on _LIGHT_KEYS without it (see _SET_IN_COLLECTION_NOTE).
@@ -141,6 +143,7 @@ _MISPLACED_LIGHT_KEYS = (
     (("size", "sizeY", "shape"), ("AREA",), "size/sizeY/shape"),
     (("angle",), ("SUN",), "angle"),
     (("radius",), ("POINT", "SPOT"), "radius (the soft-shadow size)"),
+    (("customDistance",), ("POINT", "SPOT", "AREA"), "customDistance (EEVEE's cutoff - a sun is never culled)"),
 )
 
 
@@ -287,6 +290,15 @@ def _plan_light_props(params):
         # naming the element that is wrong.
         colour = tuple(finite_floats(colour[:3], "color"))
     shape = take(params, "shape", default=None, kind=str)
+    # THE SHAPE IS CHECKED AGAINST BLENDER'S OWN LIST HERE, before create_light makes the light (1.5.6 audit, FOUND
+    # 2026-12-11): an unknown shape used to reach `data.shape = ...` after bpy.data.lights.new, so the TypeError left
+    # the new light in the scene. Read off the RNA, so it matches each version's enum.
+    if shape:
+        area = getattr(getattr(bpy, "types", None), "AreaLight", None)
+        shapes = _enum_ids(area, "shape") if area is not None else {"SQUARE", "RECTANGLE", "DISK", "ELLIPSE"}
+        if str(shape).upper() not in shapes:
+            raise MifOpError("shape %r is not an area light shape on this Blender. Valid: %s. NOTHING was changed."
+                             % (shape, ", ".join(sorted(shapes))))
     return {
         "energy": take_float(params, "energy", "power", default=None),
         "color": colour,
@@ -302,8 +314,22 @@ def _plan_light_props(params):
         "shadow": take_bool(params, "shadow", default=True) if "shadow" in params else None,
         "diffuseFactor": take_float(params, "diffuseFactor", default=None),
         "specularFactor": take_float(params, "specularFactor", default=None),
+        "customDistance": _plan_custom_distance(params),
         **_plan_light_exposure(params),
     }
+
+
+def _plan_custom_distance(params):
+    """customDistance (metres, above 0): use_custom_distance on and cutoff_distance that far (L12838, FOUND
+    2026-12-05: a 49 m AREA strip lost its ends to EEVEE's power-derived cutoff and only run_python could set it)."""
+    if params.get("customDistance") is None:
+        return None
+    v = take_float(params, "customDistance")
+    if not (math.isfinite(v) and v > 0.0):
+        raise MifOpError("customDistance is the distance in metres past which EEVEE stops evaluating the light, above "
+                         "0, got %r. Turn the custom distance off with set_light_influence useCustomDistance false. "
+                         "NOTHING was changed." % (params.get("customDistance"),))
+    return v
 
 
 def _plan_light_exposure(params):
@@ -404,6 +430,13 @@ def _apply_light_props(data, plan, params, checked):
         data.size_y = plan["sizeY"]
     if plan["shape"]:
         data.shape = plan["shape"]
+    # SIZEY WITHOUT SHAPE (1.5.6, FOUND 2026-12-06): Blender reads size_y only for RECTANGLE and ELLIPSE, so 26 fixture
+    # lights sent size 2.94, sizeY 0.12 and no shape came out SQUARE 2.94 x 2.94 under ok:true. A sizeY on a SQUARE or
+    # DISK light asks for the shape that reads it: RECTANGLE or ELLIPSE, keeping the corner family. Named in the reply.
+    shape_from_size_y = None
+    if plan["sizeY"] is not None and not plan["shape"] and data.shape in _SHAPE_FOR_SIZE_Y:
+        shape_from_size_y = {"from": data.shape, "to": _SHAPE_FOR_SIZE_Y[data.shape]}
+        data.shape = shape_from_size_y["to"]
     if plan["angle"] is not None:
         data.angle = plan["angle"]
     if plan["hasRadius"]:
@@ -420,6 +453,21 @@ def _apply_light_props(data, plan, params, checked):
         data.exposure = plan["exposure"]
     if plan["normalize"] is not None:
         data.normalize = plan["normalize"]
+    if plan["customDistance"] is not None:
+        data.use_custom_distance = True
+        data.cutoff_distance = plan["customDistance"]
+    return shape_from_size_y
+
+
+# The shapes that ignore size_y, and the one of the same family that reads it (L13213).
+_SHAPE_FOR_SIZE_Y = {"SQUARE": "RECTANGLE", "DISK": "ELLIPSE"}
+
+
+def _shape_from_size_y_note(changed):
+    if not changed:
+        return None
+    return ("sizeY was sent with no shape and Blender ignores size_y on a %s light, so the shape was set to %s (the one "
+            "of that family that reads it). Pass shape to choose another." % (changed["from"], changed["to"]))
 
 
 _PROBE_KEYS = {"name", "type", "location", "rotation", "influenceDistance", "influenceType",
@@ -466,7 +514,7 @@ def op_create_light_probe(params):
     reports BOTH what was asked for and what Blender called it - on 3.6 those differ, because CUBE
     goes in and CUBEMAP comes back.
 
-    WHAT IS DELIBERATELY NOT HERE. `intensity` and `grid_resolution_*` exist only on 3.6, and
+    WHAT IS DELIBERATELY NOT HERE. `intensity` exists only on 3.6 (the volume grid is set_light_probe gridResolution), and
     `data_display_size` only on 4.2+. Exposing a parameter that works on one build and refuses on
     another is worse than not having it, and the five settings below are present on 3.6.23, 4.2.17
     LTS, 4.4.0 and 5.0.1 alike - measured, not assumed.
@@ -490,8 +538,9 @@ def op_create_light_probe(params):
         "intensity": "exists only on Blender 3.6 and is deliberately not exposed. A parameter that "
                      "works on one supported build and refuses on another is worse than not having "
                      "it - the five settings this op does take are on 3.6, 4.2, 4.4 and 5.0 alike.",
-        "gridResolution": "see 'intensity' - the grid_resolution_* fields are 3.6-only.",
-        "resolution": "see 'intensity'.",
+        "gridResolution": "set it on the made probe with set_light_probe gridResolution [x, y, z], one spelling on "
+                          "every build (resolution_x/y/z from 4.2, grid_resolution_x/y/z on 3.6).",
+        "resolution": "see 'gridResolution'.",
         "dataDisplaySize": "the opposite version problem - 4.2 and later only, so it is left out "
                            "for the same reason.",
         "energy": "a probe EMITS nothing. It captures its surroundings so EEVEE can show them in "
@@ -646,11 +695,15 @@ def op_create_light(params):
       energy (float)         watts for POINT/SPOT/AREA, irradiance for SUN
       color [r,g,b]
       radius (float)         soft-shadow size for POINT/SPOT
-      size / sizeY / shape   AREA only
+      size / sizeY / shape   AREA only; sizeY with no shape on a SQUARE (DISK) light makes it RECTANGLE (ELLIPSE),
+                             named in shapeFromSizeY - Blender ignores size_y on the other two
       spotAngle / spotBlend  SPOT only, spotAngle in RADIANS
       angle (float)          SUN only, angular diameter in radians
       lookAt [x,y,z]         aim the light's -Z at a world point INSTEAD of rotation (refused together), the aim
                              create_camera derives; aimErrorDegrees measures it after the write
+      customDistance (float) metres: use_custom_distance on, cutoff_distance this far - EEVEE stops evaluating a light
+                             past a radius from its CENTRE that it derives from the power; eeveeReach reads the radius
+                             in force and eeveeReachNote says when an AREA light's long side runs past it
     """
     reject_unknown(params, _CREATE_LIGHT_KEYS, "create_light")
     from .ops_create import _resolve_collection   # noqa: PLC0415 - the one resolver every create op uses
@@ -701,7 +754,7 @@ def op_create_light(params):
         obj.location = want_loc
         obj.rotation_euler = want_rot
 
-        _apply_light_props(data, light_plan, params, checked_temperature)
+        shape_changed = _apply_light_props(data, light_plan, params, checked_temperature)
 
         bpy.context.view_layer.update()
         # READ BACK off the datablock, so this reports what the light IS.
@@ -721,9 +774,18 @@ def op_create_light(params):
             out["spotBlend"] = round(float(data.spot_blend), 6)
         if data.type == "AREA":
             out["size"] = round(float(data.size), 6)
+            out["sizeY"] = round(float(getattr(data, "size_y", data.size)), 6)
             out["shape"] = data.shape
+            out["shapeFromSizeY"] = _shape_from_size_y_note(shape_changed)
         if data.type == "SUN":
             out["angle"] = round(float(data.angle), 6)
+        # EEVEE'S REACH, read back (L12838 / L12866): the custom distance when one is set, else the radius EEVEE derives
+        # from the power, and a note when an AREA light's long side runs past it.
+        if light_plan["customDistance"] is not None:
+            out["customDistance"] = {"useCustomDistance": bool(data.use_custom_distance),
+                                     "cutoffDistance": round(float(data.cutoff_distance), 6)}
+        out["eeveeReach"] = eevee_light_reach(data, bpy.context.scene)
+        out["eeveeReachNote"] = eevee_reach_note(data, bpy.context.scene)
         # A NOTE IS NOT A FIELD. This said the name "may differ from what was asked for" and
         # left the caller nothing to test - so a retry after a timeout got Light.001 with prose
         # about it. requestedName and nameWasSuffixed are the answerable form.
@@ -745,7 +807,9 @@ def op_create_light(params):
 # NOT collection. It is where create_light LINKS a new light, and set_light never read it: while it sat in
 # _LIGHT_KEYS, it passed set_light's reject_unknown and the light stayed where it was under ok:true (FOUND 2026-11-15 by
 # param_reach - no MCP tool sent it). Refused with the route instead (_SET_IN_COLLECTION_NOTE).
-_SET_LIGHT_KEYS = set(_LIGHT_KEYS) | {"object", "light", "energyScale", "stops", "lookAt"}
+_SET_LIGHT_KEYS = set(_LIGHT_KEYS) | {"object", "light", "energyScale", "stops", "lookAt", "singleUser"}
+# the keys that move the light OBJECT; every other key writes its light DATA, which a linked duplicate shares
+_OBJECT_ONLY_KEYS = {"object", "light", "name", "location", "rotation", "lookAt", "singleUser"}
 _SET_IN_COLLECTION_NOTE = {"collection": "collection is where a create call links a NEW object; this call changes one "
                                          "that exists and never moves it. Move it with link_objects (move=true takes it "
                                          "out of the collections it was in). NOTHING was changed."}
@@ -812,7 +876,8 @@ def op_set_light(params):
       energyScale (float) | stops  multiply the energy the light has (stops: 2 ** stops); not with energy
       color [r,g,b]
       radius (float)               soft-shadow size, POINT/SPOT only
-      size / sizeY / shape         AREA only
+      size / sizeY / shape         AREA only; sizeY with no shape on a SQUARE (DISK) light makes it RECTANGLE
+                                   (ELLIPSE), named in shapeFromSizeY
       spotAngle / spotBlend        SPOT only, radians
       angle (float)                SUN only, angular diameter in radians
       shadow (bool)
@@ -826,6 +891,12 @@ def op_set_light(params):
                                    the property; before/after read the world rotation.
       lookAt [x,y,z]               aim the light's -Z at a world point instead of rotation (refused together), from the
                                    location this call ends with and out of a parent's space - as set_camera aims
+      customDistance (float)       metres: use_custom_distance on, cutoff_distance this far (EEVEE's reach from the
+                                   light's centre); after.influence reads it back, eeveeReach / eeveeReachNote as
+                                   create_light
+      singleUser (bool)            give the light its own copy of shared light data before the write, so the other
+                                   objects on it keep their values (2026-12-11). Without it a data write to shared
+                                   data changes them too, and the reply lists them in alsoChanged.
 
     Every refusal fires before any write. A caller who names one bad key gets a light in exactly
     the state it was in before the call.
@@ -904,8 +975,22 @@ def op_set_light(params):
     # than pops, so _apply_light_props parsing again below is free and there stays ONE parse list.
     light_plan = _plan_light_props(params)
     factor = _energy_factor(params)
+    # SHARED LIGHT DATA (2026-12-11, FOUND 2026-12-06): a linked duplicate's lamps used another set's light datablocks,
+    # so one set's tuned values were overwritten by the other's without a word - measured: two objects on one AREA
+    # datablock, set_light energy 34 on the first, and the second read 34 while the reply named nobody. A data write
+    # now names the other users; singleUser gives this light its own copy first. Object-only keys touch nobody else.
+    single = take_bool(params, "singleUser", default=False)
+    sharers = sorted(o.name for o in bpy.data.objects if o.data is data and o is not obj)
+    data_users = len(sharers) + 1
+    writes_data = bool(set(params) - _OBJECT_ONLY_KEYS)
 
     # COMMIT. Nothing below can refuse.
+    copied = None
+    if single and sharers:
+        old_name = data.name
+        obj.data = data.copy()
+        data = obj.data
+        copied = {"from": old_name, "to": data.name, "othersKeep": sharers}
     if new_type is not None:
         data.type = new_type
         # RE-FETCH, BECAUSE THE PYTHON REFERENCE IS NOW STALE. Assigning `type` changes the ID's
@@ -932,7 +1017,7 @@ def op_set_light(params):
         # INTO THE PROPERTY THE MODE READS. This was `obj.rotation_euler = set_rot` whatever the mode, so a QUATERNION
         # light - every glTF import - answered ok with changedFields [] and did not turn (5.2.1, 2026-09-28).
         rot_written = write_rotation(obj, set_rot)
-    _apply_light_props(data, light_plan, params, checked_temperature)
+    shape_changed = _apply_light_props(data, light_plan, params, checked_temperature)
     if factor is not None:
         data.energy = float(data.energy) * factor
 
@@ -957,8 +1042,19 @@ def op_set_light(params):
         "rotationWrittenTo": rot_written,
         "rotationModeNote": mode_note,
         "energyFactor": round(factor, 6) if factor is not None else None,
+        "shapeFromSizeY": _shape_from_size_y_note(shape_changed),
+        "eeveeReach": eevee_light_reach(data, bpy.context.scene),
+        "eeveeReachNote": eevee_reach_note(data, bpy.context.scene),
         "lookAt": rnd(list(look_point)) if look_point is not None else None,
         "aimErrorDegrees": _aim_error_degrees(obj, look_point) if look_point is not None else None,
+        "data": data.name,
+        "dataUsers": data_users,
+        "alsoChanged": sharers if writes_data and copied is None and sharers else [],
+        "singleUser": copied,
+        "sharedNote": (("'%s' shares its light data '%s' with %d other object(s) - %s - so this change reached them "
+                        "too; singleUser true gives it its own copy first" % (obj.name, data.name, len(sharers),
+                                                                             ", ".join(sharers[:20])))
+                       if writes_data and copied is None and sharers else None),
     }
 
 
@@ -1302,6 +1398,15 @@ def op_set_camera(params):
                          % (want, ", ".join(known) if known else "<none>"))
     if obj.type != "CAMERA":
         raise MifOpError("'%s' is a %s, not a CAMERA. NOTHING was changed." % (want, obj.type))
+    # A CALL THAT NAMES A CAMERA AND NOTHING TO CHANGE IS REFUSED (FOUND 2026-12-10): set_camera {camera: "Cam_Read"}
+    # in a batch answered ok:true, the scene kept rendering through the previous camera, and three renders went through
+    # the wrong one - the caller meant "use this camera". It now says so and names the scene camera.
+    if not any(v is not None for k, v in params.items() if k not in ("object", "camera", "name")):
+        scene_cam = bpy.context.scene.camera
+        raise MifOpError("set_camera named camera '%s' and nothing to change, so nothing was changed: the scene camera "
+                         "is still %s. makeActive true makes '%s' the scene camera; any other field (lens, location, "
+                         "rotation, ...) changes the camera itself."
+                         % (want, ("'%s'" % scene_cam.name) if scene_cam is not None else "none", want))
     cam = obj.data
 
     if "lookAt" in params and "rotation" in params:
@@ -1830,6 +1935,7 @@ def op_aim_object(params):
 # The panorama field table and where each Blender keeps it live in ops_common since 2026-09-13, because
 # camera_readback reads them too. One definition; these names keep every use below unchanged.
 _PANO_FIELDS = PANO_FIELDS
+_UNSENT = object()
 
 
 # A LITERAL, for the same reason _VISIBILITY_KEYS is one in ops_scene: parity_check resolves
@@ -1922,8 +2028,24 @@ def op_set_camera_panorama(params):
         raise MifOpError("nothing to set - pass at least one of %s. NOTHING was changed."
                          % ", ".join(k for k, _a in _PANO_FIELDS))
 
+    # COMPARED, NOT ECHOED (1.5.6, audit A-15): Blender clamps these to its own ranges (latitude to +-90 degrees, the
+    # fisheye field of view and lens to theirs) and the reply used to read the clamped value back as if it were asked.
+    # A value that does not read back as sent puts every field back and refuses, naming what Blender kept.
+    before_vals = [(attr, getattr(holder, attr)) for attr, _v in plan]
     for attr, value in plan:
         setattr(holder, attr, value)
+    off = []
+    for key, attr in _PANO_FIELDS:
+        sent = next((v for a, v in plan if a == attr), _UNSENT)
+        if sent is _UNSENT:
+            continue
+        got = getattr(holder, attr)
+        if (got != sent) if isinstance(sent, str) else abs(float(got) - float(sent)) > 1e-5 * max(1.0, abs(sent)):
+            off.append("%s %r read back %r" % (key, sent, got if isinstance(got, str) else round(float(got), 6)))
+    if off:
+        put_back = [setattr(holder, attr, value) for attr, value in before_vals]   # noqa: F841 - the audit reads it
+        raise MifOpError("Blender did not keep %s - outside its range for this setting, so it was clamped. Every field "
+                         "is put back. NOTHING was changed." % "; ".join(off))
 
     out = {"camera": obj.name, "type": cam.type,
            "storedOn": "camera" if holder is cam else "camera.cycles"}
@@ -2236,10 +2358,17 @@ def op_set_light_linking(params):
         raise MifOpError("nothing to do - pass receiverCollection, blockerCollection, "
                          "clearReceivers, clearBlockers, receiverMembers or blockerMembers. NOTHING was changed.")
 
+    # A FAKE USER ON WHAT THIS OP MAKES (2026-12-11, FOUND 2026-12-05): a linking collection lives in no scene, so the
+    # moment no light used it (after a re-link) save_file's orphan purge removed it, and the next re-link made it anew.
+    # A collection this op creates is kept with a fake user; one the caller already had is left as it was.
+    made = []
+
     def _collection(name):
         c = bpy.data.collections.get(str(name))
         if c is None:
             c = bpy.data.collections.new(str(name))
+            c.use_fake_user = True
+            made.append(c.name)
         return c
 
     if clear_r:
@@ -2263,6 +2392,7 @@ def op_set_light_linking(params):
         "receiverMembers": _link_members(rc),
         "blockerMembers": _link_members(bc),
         "membersAdded": {k: v for k, v in added.items() if v} or None,
+        "collectionsMade": [{"name": n, "fakeUser": bool(bpy.data.collections[n].use_fake_user)} for n in made] or None,
         # WHICH ENGINE READS IT, from each build's own UI rather than a render here: Cycles from 4.0, EEVEE's light and
         # shadow linking panels from 4.4 (properties_object.py 4.4); 4.2 draws them for Cycles only.
         "honoredBy": ["CYCLES"] + (["EEVEE"] if bpy.app.version >= (4, 4, 0) else []),
@@ -2702,11 +2832,11 @@ def op_set_light_influence(params):
         "blenderVersion": bpy.app.version_string,
     }
 
-_SET_PROBE_KEYS = {"object", "name", "settings"}
+_SET_PROBE_KEYS = {"object", "name", "settings", "gridResolution"}
 
-# KEPT OUT, AND WHY. The grid resolution (resolution_x/y/z from 4.2, grid_resolution_x/y/z on 3.6) is out of
-# create_light_probe by a standing decision - the names differ by build - and the same reason holds here; whether this
-# call should take them is an open decision, not a forgotten key. `type` is the probe's class from 4.2 (read-only
+# KEPT OUT OF settings, AND WHY. The grid resolution's names differ by build (resolution_x/y/z from 4.2,
+# grid_resolution_x/y/z on 3.6), so it has ONE spelling of its own, gridResolution [x, y, z] (1.5.6, L13207), written to
+# whichever this build's probe has - not two raw names in settings. `type` is the probe's class from 4.2 (read-only
 # there), so a different kind of probe is a new probe.
 _PROBE_DENY = frozenset({"resolution_x", "resolution_y", "resolution_z", "grid_resolution_x", "grid_resolution_y",
                          "grid_resolution_z", "type", "name"})
@@ -2729,10 +2859,13 @@ def op_set_light_probe(params):
     params:
       object (str, required)     a LIGHT_PROBE object (alias name)
       settings {identifier: value}
+      gridResolution [x, y, z]   a VOLUME probe's sample grid, whole numbers of at least 1 - written to resolution_x/y/z
+                                 (4.2+) or grid_resolution_x/y/z (3.6), whichever this build has, and read back
+                                 (1.5.6, L13207: a 54 x 22 x 13 m station needed 24 x 10 x 8 and only run_python could)
+    One of settings and gridResolution at least.
     """
     reject_unknown(params, _SET_PROBE_KEYS, "set_light_probe", {
-        "resolution": "the grid resolution (resolution_x/y/z, grid_resolution_x/y/z on 3.6) is kept out by a standing "
-                      "decision, as in create_light_probe.",
+        "resolution": "the grid resolution is gridResolution [x, y, z] - one spelling on every build.",
         "bake": "this writes the settings only; baking the probe is not done here.",
     })
     obj = get_object(take(params, "object", "name", required=True))
@@ -2740,29 +2873,47 @@ def op_set_light_probe(params):
         raise MifOpError("'%s' is a %s, not a light probe - create_light_probe makes one. NOTHING was changed."
                          % (obj.name, obj.type))
     settings = params.get("settings")
-    if not isinstance(settings, dict) or not settings:
-        raise MifOpError("settings must be a non-empty object of {identifier: value}, e.g. {\"surfel_density\": 60}. "
-                         "NOTHING was changed.")
+    grid = params.get("gridResolution")
+    if settings is None and grid is not None:
+        settings = {}
+    if not isinstance(settings, dict) or (not settings and grid is None):
+        raise MifOpError("settings must be a non-empty object of {identifier: value}, e.g. {\"surfel_density\": 60}, "
+                         "or pass gridResolution [x, y, z]. NOTHING was changed.")
     data = obj.data
     kind = data.bl_rna.identifier
     tail = "NOTHING was changed."
     denied = sorted(k for k in settings if k in _PROBE_DENY)
     if denied:
-        raise MifOpError("%s %s not written by this call: the grid resolution is kept out by a standing decision (its "
+        raise MifOpError("%s %s not written through settings: the grid resolution is gridResolution [x, y, z] (its "
                          "names differ by build: resolution_x/y/z from 4.2, grid_resolution_x/y/z on 3.6), and type "
                          "and name make a different probe. %s" % (", ".join(denied), "is" if len(denied) == 1 else "are",
                                                                   tail))
+    grid_attrs = _probe_grid_plan(data, grid, obj.name, tail) if grid is not None else None
     before = {}
     for key in settings:
         prop = data.bl_rna.properties.get(key)
         if prop is not None and not prop.is_readonly:
             val = getattr(data, key)
             before[key] = list(val) if hasattr(val, "__len__") and not isinstance(val, str) else val
+    if grid_attrs is not None:
+        grid = [finite_int(v, "gridResolution") for v in grid]
+        for attr in grid_attrs:
+            before[attr] = int(getattr(data, attr))
     after = {}
+    grid_out = None
     try:
         for key, value in settings.items():
             after[key] = write_rna_property(data, key, value, tail, "light probe '%s' (%s)" % (obj.name, kind), kind,
                                             _PROBE_DENY)
+        if grid_attrs is not None:
+            for attr, v in zip(grid_attrs, grid):
+                setattr(data, attr, v)
+            got = [int(getattr(data, a)) for a in grid_attrs]
+            if got != list(grid):
+                raise MifOpError("gridResolution %s read back %s from %s - Blender clamps the grid to its own range. "
+                                 "%s" % (list(grid), got, "/".join(grid_attrs), tail))
+            grid_out = {"gridResolution": got, "property": grid_attrs[0][:-1] + "x/y/z",
+                        "before": [before[a] for a in grid_attrs], "points": got[0] * got[1] * got[2]}
     except MifOpError:
         for key, val in before.items():
             try:
@@ -2770,8 +2921,25 @@ def op_set_light_probe(params):
             except (TypeError, ValueError, AttributeError):
                 pass
         raise
-    return {"object": obj.name, "probe": data.name, "probeClass": kind, "probeType": data.type,
-            "written": after, "before": {k: (round(v, 6) if isinstance(v, float) else v) for k, v in before.items()}}
+    out = {"object": obj.name, "probe": data.name, "probeClass": kind, "probeType": data.type,
+           "written": after, "before": {k: (round(v, 6) if isinstance(v, float) else v) for k, v in before.items()}}
+    if grid_out is not None:
+        out["grid"] = grid_out
+    return out
+
+
+def _probe_grid_plan(data, grid, name, tail):
+    """The attributes this build's VOLUME probe keeps its grid in, after checking gridResolution (L13207)."""
+    if (not isinstance(grid, (list, tuple)) or len(grid) != 3
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v != int(v) or v < 1 for v in grid)):
+        raise MifOpError("gridResolution is [x, y, z], three whole numbers of at least 1, got %r. %s" % (grid, tail))
+    if _probe_kind(data) != "VOLUME":
+        raise MifOpError("'%s' is a %s probe; gridResolution is a VOLUME probe's sample grid. %s"
+                         % (name, _probe_kind(data), tail))
+    for pre in ("resolution_", "grid_resolution_"):
+        if hasattr(data, pre + "x"):
+            return [pre + a for a in "xyz"]
+    raise MifOpError("this Blender's volume probe has neither resolution_x/y/z nor grid_resolution_x/y/z. %s" % tail)
 
 
 _BAKE_PROBE_KEYS = {"object", "name", "all", "type"}

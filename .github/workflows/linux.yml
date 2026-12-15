@@ -1,0 +1,83 @@
+# A real Blender, headless, on Linux: by hand (Actions > linux > Run workflow, and before every release tag) and on a pull
+# request that changes the package. Never on a schedule and never on a plain push. It downloads the official Blender
+# tarball named below and refuses it unless its sha256 is the one written here, builds this repository's package, and
+# for each mcp SDK in the matrix installs it into its own venv and runs .github/linux_smoke.py: setup --dry-run finds
+# the Blender, serve-headless starts it in the background, and the MCP server, over stdio as an AI app runs it, calls
+# bl_status (background true), bl_create_primitive, bl_set_render_settings and bl_render_still - the PNG must not be
+# a blank frame. The job summary names the Blender and the mcp each run used. Read rights only, no secrets; actions
+# pinned by commit as in publish.yml.
+name: linux
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - ".github/workflows/linux.yml"
+      - ".github/linux_smoke.py"
+permissions:
+  contents: read
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BLENDER_VERSION: "5.2.5"
+  BLENDER_SERIES: "5.2"
+  BLENDER_SHA256: "6a93f1316ea794dec3027129fbc05f48b368184be25a8f993dd0301a6020a204"
+jobs:
+  headless:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # one 1.x and one 2.x; the 2.x venv takes the wheel without its pin (--no-deps) until the published range
+        # includes 2.x, so the run proves the server, not the range
+        mcp: ["1.30.0", "2.3.0"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+        with:
+          version: "0.9.27"
+      - name: The libraries a background Blender loads
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libxi6 libxkbcommon0 libxxf86vm1 libxfixes3 libxrender1 \
+            libgl1 libegl1 libsm6 libice6
+      - name: Blender ${{ env.BLENDER_VERSION }}, checked against its sha256 before it runs
+        run: |
+          name="blender-${BLENDER_VERSION}-linux-x64"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name.tar.xz" \
+            "https://download.blender.org/release/Blender${BLENDER_SERIES}/$name.tar.xz"
+          echo "${BLENDER_SHA256}  $RUNNER_TEMP/$name.tar.xz" | sha256sum --check --strict
+          tar -xJf "$RUNNER_TEMP/$name.tar.xz" -C "$RUNNER_TEMP"
+          echo "BLENDER_EXE=$RUNNER_TEMP/$name/blender" >> "$GITHUB_ENV"
+      - name: Build the package
+        run: uv build
+      - name: A venv with mcp ${{ matrix.mcp }}
+        run: |
+          uv venv --python 3.12 venv
+          uv pip install --python venv/bin/python --no-deps dist/*.whl
+          uv pip install --python venv/bin/python "mcp==${{ matrix.mcp }}"
+          venv/bin/python -c "import importlib.metadata as m; print('mcp', m.version('mcp'))"
+      - name: setup --dry-run finds the Blender
+        run: |
+          mkdir -p smoke
+          venv/bin/mifblender-mcp setup --dry-run --blender "$BLENDER_EXE" | tee smoke/dry_run.txt
+          grep -q "$BLENDER_EXE" smoke/dry_run.txt
+      - name: serve-headless, driven through the MCP server over stdio
+        run: |
+          venv/bin/mifblender-mcp setup --yes --blender "$BLENDER_EXE" --no-clients
+          venv/bin/python .github/linux_smoke.py --blender "$BLENDER_EXE" --mcp venv/bin/mifblender-mcp \
+            --token-file "$RUNNER_TEMP/mifblender/token/blender_token" --out "smoke/render-mcp${{ matrix.mcp }}.png" \
+            --summary "$GITHUB_STEP_SUMMARY" --title "Blender ${BLENDER_VERSION}, mcp ${{ matrix.mcp }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: always()
+        with:
+          name: smoke-mcp${{ matrix.mcp }}
+          path: |
+            smoke/dry_run.txt
+            smoke/render-*.png
+          if-no-files-found: ignore

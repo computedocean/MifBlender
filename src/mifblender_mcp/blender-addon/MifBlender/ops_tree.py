@@ -47,8 +47,9 @@ from .ops_mesh import _UE_HULL_VERT_LIMIT, _build_hull, _hull_audit
 # MODULE-LEVEL AND A PLAIN LITERAL: parity_check.py resolves an accepted-key expression statically.
 BUILD_TREE_PARAMS = (
     "name", "preset", "seed", "height", "trunkRadius", "levels", "crownShape", "leafShape", "leafSize",
-    "leafCount", "leafColor", "leafColor2", "barkColor", "collision", "location", "rotation", "collection",
+    "leafCount", "leafColor", "leafColor2", "barkColor", "bark", "collision", "location", "rotation", "collection",
     "leafClusters", "leavesPerCluster", "output", "textureFolder", "textureSize", "lods", "triangleBudget", "stump",
+    "cardProfile", "envelopeBlend", "growthStage", "crownBaseRatio", "whorlSpacing", "branchMortality", "leaderDamage", "crownAsymmetry", "lightAzimuth",
 )
 _STUMP_KEYS = {"height", "radius", "flare", "flareHeight", "roots", "cut", "segments", "sink"}
 _ROOT_KEYS = {"count", "spread", "divePoint", "archHeight", "thickness", "seed", "style", "lift", "sides"}
@@ -56,7 +57,7 @@ _ROOT_STYLES = ("LOBES", "ARCH")
 _CUT_KEYS = {"kind", "angle", "direction", "notchStep", "hinge", "hingeHeight", "breakHeight"}
 _CUT_KINDS = ("SAW", "NOTCH", "BROKEN")
 # build_tree keys a stump reads; the rest shape a whole tree and are refused with stump
-_STUMP_TREE_KEYS = {"name", "seed", "trunkRadius", "barkColor", "location", "rotation", "collection", "stump"}
+_STUMP_TREE_KEYS = {"name", "seed", "trunkRadius", "barkColor", "bark", "location", "rotation", "collection", "stump"}
 # the output gameReady keys: refused with a stump by name (output "geometry" alone is accepted, it is what a stump is)
 _STUMP_GAME_KEYS = {"output", "textureFolder", "textureSize", "lods", "triangleBudget"}
 
@@ -212,10 +213,54 @@ def _unit(v):
     return v / n if n > 1e-12 else _UP.copy()
 
 
-class _Stem:
-    __slots__ = ("level", "points", "radii", "length", "phase", "weight0", "weight1")
+# Height, radius ratio, crown start, whorl interval (m), mortality, lost leader fraction,
+# directional bias, lateral length ratio, down angle, foliage count.
+_GROWTH = {
+    "young":      (6,  .018, .10, .32, .03, 0,   .10, .30, 58, 48000),
+    "mature":     (20, .016, .50, .55, .18, 0,   .24, .23, 84, 135000),
+    "old":        (23, .022, .55, .70, .35, .09, .36, .27, 88, 92000),
+    "wind-bent":  (16, .019, .34, .50, .24, .03, .65, .24, 76, 88000),
+    "open-grown": (15, .024, .20, .50, .08, 0,   .32, .38, 86, 155000),
+    "suppressed": (13, .011, .61, .65, .47, 0,   .72, .17, 64, 22000),
+    "snag":       (20, .018, .31, .70, 1,   .23, .54, .28, 92, 0),
+}
 
-    def __init__(self, level, points, radii, length, phase, weight0, weight1):
+
+def _growth_config(params, preset):
+    cfg = dict(_PRESETS[preset])
+    stage = take(params, "growthStage", default=None, kind=str)
+    keys = ("crownBaseRatio", "whorlSpacing", "branchMortality", "leaderDamage", "crownAsymmetry")
+    if stage is None and all(params.get(k) is None for k in keys + ("lightAzimuth",)):
+        return cfg
+    if preset != "conifer" or stage not in _GROWTH:
+        raise MifOpError("Growth controls require preset conifer and growthStage in %s. NOTHING was created."
+                         % ", ".join(_GROWTH))
+    height, ratio, base, spacing, death, damage, bias, length, down, leaves = _GROWTH[stage]
+    values = {}
+    for k, v, lo, hi in zip(keys, (base, spacing, death, damage, bias),
+                            (.05, .1, 0, 0, 0), (.9, 5, 1, .5, 1)):
+        val = take_float(params, k, default=v)
+        if not lo <= val <= hi:
+            raise MifOpError("%s must be %g to %g. NOTHING was created." % (k, lo, hi))
+        values[k] = val
+    if values["crownBaseRatio"] + values["leaderDamage"] >= .98:
+        raise MifOpError("leaderDamage leaves no crown above crownBaseRatio. NOTHING was created.")
+    if values["branchMortality"] == 1:
+        if params.get("leafCount"):
+            raise MifOpError("branchMortality 1 requires leafCount 0. NOTHING was created.")
+        leaves = 0
+    cfg.update(values, growthStage=stage, height=height, radiusRatio=ratio, baseSize=values["crownBaseRatio"],
+               lengths=(1., length, .42, .22), down=(0, down, 62, 55), leafCount=leaves,
+               attractUp=(0., .18 if stage == "young" else -.22, 0., 0.),
+               lightAzimuth=take_float(params, "lightAzimuth", default=None))
+    return cfg
+
+
+class _Stem:
+    __slots__ = ("level", "points", "radii", "length", "phase", "weight0", "weight1", "dead")
+
+    def __init__(self, level, points, radii, length, phase, weight0, weight1, dead=False):
+        self.dead = dead
         self.level, self.points, self.radii, self.length = level, points, radii, length
         self.phase, self.weight0, self.weight1 = phase, weight0, weight1
 
@@ -306,6 +351,22 @@ def _build_stems(cfg, height, trunk_radius, rng):
         pts, radii = _grow((0.0, 0.0, -root_depth), (0.0, 0.0, 1.0), height + root_depth, trunk_radius,
                            trunk_radius * 0.08, 0, cfg, rng, 0.0)
         trunks.append(_Stem(0, pts, radii, height + root_depth, rng.random(), 0.0, 0.1))
+    stage = cfg.get("growthStage")
+    if stage:
+        az = cfg["lightAzimuth"]
+        az = rng.uniform(0, 2 * math.pi) if az is None else math.radians(az)
+        light = np.array((math.cos(az), math.sin(az), 0.))
+        if stage == "wind-bent":
+            for pt in pts:
+                pt += light * (.24 * height * max(0., pt[2] / height) ** 2)
+        damage = cfg["leaderDamage"]
+        if damage:
+            # Resample the remaining leader at uniform intervals so _point_at still interpolates correctly.
+            stem = trunks[0]
+            remain = 1 - height * damage / stem.length
+            samples = [_point_at(stem, t) for t in np.linspace(0., remain, len(pts))]
+            trunks[0] = _Stem(stem.level, [p for p, _, _ in samples], [r for _, _, r in samples],
+                              stem.length * remain, stem.phase, stem.weight0, stem.weight1, stem.dead)
     stems = list(trunks)
     parents = trunks
     for level in range(1, levels + 1):
@@ -319,6 +380,8 @@ def _build_stems(cfg, height, trunk_radius, rng):
                 spans.append(p.length * inside)
             total = max(1e-6, sum(spans))
         for pi, parent in enumerate(parents):
+            if parent.dead:
+                continue
             n_base = cfg["branches"][level]
             if level == 1 and splits:
                 t0, count = max(0.1, cfg["baseSize"]), max(3, n_base // splits)
@@ -334,8 +397,21 @@ def _build_stems(cfg, height, trunk_radius, rng):
                 count = int(round(n_base * (0.25 + 0.75 * parent.length / max(1e-6, cfg["_maxlen"][level - 1]))))
             count = max(1 if level < levels else 2, count)
             angle = rng.uniform(0, 2 * math.pi)
-            for c in range(count):
+            whorled = stage and level == 1
+            if whorled:
+                interval = cfg["whorlSpacing"] / parent.length
+                rings = min(32, max(1, math.ceil((1 - t0) / interval)))
+                count = rings * 5
+                # Old branch scars below the live crown, spaced from its base down.
+                scar_count = max(0, t0 - .1) / interval * min(1, cfg["branchMortality"] * 3)
+                scars = min(8, math.floor(finite_float(scar_count, "branch scar count")))
+            for c in range(-scars if whorled else 0, count):
                 t = t0 + (1.0 - t0) * (c + rng.uniform(0.15, 0.85)) / count
+                if whorled:
+                    if c < 0:
+                        t = t0 + c * interval
+                    else:
+                        t = t0 + (c // 5 + rng.uniform(.05, .3)) * min(interval, (1 - t0) / rings)
                 pos, pdir, prad = _point_at(parent, t)
                 angle += math.radians(137.5 + rng.uniform(-15, 15))
                 down = math.radians(cfg["down"][level] + rng.uniform(-cfg["downV"][level], cfg["downV"][level]))
@@ -349,6 +425,17 @@ def _build_stems(cfg, height, trunk_radius, rng):
                 if length < 0.03:
                     continue
                 side = _rotate(_perpendicular(pdir), pdir, angle)
+                dead = False
+                if whorled:
+                    exposure = float(np.dot(side, light)) * cfg["crownAsymmetry"]
+                    length *= 1 + .75 * exposure
+                    mortality = cfg["branchMortality"]
+                    dead = c < 0 or mortality == 1 or rng.random() < mortality * (1 - exposure)
+                    if dead:
+                        if exposure < -.25 and rng.random() < .7:
+                            continue
+                        length *= rng.uniform(.08, .54)
+                        down = math.radians(rng.uniform(85, 118))
                 d = _unit(_rotate(pdir, _unit(np.cross(pdir, side)), down))
                 r0 = min(prad * 0.9, prad * (length / max(1e-6, parent.length)) ** cfg["ratioPower"] * 1.4)
                 r0 = max(r0, 0.004)
@@ -356,7 +443,7 @@ def _build_stems(cfg, height, trunk_radius, rng):
                                    cfg["attractUp"][level])
                 w0 = parent.weight0 + (parent.weight1 - parent.weight0) * t
                 phase = rng.random() if level == 1 else parent.phase
-                kids.append(_Stem(level, pts, radii, length, phase, w0, min(1.0, 0.3 + 0.8 * level / levels)))
+                kids.append(_Stem(level, pts, radii, length, phase, w0, min(1.0, 0.3 + 0.8 * level / levels), dead))
         stems.extend(kids)
         parents = kids
         if not kids:
@@ -388,7 +475,7 @@ def _with_base_rings(pts, radii, upto, n):
     return (np.stack([np.interp(at, dist, pts[:, c]) for c in range(3)], axis=1), np.interp(at, dist, radii))
 
 
-def _tube(pts, radii, sides, flare, root_depth, weight0, weight1, phase):
+def _tube(pts, radii, sides, flare, root_depth, weight0, weight1, phase, tile=_BARK_TILE_M):
     """One stem as a closed-tip tube. Ring vertices are SHARED round the seam - the UVs are per corner, so the seam
     splits the texture and not the normals. U wraps the girth a whole number of times and V runs along the length at
     the same meters per unit (square texels, tiling). The trunk's lowest rings widen into buttress lobes when `flare`
@@ -396,7 +483,7 @@ def _tube(pts, radii, sides, flare, root_depth, weight0, weight1, phase):
     n = len(pts)
     dist = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
     circ = 2.0 * math.pi * max(float(radii[0]), 1e-3)
-    wraps = max(1, int(round(circ / _BARK_TILE_M)))
+    wraps = max(1, int(round(circ / tile)))
     texel = circ / wraps
     ang = np.arange(sides) * (2.0 * math.pi / sides)
     cos_a, sin_a = np.cos(ang), np.sin(ang)
@@ -654,6 +741,8 @@ def _bearers(stems, twig_level):
     leaves on the twigs alone left sky between the sprays and a bare spike on top of a conifer."""
     out = []
     for s in stems:
+        if s.dead:
+            continue
         if s.level == twig_level:
             out.append((s, 0.12, 1.0))
         elif twig_level >= 2 and s.level == twig_level - 1:
@@ -745,7 +834,7 @@ def _sock(sockets, *names):
                      % (" or ".join(names), ", ".join(s.name for s in sockets)))
 
 
-def _materials(base, bark_color, leaf_color, leaf_color2):
+def _materials(base, bark_color, leaf_color, leaf_color2, bark_options=None):
     """The two materials, nodes found by TYPE, never by their localized names. Bark: a noise stretched along the stem
     (furrows run lengthwise) through a two-tone ramp, with the same noise as bump. Leaves: vertex color R picks
     between the two greens, mixed 30% with translucency for the light through them. Both are two-sided, as every
@@ -754,27 +843,31 @@ def _materials(base, bark_color, leaf_color, leaf_color2):
     bark.use_nodes = True
     nt = bark.node_tree
     bsdf = _find_type(nt.nodes, "BSDF_PRINCIPLED")
-    coord = nt.nodes.new("ShaderNodeTexCoord")
-    mapping = nt.nodes.new("ShaderNodeMapping")
-    _sock(mapping.inputs, "Scale").default_value = (8.0, 1.0, 1.0)
-    noise = nt.nodes.new("ShaderNodeTexNoise")
-    _sock(noise.inputs, "Scale").default_value = 2.5
-    _sock(noise.inputs, "Detail").default_value = 10.0
-    ramp = nt.nodes.new("ShaderNodeValToRGB")
-    ramp.color_ramp.elements[0].position = 0.35
-    ramp.color_ramp.elements[0].color = tuple(c * 0.45 for c in bark_color) + (1.0,)
-    ramp.color_ramp.elements[1].position = 0.65
-    ramp.color_ramp.elements[1].color = tuple(bark_color) + (1.0,)
-    bump = nt.nodes.new("ShaderNodeBump")
-    _sock(bump.inputs, "Strength").default_value = 0.8
-    fac = _sock(noise.outputs, "Fac", "Factor")
-    nt.links.new(_sock(coord.outputs, "UV"), _sock(mapping.inputs, "Vector"))
-    nt.links.new(_sock(mapping.outputs, "Vector"), _sock(noise.inputs, "Vector"))
-    nt.links.new(fac, ramp.inputs[0])
-    nt.links.new(ramp.outputs[0], _sock(bsdf.inputs, "Base Color"))
-    nt.links.new(fac, _sock(bump.inputs, "Height"))
-    nt.links.new(_sock(bump.outputs, "Normal"), _sock(bsdf.inputs, "Normal"))
-    _sock(bsdf.inputs, "Roughness").default_value = 0.9
+    if bark_options:
+        from .ops_material import _bark_layers
+        bark_options.update(_bark_layers(nt, bsdf, bark_options, bark_color, 1.0))
+    else:
+        coord = nt.nodes.new("ShaderNodeTexCoord")
+        mapping = nt.nodes.new("ShaderNodeMapping")
+        _sock(mapping.inputs, "Scale").default_value = (8.0, 1.0, 1.0)
+        noise = nt.nodes.new("ShaderNodeTexNoise")
+        _sock(noise.inputs, "Scale").default_value = 2.5
+        _sock(noise.inputs, "Detail").default_value = 10.0
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].position = 0.35
+        ramp.color_ramp.elements[0].color = tuple(c * 0.45 for c in bark_color) + (1.0,)
+        ramp.color_ramp.elements[1].position = 0.65
+        ramp.color_ramp.elements[1].color = tuple(bark_color) + (1.0,)
+        bump = nt.nodes.new("ShaderNodeBump")
+        _sock(bump.inputs, "Strength").default_value = 0.8
+        fac = _sock(noise.outputs, "Fac", "Factor")
+        nt.links.new(_sock(coord.outputs, "UV"), _sock(mapping.inputs, "Vector"))
+        nt.links.new(_sock(mapping.outputs, "Vector"), _sock(noise.inputs, "Vector"))
+        nt.links.new(fac, ramp.inputs[0])
+        nt.links.new(ramp.outputs[0], _sock(bsdf.inputs, "Base Color"))
+        nt.links.new(fac, _sock(bump.inputs, "Height"))
+        nt.links.new(_sock(bump.outputs, "Normal"), _sock(bsdf.inputs, "Normal"))
+        _sock(bsdf.inputs, "Roughness").default_value = 0.9
 
     leaves = bpy.data.materials.new(base + "_Leaves")
     leaves.use_nodes = True
@@ -807,15 +900,9 @@ def _materials(base, bark_color, leaf_color, leaf_color2):
 
 
 def _color3(params, key, default):
-    v = params.get(key)
-    if v is None:
-        return tuple(default)
-    if not isinstance(v, (list, tuple)) or len(v) != 3:
-        raise MifOpError("'%s' takes [r, g, b] (linear, 0-1), got %r. NOTHING was created." % (key, v))
-    for c in v:
-        if isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(c) or not 0.0 <= c <= 1.0:
-            raise MifOpError("'%s' components must be numbers from 0 to 1, got %r. NOTHING was created." % (key, v))
-    return tuple(float(c) for c in v)
+    # [r, g, b] or RGBA: a fourth number (alpha) is dropped and the reply's inputNotes say so (ops_common.rgb3)
+    from .ops_common import rgb3   # noqa: PLC0415
+    return tuple(rgb3(params.get(key), "'%s'" % key, "NOTHING was created.", default=default))
 
 
 def _hull2d(xy, eps):
@@ -953,7 +1040,7 @@ def _game_bark_tris(stem):
 def _game_stems(stems, twig_level, bark_budget):
     """Which stems the game-ready bark builds: every one but the twigs (the cards carry those), then the shortest of the
     deepest level dropped until the bark fits bark_budget triangles. Returns (kept, dropped count). The trunk stays."""
-    keep = [s for s in stems if s.level < twig_level or twig_level == 0 or s.level == 0]
+    keep = [s for s in stems if s.level < twig_level or twig_level == 0 or s.level == 0 or s.dead]
     total = sum(_game_bark_tris(s) for s in keep)
     dropped = len(stems) - len(keep)
     while total > bark_budget:
@@ -1017,9 +1104,91 @@ def _card_template(spray_verts):
     return (verts, tris, uvs), (y1 - y0) / (x1 - x0), (zc - float(lo[2]), float(hi[2]) - zc)
 
 
-def _bake_leaf_cards(base, spray, card, depth, unit_m, leaf_color, leaf_color2, folder, size, aspect):
+def _atlas_uv(uv, tile):
+    return (uv * .92 + .04 + np.stack((tile % 2, tile // 2), axis=-1)) * .5
+
+
+def _spray_atlas(spray, card):
+    """Four isolated projection pairs. Negative part -2 marks senescent blades."""
+    v, t, part = spray
+    cv, ct, uv = card
+    high, low = [], []
+    for i, width in enumerate((1., .77, .93, .64)):
+        shift = np.array([2 * (i % 2), 2 * (i // 2) * np.ptp(cv[:, 1]), 0.])
+        variant = v.copy()
+        variant[:, 1] *= width
+        variant[:, 1] += (1 - width) * np.sin(variant[:, 0] * 5) * .23 * np.ptp(cv[:, 1])
+        keep = (part < 0) | (i < 2) | (part % (6 - i) != 1)
+        age = np.where((part >= 0) & (i > 0) & (part % (8 - 2 * i) == 0), -2, part)
+        high.append((variant + shift, t[keep] + i * len(v), age[keep]))
+        low.append((cv + shift, ct + i * len(cv), _atlas_uv(uv, i)))
+    return tuple(np.concatenate(col) for col in zip(*high)), tuple(np.concatenate(col) for col in zip(*low))
+
+
+def _envelope_normals(cards, blend):
+    def normalized(v):
+        return v / np.maximum(1e-9, np.linalg.norm(v, axis=-1, keepdims=True))
+    actual = normalized(np.cross(cards[:, 1] - cards[:, 0], cards[:, 2] - cards[:, 0]))[:, None, :]
+    radial = cards - cards.mean(axis=(0, 1))
+    radial[..., 2] *= .35
+    radial[..., 2] += np.ptp(cards[..., 2]) * .16
+    envelope = normalized(radial)
+    envelope *= np.where((envelope * actual).sum(axis=-1, keepdims=True) < 0, -1., 1.)
+    return normalized(actual * (1 - blend) + envelope * blend)
+
+
+def _set_envelope(mesh, cards, blend):
+    if not blend:
+        return
+    normals = np.zeros((len(mesh.vertices), 3))
+    normals[-4 * len(cards):] = _envelope_normals(cards, blend).reshape(-1, 3)
+    if hasattr(mesh, "use_auto_smooth"):
+        mesh.use_auto_smooth = True
+    mesh.normals_split_custom_set_from_vertices(normals.tolist())
+
+
+def _card_selection(cards, ratio):
+    """Keep outer representatives first in progressively smaller spatial cells."""
+    centres = cards.mean(axis=1)
+    rel = (centres - centres.min(axis=0)) / np.maximum(np.ptp(centres, axis=0), 1e-6)
+    order = np.argsort(-np.linalg.norm(rel - .5, axis=1), kind="stable")
+    picked = {}
+    goal = max(1, round(len(cards) * ratio))
+    for grid in (2, 4, 8, 16, 32, 64, 128, 256):
+        cells = np.minimum((rel * grid).astype(int), grid - 1)
+        _, first = np.unique(cells[order], axis=0, return_index=True)
+        for idx in order[np.sort(first)]:
+            picked[idx] = None
+            if len(picked) >= goal:
+                return np.sort(list(picked))
+    return np.sort(list(dict.fromkeys([*picked, *order]))[:goal])
+
+
+def _card_metrics(cards, reference):
+    # Coarse side and top coverage of projected card bounds, before alpha testing.
+    result = {}
+    for label, axes in (("front", [0, 2]), ("top", [0, 1])):
+        ref = reference[:, :, axes]
+        origin = ref.min(axis=(0, 1))
+        scale = 63 / np.maximum(np.ptp(ref, axis=(0, 1)), 1e-6)
+        def grid(points):
+            px = np.clip((points - origin) * scale, 0, 63).astype(int)
+            hits = np.zeros((64, 64), int)
+            for (x, y), (u, v) in zip(px.min(axis=1), px.max(axis=1)):
+                hits[y:v+1, x:u+1] += 1
+            return hits
+        hits, before = grid(cards[:, :, axes]), grid(ref) > 0
+        result[label] = {"retained": float((hits[before] > 0).mean()),
+                         "meanLayers": float(hits[hits > 0].mean())}
+    return result
+
+
+def _bake_leaf_cards(base, spray, card, depth, unit_m, leaf_color, leaf_color2, folder, size, aspect, atlas=False):
     """Bake the spray's real leaves onto the card (bake_card_material). The spray and the bake card are temporary and
     removed. Returns (material, maps {type: file}, (width, height))."""
+    mip_files = [] if atlas else None
+    if atlas:
+        spray, card = _spray_atlas(spray, card)
     sv, st, spart = spray
     hi_me = bpy.data.meshes.new(base + "_CardSource")
     hi_me.from_pydata((sv * unit_m).tolist(), [], st.tolist())
@@ -1043,24 +1212,33 @@ def _bake_leaf_cards(base, spray, card, depth, unit_m, leaf_color, leaf_color2, 
     scene_coll.objects.link(lo)
     bark_tmp, leaf_tmp = _materials(base + "_CardSource", (0.5, 0.5, 0.5), leaf_color, leaf_color2)
     hi_me.materials.append(leaf_tmp)
+    if atlas:
+        bsdf = _find_type(bark_tmp.node_tree.nodes, "BSDF_PRINCIPLED")
+        socket = _sock(bsdf.inputs, "Base Color")
+        for link in list(socket.links):
+            bark_tmp.node_tree.links.remove(link)
+        socket.default_value = (.21, .095, .03, 1)
+        hi_me.materials.append(bark_tmp)
+        hi_me.polygons.foreach_set("material_index", (spart == -2).astype(np.int32))
     width = int(size)
     height = finite_int(max(64, 2 ** round(math.log2(max(1.0, size * aspect)))), "the card texture's height")
     below, above = depth
     reach = (below + above) * unit_m
     try:
         mat, files = bake_card_material(lo, [hi], folder, "T_%s_LeafCard_{suffix}" % base, width, height,
-                                        above * unit_m + 0.01 * reach + 1e-4, reach * 1.04 + 2e-4, base + "_LeafCards")
+                                        above * unit_m + 0.01 * reach + 1e-4, reach * 1.04 + 2e-4, base + "_LeafCards",
+                                        mip_files=mip_files)
     finally:
         remove_objects([hi, lo])
         bpy.data.meshes.remove(hi_me)
         bpy.data.meshes.remove(lo_me)
         bpy.data.materials.remove(bark_tmp)
         bpy.data.materials.remove(leaf_tmp)
-    return mat, files, (width, height)
+    return mat, files, (width, height), mip_files
 
 
 def bake_card_material(lo, sources, folder, pattern, width, height, extrusion, max_ray, mat_name, margin=16,
-                       normal=True, types=None, alpha=True, uv_layer=None):
+                       normal=True, types=None, alpha=True, uv_layer=None, mip_files=None):
     """Bake `sources` (real leaves, blades) onto the card mesh `lo` through bake_texture_set, in this Blender, high to
     low: base color and normal with a margin, then alpha with none - a margin would grow the leaves' outline into the
     empty card. Then the material, through the helper bake_texture_set's bakedMaterial uses, cut by its alpha in EEVEE
@@ -1095,6 +1273,8 @@ def bake_card_material(lo, sources, folder, pattern, width, height, extrusion, m
             bpy.data.materials.remove(m)
     plan = {"name": mat_name, "object": lo.name, "assign": False, "single": True, "green": "OPENGL",
             "uvMap": uv_layer or None}
+    if mip_files is not None:
+        _atlas_padding(files, mip_files)
     wired = _wire_baked_material(plan, files)
     mat = bpy.data.materials[wired["name"]]
     if not alpha:
@@ -1105,6 +1285,55 @@ def bake_card_material(lo, sources, folder, pattern, width, height, extrusion, m
     if _GAME_TRANSLUCENT > 0:
         _card_translucency(mat)
     return mat, files
+
+
+def _coverage_levels(mask):
+    """Area filter within each atlas quadrant, preserving its 0.5 cutout area to the nearest pixel."""
+    while min(mask.shape) >= 8:
+        h, w = mask.shape
+        mask = mask.reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3))
+        level = mask.copy()
+        for tile in _quadrants(level):
+            raw = tile.ravel()
+            count = round(finite_float(raw.sum(), "atlas tile coverage"))
+            # Partition ties deterministically. Only adjust samples that cross the threshold.
+            rank = np.argsort(-raw, kind="stable")
+            adjusted = np.minimum(raw, .499)
+            adjusted[rank[:count]] = np.maximum(raw[rank[:count]], .501)
+            tile[:] = adjusted.reshape(tile.shape)
+        yield level
+
+
+def _quadrants(image):
+    for row in np.split(image, 2):
+        yield from np.split(row, 2, axis=1)
+
+
+def _atlas_padding(files, mip_files):
+    import os
+    from .ops_bakeplus import _pixels, _put_pixels, dilate_from
+    from .ops_gamebake import _write_image, set_data_colorspace
+    alpha = bpy.data.images.load(files["ALPHA"], check_existing=False)
+    try:
+        set_data_colorspace(alpha.colorspace_settings)
+        mask = (_pixels(alpha)[..., 0] >= .5).astype(np.float32)
+    finally:
+        bpy.data.images.remove(alpha)
+    color = bpy.data.images.load(files["BASE_COLOR"], check_existing=False)
+    try:
+        rgba = _pixels(color)
+        for tile, coverage in zip(_quadrants(rgba), _quadrants(mask)):
+            tile[:] = dilate_from(tile, coverage > 0, 4)[0]
+        _put_pixels(color, rgba)
+        color.save()
+    finally:
+        bpy.data.images.remove(color)
+    for i, level in enumerate(_coverage_levels(mask), 1):
+        path = os.path.splitext(files["ALPHA"])[0] + "_mip%d.png" % i
+        rgba = np.ones((*level.shape, 4), np.float32)
+        rgba[..., :3] = level[..., None]
+        _write_image(np, "CardCoverage", rgba, path, "PNG")
+        mip_files.append(path)
 
 
 def _card_translucency(mat):
@@ -1357,7 +1586,9 @@ def _build_stump(params, started):
     from mathutils import Vector, noise as mnoise   # noqa: PLC0415
     import bmesh                                     # noqa: PLC0415
     tail = "NOTHING was created."
+    from .ops_material import _bark_options
     spec = _stump_spec(params)
+    bark = _bark_options(params)
     name = take(params, "name", default="Stump", kind=str)
     if not name.strip() or any(ord(ch) < 32 for ch in name):
         raise MifOpError("name cannot be empty or hold a control character. %s" % tail)
@@ -1402,6 +1633,9 @@ def _build_stump(params, started):
     verts, faces, mats, uvs = [], [], [], []
     rows = []
     tile = 1.0
+    if bark:
+        circ = 2 * math.pi * R
+        tile = circ / max(1, round(circ / bark["barkTileMeters"]))
     for z in zs:
         row = []
         for th in thetas:
@@ -1488,7 +1722,7 @@ def _build_stump(params, started):
     obj = bpy.data.objects.new(name, mesh)
     _link_new(obj, coll)
     _place(obj, placed)
-    bark_m, leaf_m = _materials(obj.name, bark_color, (0.2, 0.4, 0.1), (0.3, 0.5, 0.1))
+    bark_m, leaf_m = _materials(obj.name, bark_color, (0.2, 0.4, 0.1), (0.3, 0.5, 0.1), bark)
     bpy.data.materials.remove(leaf_m)
     wood = bpy.data.materials.new(obj.name + "_Wood")
     wood.use_nodes = True
@@ -1498,6 +1732,8 @@ def _build_stump(params, started):
     mesh.materials.append(bark_m)
     mesh.materials.append(wood)
     out = _created(obj, coll, "MESH", "build_tree", name)
+    if bark:
+        out["bark"] = bark
     reach = max(math.hypot(v[0], v[1]) for v in verts)
     out.update({
         "stump": {"radius": R, "height": H, "flare": f, "flareHeight": fh, "sink": sink, "segments": segs,
@@ -1579,7 +1815,10 @@ def op_build_tree(params):
     if preset_name not in _PRESETS:
         raise MifOpError("preset must be one of %s, got '%s'. NOTHING was created."
                          % (", ".join(sorted(_PRESETS)), preset_name))
-    cfg = dict(_PRESETS[preset_name])
+    from .ops_material import _bark_options
+    bark = _bark_options(params)
+    tile = bark["barkTileMeters"] if bark else _BARK_TILE_M
+    cfg = _growth_config(params, preset_name)
     name = take(params, "name", default="Tree", kind=str)
     if not name.strip():
         raise MifOpError("name cannot be empty. NOTHING was created.")
@@ -1628,7 +1867,11 @@ def op_build_tree(params):
     if output not in _GAME_OUTPUTS:
         raise MifOpError("output must be one of %s, got '%s'. NOTHING was created." % (", ".join(_GAME_OUTPUTS), output))
     game = output == "gameReady"
-    game_only = [k for k in ("textureFolder", "textureSize", "lods", "triangleBudget") if params.get(k) is not None]
+    profile = take(params, "cardProfile", default=None, kind=str)
+    blend = take_float(params, "envelopeBlend", default=.5)
+    if profile not in (None, "forest") or not 0 <= blend <= 1 or (params.get("envelopeBlend") is not None and not profile):
+        raise MifOpError("Use cardProfile forest with envelopeBlend 0 to 1. NOTHING was created.")
+    game_only = [k for k in ("textureFolder", "textureSize", "lods", "triangleBudget", "cardProfile") if params.get(k) is not None]
     if game_only and not game:
         raise MifOpError("%s %s output gameReady's; pass output gameReady with %s, or leave %s out. NOTHING was created."
                          % (", ".join(game_only), "is" if len(game_only) == 1 else "are",
@@ -1692,7 +1935,7 @@ def op_build_tree(params):
     fit = (height - reach * leaf_size / 100.0 * (leaf_count > 0)) / top
     if fit < 1.0:
         # SCALED COPIES, the list rebound: nothing built so far is written to, so a refusal below still holds
-        stems = [_Stem(s.level, [p * fit for p in s.points], s.radii, s.length * fit, s.phase, s.weight0, s.weight1)
+        stems = [_Stem(s.level, [p * fit for p in s.points], s.radii, s.length * fit, s.phase, s.weight0, s.weight1, s.dead)
                  for s in stems]
         root_depth *= fit
     twig_level = max(s.level for s in stems)
@@ -1719,7 +1962,7 @@ def op_build_tree(params):
         if s_flare is not None:
             pts, radii = _with_base_rings(pts, radii, (s_flare["height"] + root_depth) * 1.3, 4 if game else 8)
         sides = _game_sides(s) if game else _sides(s)
-        v, q, quv, qcol, t, tuv, tcol = _tube(pts, radii, sides, s_flare, root_depth, s.weight0, s.weight1, s.phase)
+        v, q, quv, qcol, t, tuv, tcol = _tube(pts, radii, sides, s_flare, root_depth, s.weight0, s.weight1, s.phase, tile)
         v_parts.append(v)
         q_parts.append(q + base)
         quv_parts.append(quv)
@@ -1753,6 +1996,9 @@ def op_build_tree(params):
             unit_m = span_k * _CLUSTER_SPAN * leaf_size / 100.0
             leaf_v, leaf_t, leaf_uv, leaf_col, n_units = _leaves(_bearers(stems, twig_level), n_cards, card, unit_m,
                                                                  copy.deepcopy(start_rng))
+            if profile and n_units:
+                card_tiles = (np.arange(n_units) % 4).repeat(2)[:, None]
+                leaf_uv = _atlas_uv(leaf_uv, card_tiles)
             final, final_from = _budget_for(np.concatenate([bark_v, leaf_v]), budget_given)
             if final >= budget or bark_tris + len(leaf_t) <= final:
                 break
@@ -1774,43 +2020,23 @@ def op_build_tree(params):
     if game and n_units:
         # BAKED BEFORE THE TREE IS MADE: a bake that fails leaves no half-built tree behind
         baked = _bake_leaf_cards(name, (spray_v, spray_t, spray_part), card, depth, unit_m, leaf_color, leaf_color2,
-                                 tex_folder, tex_size, aspect)
+                                 tex_folder, tex_size, aspect, atlas=bool(profile))
     verts = np.concatenate([bark_v, leaf_v])
     leaf_t = leaf_t + len(bark_v)
 
     # ---- the mesh: faces in the order quads, caps, leaves - and every per-corner array in that same order ----
-    mesh = bpy.data.meshes.new(name)
-    mesh.from_pydata(verts.tolist(), [], quads.tolist() + caps.tolist() + leaf_t.tolist())
-    loop_uv = np.concatenate([np.concatenate(quv_parts).reshape(-1, 2), np.concatenate(tuv_parts).reshape(-1, 2),
-                              leaf_uv.reshape(-1, 2)])
-    loop_col = np.concatenate([np.concatenate(qcol_parts).reshape(-1, 4), np.concatenate(tcol_parts).reshape(-1, 4),
-                               leaf_col.reshape(-1, 4)])
-    if len(mesh.loops) != len(loop_uv):
-        bpy.data.meshes.remove(mesh)
-        raise MifOpError("build_tree made %d face corners and computed UVs for %d - a defect in this op, not in the "
-                         "request. NOTHING was created." % (len(mesh.loops), len(loop_uv)))
-    uv_layer = mesh.uv_layers.new(name="UVMap")
-    uv_layer.data.foreach_set("uv", loop_uv.astype(np.float32).ravel())
-    col = mesh.color_attributes.new(name="Col", type="BYTE_COLOR", domain="CORNER")
-    # WRITTEN THROUGH color_srgb, NOT color: the numbers are DATA for an engine, and this is the property the FBX
-    # exporter writes with colors_type SRGB, which export_mesh pins (export_fbx_bin.py 3.6:1251 ... 5.2:1307). So each
-    # byte is value x 255, the FBX carries the value, and Unreal's VertexColor node reads it unchanged - the importer
-    # quantizes the FBX number with no color-space change and the build re-encodes what it decoded
-    # (FbxStaticMeshImport.cpp 5.3:944-952 and 5.8:943-952, StaticMeshBuilder.cpp 5.3:998 and 5.8:1706-1708, the same
-    # on 5.4-5.7; LocalVertexFactory.ush fetches the bytes with no decode). Written through `color` (linear),
-    # 0.5 was stored as byte 188 and reached Unreal as 0.737, measured on a bare tree 2026-09-27.
-    col.data.foreach_set("color_srgb", loop_col.astype(np.float32).ravel())
-    n_bark_faces = len(quads) + len(caps)
-    n_faces = n_bark_faces + len(leaf_t)
-    mesh.polygons.foreach_set("material_index", np.concatenate([np.zeros(n_bark_faces, np.int32),
-                                                                 np.ones(len(leaf_t), np.int32)]))
-    mesh.polygons.foreach_set("use_smooth", np.ones(n_faces, dtype=bool))
-    mesh.update()
+    mesh, n_bark_faces = _tree_mesh(name, verts, quads, caps, leaf_t, quv_parts, tuv_parts, leaf_uv,
+                                    qcol_parts, tcol_parts, leaf_col)
+    forest = profile and n_units
+    if forest:
+        cards = leaf_v.reshape(-1, 4, 3)
+        _set_envelope(mesh, cards, blend)
+        game_cards.update(variants=4, envelopeBlend=blend, projectedBounds=_card_metrics(cards, cards))
 
     obj = bpy.data.objects.new(name, mesh)
     _link_new(obj, coll)
     _place(obj, placed)
-    bark_m, leaf_m = _materials(obj.name, bark_color, leaf_color, leaf_color2)
+    bark_m, leaf_m = _materials(obj.name, bark_color, leaf_color, leaf_color2, bark)
     mesh.materials.append(bark_m)
     if baked is not None:
         # THE CARDS' SLOT HOLDS THE BAKED MATERIAL: images a game export carries, where the dense leaves' material is
@@ -1827,7 +2053,38 @@ def op_build_tree(params):
     if game and lods:
         from .ops_kit import op_build_lod_chain                             # noqa: PLC0415
         try:
-            lod_reply = op_build_lod_chain({"object": obj.name, "ratios": lods})
+            metrics = []
+            def forest_mesh(lod_name, ratio):
+                # Keep complete stem tubes and whole card pairs. Grow representatives around
+                # their attachment edges to replace part of the lost cluster footprint.
+                keep, _ = _game_stems(built, twig_level, bark_tris * ratio)
+                kept = set(keep)
+                ids = [i for i, stem in enumerate(built) if stem in kept]
+                def parts(source):
+                    return [source[i] for i in ids]
+                bark = np.concatenate(parts(v_parts))
+                remap = np.zeros(len(bark_v), np.int64)
+                remap[np.repeat([s in kept for s in built], [len(v) for v in v_parts])] = np.arange(len(bark))
+                chosen = _card_selection(cards, ratio)
+                reduced = cards[chosen]
+                anchor = reduced[:, [0, 3]].mean(axis=1, keepdims=True)
+                reduced = anchor + (reduced - anchor) * min(1.45, ratio ** -.25)
+                faces = (card[1] + 4 * np.arange(len(chosen))[:, None, None]).reshape(-1, 3) + len(bark)
+                loops = (2 * chosen[:, None] + np.arange(2)).ravel()
+                me, _ = _tree_mesh(lod_name, np.concatenate([bark, reduced.reshape(-1, 3)]),
+                                   remap[np.concatenate(parts(q_parts))], remap[np.concatenate(parts(t_parts))],
+                                   faces, parts(quv_parts), parts(tuv_parts), leaf_uv[loops],
+                                   parts(qcol_parts), parts(tcol_parts), leaf_col[loops])
+                me.materials.append(bark_m)
+                me.materials.append(leaf_m)
+                _set_envelope(me, reduced, blend)
+                metrics.append({"cards": len(chosen), "projectedBounds": _card_metrics(reduced, cards)})
+                return me
+
+            lod_reply = op_build_lod_chain({"object": obj.name, "ratios": lods},
+                                           mesh_builder=forest_mesh if forest else None)
+            for row, measured in zip(lod_reply["lods"][1:], metrics):
+                row.update(measured)
         except MifOpError as exc:
             hull_obj = bpy.data.objects.get(hull["object"]) if hull else None
             for o in (obj, hull_obj):
@@ -1842,6 +2099,10 @@ def op_build_tree(params):
 
     out = _created(obj, coll, "MESH", "build_tree", name)
     out["readBack"] = _tree_read_back(obj, verts, n_bark_faces, len(leaf_t), (bark_m, leaf_m))
+    if bark:
+        out["bark"] = bark
+    if "growthStage" in cfg:
+        out.update(growthStage=cfg["growthStage"], deadLimbs=sum(s.dead for s in stems))
     radial = np.hypot(verts[:, 0], verts[:, 1])
     counts = {"level%d" % lv: sum(1 for s in stems if s.level == lv) for lv in range(twig_level + 1)}
     tris_per_leaf = len(_leaf_template(leaf_shape)[1])
@@ -1863,7 +2124,7 @@ def op_build_tree(params):
         "materialSlots": [{"index": 0, "part": "bark", "material": bark_m.name},
                           {"index": 1, "part": "leaves", "material": leaf_m.name}],
         "uvMap": {"name": "UVMap",
-                  "bark": "tiles along each stem at %.2f m per unit, round the girth and along it alike" % _BARK_TILE_M,
+                  "bark": "tiles along each stem at %.2f m per unit, round the girth and along it alike" % tile,
                   "leaves": "each leaf spans the whole 0-1 square, stalk at v 0, tip at v 1"
                             + ("; each cluster's twig maps a sliver at u 0.49-0.51, v 0-0.016" if clusters else "")},
         "colorAttribute": {"name": "Col", "domain": "CORNER", "type": "BYTE_COLOR",
@@ -1896,8 +2157,42 @@ def op_build_tree(params):
             "check": {"call": "mesh_quality", "args": {"object": obj.name, "gameReady": (
                 {"triangleBudget": budget} if budget_given is not None else True)}},
         }
+        if forest:
+            out["gameReady"]["textures"]["alphaMipFiles"] = baked[3]
+            out["uvMap"]["leaves"] = "four spray tiles in a 2x2 atlas with inset UVs"
         out["elapsedSeconds"] = round(time.perf_counter() - started, 2)
     return out
+
+
+def _tree_mesh(name, verts, quads, caps, leaf_t, quv_parts, tuv_parts, leaf_uv, qcol_parts, tcol_parts, leaf_col):
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts.tolist(), [], quads.tolist() + caps.tolist() + leaf_t.tolist())
+    loop_uv = np.concatenate([np.concatenate(quv_parts).reshape(-1, 2), np.concatenate(tuv_parts).reshape(-1, 2),
+                              leaf_uv.reshape(-1, 2)])
+    loop_col = np.concatenate([np.concatenate(qcol_parts).reshape(-1, 4), np.concatenate(tcol_parts).reshape(-1, 4),
+                               leaf_col.reshape(-1, 4)])
+    if len(mesh.loops) != len(loop_uv):
+        bpy.data.meshes.remove(mesh)
+        raise MifOpError("build_tree made %d face corners and computed UVs for %d - a defect in this op, not in the "
+                         "request. NOTHING was created." % (len(mesh.loops), len(loop_uv)))
+    uv_layer = mesh.uv_layers.new(name="UVMap")
+    uv_layer.data.foreach_set("uv", loop_uv.astype(np.float32).ravel())
+    col = mesh.color_attributes.new(name="Col", type="BYTE_COLOR", domain="CORNER")
+    # WRITTEN THROUGH color_srgb, NOT color: the numbers are DATA for an engine, and this is the property the FBX
+    # exporter writes with colors_type SRGB, which export_mesh pins (export_fbx_bin.py 3.6:1251 ... 5.2:1307). So each
+    # byte is value x 255, the FBX carries the value, and Unreal's VertexColor node reads it unchanged - the importer
+    # quantizes the FBX number with no color-space change and the build re-encodes what it decoded
+    # (FbxStaticMeshImport.cpp 5.3:944-952 and 5.8:943-952, StaticMeshBuilder.cpp 5.3:998 and 5.8:1706-1708, the same
+    # on 5.4-5.7; LocalVertexFactory.ush fetches the bytes with no decode). Written through `color` (linear),
+    # 0.5 was stored as byte 188 and reached Unreal as 0.737, measured on a bare tree 2026-09-27.
+    col.data.foreach_set("color_srgb", loop_col.astype(np.float32).ravel())
+    n_bark_faces = len(quads) + len(caps)
+    n_faces = n_bark_faces + len(leaf_t)
+    mesh.polygons.foreach_set("material_index", np.concatenate([np.zeros(n_bark_faces, np.int32),
+                                                                 np.ones(len(leaf_t), np.int32)]))
+    mesh.polygons.foreach_set("use_smooth", np.ones(n_faces, dtype=bool))
+    mesh.update()
+    return mesh, n_bark_faces
 
 
 def _tree_read_back(obj, verts, n_bark, n_leaf, mats):

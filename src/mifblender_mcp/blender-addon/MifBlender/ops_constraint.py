@@ -147,6 +147,15 @@ def _evaluated_matrix(obj):
     return obj.evaluated_get(dg).matrix_world.copy()
 
 
+def _owner_world(obj, holder):
+    """The world matrix of what a constraint moves: the pose bone's (armature world @ pose matrix) for a bone
+    constraint, the evaluated object's for an object one. A bone constraint never moves the armature object, so reading
+    the object's matrix for one answered movedDistance 0 / hadEffect false while the bone moved 4.2 cm (2026-12-06)."""
+    if holder is obj:
+        return _evaluated_matrix(obj)
+    return (obj.matrix_world @ holder.matrix).copy()
+
+
 # THE FIELDS EVERY CONSTRAINT HAS. add_constraint already writes target, subtarget and influence,
 # and this op deliberately does NOT: two ways to set one value is the parallel-systems shape this
 # project keeps collapsing, and the read side (list_constraints) already reports them.
@@ -472,7 +481,10 @@ def op_add_constraint(params):
                              % (target.name, "bone" if sub_kind == "bone" else "vertex group", sub,
                                 ", ".join(names[:30]) or "none"))
 
-    before = _evaluated_matrix(obj)
+    # MEASURED AFTER AN UPDATE, AND ON THE BONE FOR A BONE CONSTRAINT (2026-12-11, found 2026-12-06): the object's
+    # matrix was read for a bone constraint, and with no update first a stale pose could stand in for "before".
+    bpy.context.view_layer.update()
+    before = _owner_world(obj, holder)
 
     # NAMED AT CREATION where the build can (2026-12-02): 5.3 added constraints.new(type, name=); before it the
     # constraint is made under its type's default name and renamed. namedBy in the reply says which.
@@ -512,7 +524,7 @@ def op_add_constraint(params):
         con.influence = influence
 
     bpy.context.view_layer.update()
-    after = _evaluated_matrix(obj)
+    after = _owner_world(obj, holder)
     moved = (after.to_translation() - before.to_translation()).length
     try:
         turned = before.to_quaternion().rotation_difference(after.to_quaternion()).angle
@@ -531,6 +543,7 @@ def op_add_constraint(params):
         "movedDistance": round(float(moved), 6),
         "turnedRadians": round(float(turned), 6),
         "hadEffect": moved > 1e-6 or turned > 1e-6,
+        "measured": "bone" if holder is not obj else "object",
         "effectNote": ("hadEffect false is not necessarily wrong - a Copy Location onto something "
                        "already in place moves nothing. Read it beside isValid: valid and inert is "
                        "'nothing to do', INVALID and inert is a target that does not resolve."),
@@ -579,7 +592,7 @@ def op_remove_constraint(params):
     # A BONE'S OWN WORLD MATRIX for a bone constraint, kept or removed (2026-12-02): the object's never moves for one, so
     # a plain bone removal answered movedDistance 0 and wasDoingSomething false while keepResult already measured the
     # bone (found 2026-11-29). The object's for an object constraint, as this op always measured.
-    before = obj.matrix_world @ holder.matrix if holder is not obj else _evaluated_matrix(obj)
+    before = _owner_world(obj, holder)
     basis_before = holder.matrix_basis.copy()
     count_before = len(holder.constraints)
     if keep:
@@ -597,7 +610,7 @@ def op_remove_constraint(params):
     else:
         holder.constraints.remove(con)
     bpy.context.view_layer.update()
-    after = obj.matrix_world @ holder.matrix if holder is not obj else _evaluated_matrix(obj)
+    after = _owner_world(obj, holder)
     moved = (after.to_translation() - before.to_translation()).length
     # THE TURN TOO: a Damped Track or Track To on a bone rotates it about its head, which stays put
     turned = math.degrees(before.to_quaternion().rotation_difference(after.to_quaternion()).angle)
