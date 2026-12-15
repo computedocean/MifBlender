@@ -32,8 +32,9 @@ New tools:
 
 Also new:
 
-- **Linux, early.** Setup looks for Blender from packages, Snap, Steam, a tarball and Flatpak. It has been tested with
-  simulated installs only, not yet on a Linux machine, so please report what you find.
+- **Linux, early.** Setup looks for Blender from packages, Snap, Steam, a tarball and Flatpak. That search has been
+  tested with simulated installs only. Given the path to Blender 5.2.5, setup, the background mode and a small render pass on
+  GitHub's Ubuntu machines. Please report what you find.
 - **`mifblender-mcp serve-headless`** runs the add-on in a background Blender, for a server or an automated job.
 - **Ready for MCP SDK 2.x.** The server runs on mcp 1.x and 2.x; the package itself still installs 1.x.
 - **Optional quality presets** for lighting, layered surfaces, texture baking and edge bevels. Nothing changes unless you
