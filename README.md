@@ -27,6 +27,7 @@
 
 <p align="center">
   <a href="#install"><b>Install</b></a> ·
+  <a href="#or-let-your-ai-install-it"><b>Let your AI install it</b></a> ·
   <a href="#connect-your-ai-app"><b>Connect</b></a> ·
   <a href="#what-it-does"><b>What it does</b></a> ·
   <a href="https://github.com/mifsopo1/MifBlender/blob/main/GALLERY.md"><b>Gallery</b></a> ·
@@ -62,6 +63,30 @@ Or `pip install mifblender-mcp`, then `mifblender-mcp setup`. It finds your Blen
 asks first, then installs and enables the add-on and connects the apps you pick.
 
 <p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.5/assets/readme/step_setup.png" alt="A Windows command prompt running uvx mifblender-mcp setup: it lists the Blender install it found, asks which to use, shows the plan (four AI apps and Blender 5.2), asks to continue, then reports the add-on 1.5.0 enabled and verified and each app connected" width="100%"></p>
+
+### Or: let your AI install it
+
+In Claude Code, or any AI app that can run commands, paste this:
+
+```
+Install and connect MifBlender for me, and show me the output of each step.
+1. Run: uv --version. If uv is missing, install it from
+   https://docs.astral.sh/uv/getting-started/installation/ and open a new terminal.
+2. Run: uvx mifblender-mcp setup --json
+   It changes nothing. It lists my AI apps under "clients", and my Blender installs
+   under "blenders" or "candidates". Ask me which Blender and which apps to use. If no
+   Blender is listed, ask me for the path to its executable.
+3. Ask me to save my work and close Blender. Don't close it yourself.
+4. Run setup with my answers, for example:
+   uvx mifblender-mcp setup --blender 5.2 --clients claude-code,cursor --yes
+5. Run: uvx mifblender-mcp setup --check --blender 5.2 (with my Blender version).
+   It should say "enabled True" and "matches this package: True".
+Then tell me to quit and reopen my AI app, open Blender, and ask you to call bl_status.
+```
+
+`--yes` skips setup's own questions, which an AI app can't answer, so the prompt has the AI ask you first.
+
+### After setup
 
 Fully quit and reopen your AI app (MCP servers load at start; on Windows also quit from the tray icon, on a Mac use
 **Cmd+Q**), open Blender, and ask:
