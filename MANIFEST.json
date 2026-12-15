@@ -1,7 +1,7 @@
 {
  "package": "mifblender-mcp",
  "version": "1.5.6",
- "sourceCommit": "ddafe64b2d310611624e27c2285f998da8099fe4",
+ "sourceCommit": "97e5ae91a7084e5360bfaa5835b7d7d2dd9d3b44",
  "sourceDirty": false,
  "tools": 759,
  "files": {
@@ -11,7 +11,7 @@
   ".github/ISSUE_TEMPLATE/bug_report.yml": "447f838e510eaa778a26ea3f0739f5df887249fd42cb77e21b7cd562daa8fe7d",
   ".github/ISSUE_TEMPLATE/config.yml": "9e0a38f04f7e9aa9664385366d4329dcb7e5d29c15bdb32dbfc793dba97a38d9",
   ".github/ISSUE_TEMPLATE/feature_request.yml": "a0918dbb62d9cffa203aacdaf578b1ecbc2a946a320716aafa743687a3d295eb",
-  ".github/linux_smoke.py": "91dad985edb6132c787d9599c489caffec78b17bf0f4d21f854cee7adf981da4",
+  ".github/linux_smoke.py": "eed46eb6236c733daa49794f6d2d2c0d2e06ea53091f8a0424e99ac415c0694a",
   ".github/release_check.py": "92172362d9de6e3f7bfa4e74a0e3a9469a51b968ff1d81d33ce515abd238e04a",
   ".github/workflows/linux.yml": "4f20a056e54bfd8750f731e5283188f1033f117c5f4e03ce7864a763d6c16c09",
   ".github/workflows/macos_smoke.yml": "b8aefee0b8e1829a0ede402c41b47706834a303042931705b89dcb79e801bfde",

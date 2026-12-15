@@ -78,6 +78,19 @@ def png_colours(path, limit=64):
     return seen
 
 
+def reply_from_blocks(content):
+    """The tool's reply from MCP content blocks. The first text block is the reply; the server may add further text blocks
+    (notes for the AI), which are not part of it, so joining them all is not JSON. A first block that is not JSON is an
+    error."""
+    texts = [b.get("text", "") for b in content if b.get("type") == "text"]
+    if not texts or not texts[0]:
+        return {"error": "the reply has no text: %s" % json.dumps(content)[:300]}
+    try:
+        return json.loads(texts[0])
+    except ValueError:
+        return {"error": texts[0][:500]}
+
+
 class Rpc:
     """Newline-delimited JSON-RPC to an MCP server on stdio."""
 
@@ -126,11 +139,7 @@ class Rpc:
         res = self.request("tools/call", {"name": "mif_call", "arguments": {"tool": tool, "args": args}}, timeout)
         reply = res.get("structuredContent")
         if not isinstance(reply, dict) or not reply:
-            text = "".join(b.get("text", "") for b in res.get("content") or [] if b.get("type") == "text")
-            try:
-                reply = json.loads(text) if text else {}
-            except ValueError:
-                reply = {"error": text[:500]}
+            reply = reply_from_blocks(res.get("content") or [])
         if isinstance(reply, dict) and isinstance(reply.get("result"), dict) and len(reply) == 1:
             reply = reply["result"]
         if res.get("isError") or not isinstance(reply, dict) or reply.get("error"):
