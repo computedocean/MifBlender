@@ -51,6 +51,9 @@
 **MifBlender lets your AI assistant work inside a running Blender**, through 759 typed, checked tools. Free for any use,
 including commercial work. No account. Everything runs on your computer.
 
+Working in Unreal Engine too? [MifBridge](https://mifshowcase.store/mifbridge?ref=mifblender-readme), its paid sibling,
+adds Unreal Engine 5.3 to 5.8 and moves your models between Blender and Unreal.
+
 ## Install
 
 With [uv](https://docs.astral.sh/uv/) installed and Blender closed:
@@ -178,7 +181,7 @@ Set these in the client's `env` block when you need them:
 - The `bl_gen_*` tools are generative: they send a prompt to a ComfyUI you run yourself, and do nothing without one. Every other
   tool builds from explicit parameters. Set `MIF_GENERATIVE=off`, or untick **Allow generative tools**, to switch them off.
 - **Pointers to MifBridge.** When an export or check for Unreal, Unity or Roblox succeeds, the reply can carry one extra field,
-  `alsoInMifBridge`: a sentence on what [MifBridge](https://mifshowcase.store/mifbridge) can do next, with its link. The link
+  `alsoInMifBridge`: a sentence on what [MifBridge](https://mifshowcase.store/mifbridge?ref=mifblender-readme) can do next, with its link. The link
   carries a fixed label such as `?ref=mifblender-unreal-export`; nothing about you or your computer is in it. It appears at
   most once per kind in a session and never beside an error. Set `MIF_HINTS=off`, or untick **Mention MifBridge where it does
   the next step** in the add-on's preferences, to switch it off.
@@ -210,6 +213,6 @@ want to share it.
 unchanged through the channels its license names; you may not sell it or publish changed copies. It is not an open source
 license. See [LICENSE.txt](https://github.com/mifsopo1/MifBlender/blob/v1.5.6/LICENSE.txt).
 
-MifBlender is the Blender half of [MifBridge](https://mifshowcase.store/mifbridge), a paid product that adds Unreal Engine 5.3 to
+MifBlender is the Blender half of [MifBridge](https://mifshowcase.store/mifbridge?ref=mifblender-readme), a paid product that adds Unreal Engine 5.3 to
 5.8 and the tools that move models between the two. MifBlender stands on its own and needs neither. Questions and bug reports:
 [open an issue](https://github.com/mifsopo1/MifBlender/issues).
