@@ -30,6 +30,7 @@ import uuid
 
 import bpy
 
+from . import drawcheck
 from .ops_common import (MifOpError, simulation_guard, get_object, reject_unknown, require_editable, rnd,
                          take, take_bool, take_float)
 
@@ -732,11 +733,18 @@ def _check_thumbnail(raw, verb):
     return bpy.path.abspath(raw)
 
 
+def _no_preview():
+    return ("no preview: Blender draws it with a graphics driver and this machine has none (%s). Pass thumbnail as the "
+            "path of an image." % drawcheck.state()["reason"])
+
+
 def _apply_thumbnail(idb, how):
     """Give a datablock its preview; returns [w, h] or None."""
     if how == "NONE":
         return None
     if how == "GENERATE":
+        if not drawcheck.can_draw():        # Blender draws previews with the graphics driver: without one it would end
+            return None
         idb.asset_generate_preview()
     else:
         img = bpy.data.images.load(how, check_existing=False)
@@ -855,6 +863,8 @@ def op_create_pose_asset(params):
         out["previewNote"] = ("no preview: from Blender 5.3 a pose preview is drawn from the scene camera and this scene "
                               "has none, so Blender shows the default action icon. Set a scene camera, or pass "
                               "thumbnail as the path of an image.")
+    if thumb == "GENERATE" and not drawcheck.can_draw():
+        out["previewNote"] = _no_preview()
     if target is not None:
         bpy.data.libraries.write(target, {act}, fake_user=True)
         bpy.data.actions.remove(act)
@@ -1113,6 +1123,8 @@ def op_mark_asset(params):
                              "NOTHING was changed." % (name, ", ".join(marking)))
         if how == "NONE":
             raise MifOpError("previewOnly needs preview true (generate) or previewImage (a file). NOTHING was changed.")
+        if how == "GENERATE" and not drawcheck.can_draw():
+            raise MifOpError(_no_preview().replace("thumbnail", "previewImage") + " NOTHING was changed.")
         size = _apply_thumbnail(idb, how)
         pv = idb.preview
         return {"datablock": idb.name, "kind": kind, "isAsset": idb.asset_data is not None, "preview": size,
@@ -1189,9 +1201,11 @@ def op_mark_asset(params):
             "catalogPath": cat[1] if cat else None, "catalogCreated": made_cat,
             "description": ad.description or None, "tags": sorted(t.name for t in ad.tags), "preview": size,
             "previewSeconds": prev_s,
-            "previewSource": None if how == "NONE" else "generated" if how == "GENERATE" else how,
+            "previewSource": None if how == "NONE" or (how == "GENERATE" and not size) else "generated" if how == "GENERATE" else how,
             "author": ad.author or None, "copyright": ad.copyright or None, "license": ad.license or None,
             "tagsRemoved": sorted(drop) if drop else [],
+            **({"previewNote": _no_preview().replace("thumbnail", "previewImage")}
+               if how == "GENERATE" and not drawcheck.can_draw() else {}),
             "note": "an asset of the CURRENT file shows in the asset browser's Current File library once saved; for "
                     "another file to use it, save this one inside an asset library's folder."}
 

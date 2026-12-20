@@ -35,7 +35,7 @@ Before you use a pack's tools for the first time, read that pack's traps in `TRA
 
 Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. No pack needs enabling first: `mif_enable_pack` only adds a pack's tools to your own list, which rewrites the cached prompt on the next request.
 
-### Blender: Lights, Cameras & World (`blender_lighting`, 43 tools)
+### Blender: Lights, Cameras & World (`blender_lighting`, 44 tools)
 
 - `bl_aim_object`: Point a Blender object's local -Z axis
 - `bl_bake_light_probe`: Bake EEVEE's light probe cache
@@ -60,6 +60,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_list_cameras`: List every camera in the Blender file and, crucially, WHICH ONE the scene ...
 - `bl_list_lights`: List every light in the Blender file with its full state
 - `bl_list_worlds`: Every Blender world datablock in the file, by name, with usesNodes, user count ...
+- `bl_look_studio`: A neutral Blender review stage in one call
 - `bl_set_camera`: Change a Blender camera that already exists, including SWITCHING which camera ...
 - `bl_set_camera_display`: What a Blender camera's VIEW shows
 - `bl_set_camera_panorama`: Configure a panoramic Blender camera
@@ -86,7 +87,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_render_offload`: Render the saved Blender scene's frames in chunks, each here or on a render ...
 - `bl_render_seats`: Probe the render seats in the person's seat config over SSH
 
-### Blender: Rendering & Output (`blender_render`, 44 tools)
+### Blender: Rendering & Output (`blender_render`, 43 tools)
 
 - `bl_add_strip`: Add a strip to Blender's sequencer
 - `bl_build_tracking_scene`: Build the compositing scene for a solved Blender camera track
@@ -104,12 +105,11 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_list_strips`: List every strip in a Blender scene's sequencer
 - `bl_list_view_layers`: Every Blender view layer, what it outputs, and whether it renders at all
 - `bl_load_clip`: Load a movie, or an image sequence from its first frame, as a Blender movie ...
-- `bl_look_studio`: A neutral Blender review stage in one call
 - `bl_orient_clip`: Orient a solved Blender movie clip
 - `bl_pick_pixel`: Which object, face and material a Blender camera sees at pixels of a render
 - `bl_preview_garment`: Render a garment alone as an asset viewer lights it
 - `bl_render_animation`: Render a frame RANGE out of process and return immediately with a jobId to poll
-- `bl_render_batch`: Render a set of Blender cameras and frames in one call, a file each, and tile ...
+- `bl_render_batch`: Render a set of Blender cameras and frames in one call, a file each, tiled into ...
 - `bl_render_info`: Everything that decides what a Blender render will look like
 - `bl_render_pixel_probe`: Why is a pixel of a Blender render dark
 - `bl_render_status`: How far an out-of-process render has actually got, measured on disk rather than ...

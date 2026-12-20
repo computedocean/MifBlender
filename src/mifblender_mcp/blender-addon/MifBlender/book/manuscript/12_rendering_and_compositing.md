@@ -110,6 +110,8 @@ What works and what doesn't:
 - **A playblast falls back.** `bl_render_viewport` makes a matching Workbench render instead, and its reply names which route ran.
 - **A person still judges the look.** A Blender with no window has nobody watching it. Render stills and look at them, as at any other time.
 
+**A computer with no graphics driver.** EEVEE and Workbench need a driver even for a background render, and without one Blender itself ends, with any unsaved work. From 1.5.7 the add-on finds out first, in a second Blender where it has to, and renders with Cycles on the CPU instead. The reply says so: `engineAsked`, `engineUsed` and `engineReason`. Grease pencil is left out of that picture and named in `notDrawn`. `no_gpu: "refuse"` refuses instead.
+
 ### Rendering on another machine
 
 Two tools render a saved scene on computers you set up yourself, called render seats. You list them in a seat config you write: each seat's address, its SSH user and the key file on this computer, the Blender program there (with the version filled in from this session's, so one entry serves every build kept there), a work folder, how many jobs it takes, and the memory it must keep free. The config lives at `~/.mifbridge/render_seats.json` unless `MIF_RENDER_SEATS` or the call names another. A seat is reached with ssh and scp and your own key, never a password prompt. Only Windows seats are built so far. Blender's own connection never leaves this computer, and its token is never sent. Load the offload pack (blender_offload in `MIF_TOOL_PACKS`) to get them.

@@ -44,6 +44,7 @@ import bpy
 import mathutils
 import mathutils.bvhtree
 
+from . import assembly
 from .ops_common import (MifOpError, bone_segment, edit_mode_stale, finite_float, finite_floats, finite_int, get_object, mesh_shape,
                          reject_unknown, require_editable, rnd, shared_data_note, take, take_bool,
                          take_float, take_int, drawn_instances, instances_note)
@@ -1797,8 +1798,8 @@ def op_set_shading(params):
                                  add-on is radians, so a value under 3.2 with a fractional part (0.6, 0.52) is
                                  REFUSED as probably radians unless `unit` is passed (found 2026-11-18: 0.6 meant
                                  as radians became 0.6 degrees, answered ok)
-      unit (str)                 "deg" (autoSmoothAngle is degrees, as always) or "rad" (it is radians and is
-                                 converted). The reply's autoSmoothAngleDeg is the angle that was set, in degrees
+      unit (str)                 "deg" or "degrees" (autoSmoothAngle is degrees, as always), "rad" or "radians" (it is
+                                 converted); unitReadAs says which it was read as. The reply's autoSmoothAngleDeg is the angle that was set, in degrees
       weightedNormals (bool)     add a Weighted Normal modifier - the fix for a bevelled corner
                                  that shades wrong no matter what the smooth flags say. It is kept
                                  BELOW any Smooth by Angle modifier (weightedNormalsMoved says when
@@ -1865,10 +1866,12 @@ def op_set_shading(params):
     angle = take_float(params, "autoSmoothAngle", default=None)
     unit = take(params, "unit", kind=str)
     if unit is not None:
-        unit = unit.strip().lower()
+        asked_unit = unit
+        unit = {"degrees": "deg", "degree": "deg", "radians": "rad", "radian": "rad"}.get(unit.strip().lower(),
+                                                                                          unit.strip().lower())
         if unit not in ("deg", "rad"):
-            raise MifOpError("unit is \"deg\" or \"rad\" (the unit of autoSmoothAngle), got %r. NOTHING was changed."
-                             % unit)
+            raise MifOpError("unit is \"deg\" or \"rad\" (the unit of autoSmoothAngle; \"degrees\" and \"radians\" are "
+                             "read too), got %r. NOTHING was changed." % asked_unit)
         if angle is None:
             raise MifOpError("unit names the unit of autoSmoothAngle, which was not passed. NOTHING was changed.")
         if unit == "rad":
@@ -2085,6 +2088,7 @@ def op_set_shading(params):
         "autoSmoothAngle": angle,
         # THE UNIT IN THE KEY: the reply echoed 0.6 with no unit when 0.6 radians was meant.
         "autoSmoothAngleDeg": angle,
+        "unitReadAs": unit,
         # WHICH ROUTE WAS TAKEN, because they are different mechanisms with different consequences:
         # the 4.1+ one adds a MODIFIER, which shows up in list_modifiers, applies in export, and can
         # be removed - none of which is true of the old property.
@@ -3050,7 +3054,7 @@ def op_mesh_crossing_report(params):
 
 
 _AUDIT_KEYS = {"bounds", "floor", "floorTolerance", "prefix", "collection", "ignore",
-               "checkOverlaps", "maxReport", "evaluated"}
+               "checkOverlaps", "maxReport", "evaluated", "allowPairs"}
 
 
 def op_audit_placement(params):
@@ -3066,10 +3070,12 @@ def op_audit_placement(params):
     13.08 - straight through an east wall at x 13.0. Nothing in the render made that obvious; a
     bounds check names it in one call.
 
-    AABB, AND SAID SO. Every test here is on world axis-aligned bounding boxes, which OVER-report
-    contact for rotated or hollow geometry - a cage and the pallet inside it share a box without
-    touching. That is the right trade for sweeping a whole scene: treat "overlaps" as a list of
-    CANDIDATES and settle the ones that matter with objects_overlap, which tests real geometry.
+    BOXES FIRST, THEN THE GEOMETRY. The bounds, floor and "overlaps" tests are on world axis-aligned
+    bounding boxes, which OVER-report contact for rotated or hollow geometry - a cage and the pallet
+    inside it share a box without touching. With checkOverlaps the pairs whose boxes meet are then tested
+    on their real triangles, in "assembly": passThrough (one goes into the other and comes out again),
+    sinksIn (goes in and stops), inside, and touchesNothing (neither touches anything nor reaches the
+    floor). Boxes alone let a wing through an engine pass as one more candidate (2026-12-15).
 
     A FLOATING OBJECT IS NOT AUTOMATICALLY WRONG. Lights, wall fixtures and anything hung read as
     floating because they are. "floor" is therefore opt-in and "ignore" takes name prefixes, so
@@ -3084,7 +3090,8 @@ def op_audit_placement(params):
       prefix (str)                only audit objects whose name starts with this.
       collection (str)            only audit objects in this collection.
       ignore (list[str])          name prefixes to skip entirely.
-      checkOverlaps (bool)        run the pairwise AABB sweep. Default false - it is O(n^2).
+      checkOverlaps (bool)        run the pairwise sweep, boxes then real triangles. Default false - it is O(n^2).
+      allowPairs [[a, b], ...]    crossings that are meant; marked allowed in assembly.passThrough.
       maxReport (int)             cap each list. Default 40.
       evaluated (bool)            measure the MODIFIER RESULT. Default true.
     """
@@ -3127,6 +3134,8 @@ def op_audit_placement(params):
     do_overlaps = take_bool(params, "checkOverlaps", default=False)
     cap = take_int(params, "maxReport", default=40)
     use_eval = take_bool(params, "evaluated", default=True)
+    if params.get("allowPairs") is not None and not do_overlaps:
+        raise MifOpError("allowPairs goes with checkOverlaps true. NOTHING was measured.")
 
     depsgraph = bpy.context.evaluated_depsgraph_get() if use_eval else None
 
@@ -3187,7 +3196,7 @@ def op_audit_placement(params):
             elif lo.z < floor - ftol:
                 sunken.append({"object": name, "depth": round(floor - lo.z, 4)})
 
-    overlaps = []
+    overlaps, together = [], None
     if do_overlaps:
         n = len(entries)
         for i in range(n):
@@ -3201,6 +3210,9 @@ def op_audit_placement(params):
                            * (min(hi_.z, hj.z) - max(li.z, lj.z)))
                     overlaps.append({"a": ni, "b": nj, "aabbVolume": round(vol, 5)})
         overlaps.sort(key=lambda d: -d["aabbVolume"])
+        allow = assembly.check_pairs(params.get("allowPairs"), [e[0] for e in entries])
+        together = assembly.report([bpy.data.objects[e[0]] for e in entries], allow, floor, use_eval, cap)
+        together["note"] = assembly.NOTE
 
     outside.sort(key=lambda d: -max(d["outsideBy"].values()))
     floating.sort(key=lambda d: -d["gap"])
@@ -3217,15 +3229,15 @@ def op_audit_placement(params):
         "sunkenTotal": len(sunken),
         "overlaps": overlaps[:cap],
         "overlapsTotal": len(overlaps),
-        "overlapNote": ("AABB candidates, not contact. A rotated or hollow pair shares a box "
-                        "without touching - confirm anything that matters with objects_overlap, "
-                        "which tests the geometry."),
+        "overlapNote": ("AABB candidates, not contact. A rotated or hollow pair shares a box without touching - "
+                        "`assembly` (with checkOverlaps) says what the geometry does, and objects_overlap where."),
+        "assembly": together,
         "notAuditedNoVertices": sorted(no_vertices)[:cap],
         "notAuditedNoVerticesTotal": len(no_vertices),
         "drawnInstances": dict(sorted(drawing.items())[:cap]),
         "instancesNote": ("%d audited object(s) draw instances - Geometry Nodes instances, particles or instancing - "
-                          "that are not part of any evaluated mesh, so no box, floor or overlap test here includes "
-                          "them (measured on every build): %s. A Realize Instances node makes them geometry."
+                          "that are not part of any evaluated mesh, so no box or floor test here includes them (measured on "
+                          "every build; `assembly` does): %s. A Realize Instances node makes them geometry."
                           % (len(drawing), ", ".join("%s (%d)" % kv for kv in sorted(drawing.items())[:10])))
         if drawing else None,
         "floorNote": None if floor is None else

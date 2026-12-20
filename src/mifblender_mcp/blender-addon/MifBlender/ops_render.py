@@ -37,6 +37,7 @@ from mathutils import Vector
 
 from . import ops_common
 from . import childproc                          # no window; one heavy job at a time under a memory ceiling
+from . import drawcheck                          # can this Blender draw at all, asked before a draw
 
 from .ops_common import (set_data_colorspace, abs_output_path, MifOpError, get_object, simulation_guard, _is_id_struct, check_output_path, check_writable_dir, finite_float, finite_floats, finite_int,
                          file_before, reject_unknown, replaced_fields, rna_properties, take,
@@ -189,6 +190,8 @@ _RENDER_KEYS = {"filePath", "output", "frame", "samples", "resolutionX", "resolu
                 # 1.5.2: a named camera for this render only; a GPU request with no device renders on the CPU only when
                 # this flag says it may
                 "camera", "allowCpuFallback",
+                # what to do where EEVEE or Workbench cannot draw (drawcheck.py): "cycles" (default) or "refuse"
+                "noGpu",
                 # REVIEW RENDERS (1.4): ops_lookdev.REVIEW_KEYS, spelt out for parity_check's static read
                 "mode", "clayColor", "wireColor", "wirePx", "silhouette", "preview", "soloLight", "castCheck",
                 "normalSpace", "reviewRegions", "reviewAsset"}
@@ -269,6 +272,24 @@ def _devices_listed(backend):
         return {d[2] for d in _cycles.available_devices(backend) if d[1] == backend}
     except Exception:                                       # noqa: BLE001 - a backend this build cannot load lists none
         return None
+
+
+def faster_backends():
+    """{backend: [device names]} for every GPU backend with a device here, OptiX before CUDA as Cycles is faster with it.
+    Read with _cycles, as above, so no preference is touched."""
+    try:
+        import _cycles                                      # noqa: PLC0415 - Blender's own module, Cycles on
+    except Exception:                                       # noqa: BLE001 - a build without Cycles has none
+        return {}
+    out = {}
+    for b in sorted(_STILL_BACKENDS[1:], key=lambda b: b != "OPTIX"):
+        try:
+            names = [d[0] for d in _cycles.available_devices(b) if d[1] == b]
+        except Exception:                                   # noqa: BLE001 - a backend this build cannot load lists none
+            names = []
+        if names:
+            out[b] = names
+    return out
 
 
 def cycles_device_state(sc):
@@ -670,6 +691,137 @@ def _region_rects(regions, aw, ah, orig, tail):
     return out
 
 
+def _mask_box(np, mask):
+    """[x0, y0, x1, y1] (pixel edges from the top left) of a bottom-row-first mask's subject, or None when empty."""
+    ys, xs = np.nonzero(mask)
+    if not len(xs):
+        return None
+    h = mask.shape[0]
+    return [int(xs.min()), h - 1 - int(ys.max()), int(xs.max()) + 1, h - int(ys.min())]
+
+
+def _box_rect(frac, box, aw, ah):
+    """A fraction box [x0, y0, x1, y1] of a subject box, as whole pixels [c0, r0, c1, r1] from the top left, clipped to
+    the grid; None when it covers no pixel."""
+    bx0, by0, bx1, by1 = box
+    bw, bh = bx1 - bx0, by1 - by0
+    c0 = int(math.floor(bx0 + frac[0] * bw + 1e-9))
+    c1 = int(math.ceil(bx0 + frac[2] * bw - 1e-9))
+    r0 = int(math.floor(by0 + frac[1] * bh + 1e-9))
+    r1 = int(math.ceil(by0 + frac[3] * bh - 1e-9))
+    c0, r0, c1, r1 = max(0, c0), max(0, r0), min(aw, c1), min(ah, r1)
+    return [c0, r0, c1, r1] if c1 > c0 and r1 > r0 else None
+
+
+def _colour_stats(np, a, b, am, bm):
+    """Colour over the pixels that are subject in BOTH masks: each side's mean R, G, B (0-1 as the files store them),
+    the mean |image - reference| over R, G and B, and the image's mean luma less the reference's (negative: the image
+    is darker). lumaNcc is the correlation of the two lumas over those pixels (-1 to 1): it ignores a change of
+    brightness or contrast, so it answers "are the light and dark parts in the same places" - a belt one band too low
+    scores low even when both sides have the same mean colour. null when either side is flat (no structure to
+    correlate) or fewer than 16 pixels are shared. sharedPixels 0 gives nulls, never a number."""
+    shared = am & bm
+    n = int(shared.sum())
+    if not n:
+        return {"sharedPixels": 0, "meanRgb": None, "meanAbsDiffRgb": None, "lumaDiff": None, "lumaNcc": None}
+    ar, br = a[..., :3][shared], b[..., :3][shared]
+    la, lb = _luma(ar), _luma(br)
+    ncc = None
+    if n >= 16:
+        da, db = la - la.mean(), lb - lb.mean()
+        sa, sb = float(np.sqrt((da * da).mean())), float(np.sqrt((db * db).mean()))
+        if sa > 1e-4 and sb > 1e-4:
+            ncc = round(float((da * db).mean()) / (sa * sb), 4)
+    return {"sharedPixels": n,
+            "meanRgb": {"image": [round(float(v), 4) for v in ar.mean(axis=0)],
+                        "reference": [round(float(v), 4) for v in br.mean(axis=0)]},
+            "meanAbsDiffRgb": round(float(np.abs(ar - br).mean()), 4),
+            "lumaDiff": round(float((la - lb).mean()), 4), "lumaNcc": ncc}
+
+
+def _resize_crop(np, arr, w, h):
+    """An (H, W) or (H, W, C) crop resampled bilinearly to (h, w)."""
+    from .ops_image import _resample
+    if arr.shape[:2] == (h, w):
+        return arr.astype(np.float64)
+    if arr.ndim == 2:
+        return _resample(np, arr.astype(np.float64), w, h).astype(np.float64)
+    return np.stack([_resample(np, arr[..., c].astype(np.float64), w, h) for c in range(arr.shape[2])],
+                    axis=-1).astype(np.float64)
+
+
+def _score_region(np, a, b, a_mask, b_mask, a_rect, b_rect, rfit):
+    """One region: the reference's pixels in b_rect against the image's in a_rect, the image crop stretched to the
+    reference crop's size when the two differ (normalize 'bbox': one fraction of two subject boxes of different
+    proportions). rfit {rotation, mirror, margin}: the image crop is taken margin wider on every side and the rigid fit
+    places it on the reference crop before scoring. Returns the row's fields."""
+    ah, aw_ = a_mask.shape
+    c0, r0, c1, r1 = b_rect
+    rw, rh = c1 - c0, r1 - r0
+    bm = b_mask[ah - r1:ah - r0, c0:c1]
+    bc = b[ah - r1:ah - r0, c0:c1]
+    ic0, ir0, ic1, ir1 = a_rect
+    iw, ih = ic1 - ic0, ir1 - ir0
+    sx, sy = rw / float(iw), rh / float(ih)
+    am = _resize_crop(np, a_mask[ah - ir1:ah - ir0, ic0:ic1].astype(np.float64), rw, rh) > 0.5
+    ac = _resize_crop(np, a[ah - ir1:ah - ir0, ic0:ic1], rw, rh)
+    out = {}
+    if (iw, ih) != (rw, rh):
+        out["imageStretch"] = [round(sx, 4), round(sy, 4)]
+    if rfit is not None:
+        u0 = int((am | bm).sum())
+        before = round(float((am & bm).sum()) / u0, 4) if u0 else None
+        mx, my = int(math.ceil(rfit["margin"] * iw)), int(math.ceil(rfit["margin"] * ih))
+        # array rows (bottom first) of the image rect, and the rect grown by the margin and clipped to the grid
+        ar0 = ah - ir1
+        e_c0, e_c1 = max(0, ic0 - mx), min(aw_, ic1 + mx)
+        e_r0, e_r1 = max(0, ar0 - my), min(ah, ah - ir0 + my)
+        ew = max(1, int(round((e_c1 - e_c0) * sx)))
+        eh = max(1, int(round((e_r1 - e_r0) * sy)))
+        ksx, ksy = ew / float(e_c1 - e_c0), eh / float(e_r1 - e_r0)
+        em = _resize_crop(np, a_mask[e_r0:e_r1, e_c0:e_c1].astype(np.float64), ew, eh) > 0.5
+        ec = _resize_crop(np, a[e_r0:e_r1, e_c0:e_c1], ew, eh)
+        if not em.any() or not bm.any():
+            out["fit"] = {"applied": False, "iouBefore": before,
+                          "note": "not fitted: the %s has no subject pixel in this region's crop"
+                                  % ("image" if not em.any() else "reference")}
+        else:
+            # THE PIVOTS ARE THE TWO RECTS' CENTRES and the start scale 1, not the crops' centroids and area ratio:
+            # the margin brings neighbouring parts into the image crop that the reference crop does not hold
+            c_img = ((ic0 - e_c0 + iw / 2.0) * ksx, (ar0 - e_r0 + ih / 2.0) * ksy)
+            c_ref = (rw / 2.0, rh / 2.0)
+            fr, _after = _rigid_fit(np, em, bm, rfit, init=(c_img, c_ref, 1.0))
+            ci, cr, th, sc_, tx, ty, mir = fr.pop("_m")
+            mx_, my_ = _rigid_map(np, bm.shape, ci, cr, th, sc_, tx, ty, mir)
+            am = _rigid_sample(np, em.astype(np.float64), mx_, my_) > 0.5
+            ac = _rigid_sample(np, ec, mx_, my_)
+            out["fit"] = {"applied": True, "angle": fr["angle"], "scale": fr["scale"], "shift": fr["shift"],
+                          "mirrored": fr["mirrored"], "iouBefore": before, "angleOnRangeEdge": fr["angleOnRangeEdge"],
+                          "margin": rfit["margin"], "rotationRange": fr["rotationRange"], "mirror": fr["mirror"],
+                          "evaluations": fr["evaluations"]}
+    ri, ru = int((am & bm).sum()), int((am | bm).sum())
+    out.update({"silhouetteIoU": round(ri / float(ru), 4) if ru else None,
+                "missingPixels": int((bm & ~am).sum()), "extraPixels": int((am & ~bm).sum()),
+                "subjectPixels": {"image": int(am.sum()), "reference": int(bm.sum())}})
+    out.update(_colour_stats(np, ac, bc, am, bm))
+    return out
+
+
+def _region_pass(row, test):
+    """passed and failing for a region row against {iou: min, meanAbsDiffRgb: max, lumaNcc: min}. No shared pixel
+    never passes, and a lumaNcc test fails on a null (a flat side has no structure to agree with)."""
+    failing = []
+    if not row["sharedPixels"]:
+        failing.append("sharedPixels")
+    if "iou" in test and (row["silhouetteIoU"] is None or row["silhouetteIoU"] < test["iou"]):
+        failing.append("iou")
+    if "meanAbsDiffRgb" in test and (row["meanAbsDiffRgb"] is None or row["meanAbsDiffRgb"] > test["meanAbsDiffRgb"]):
+        failing.append("meanAbsDiffRgb")
+    if "lumaNcc" in test and (row["lumaNcc"] is None or row["lumaNcc"] < test["lumaNcc"]):
+        failing.append("lumaNcc")
+    return {"pass": dict(test), "passed": not failing, "failing": failing}
+
+
 def _bbox_square(np, rgba, mask, px):
     """(rgba, mask, box) - the subject cut out by its mask's bounding box, padded to a square around its centre with
     empty transparent pixels, and resampled to px x px. box is [x0, y0, x1, y1] from the top left in the side's own
@@ -761,16 +913,22 @@ def _rigid_map(np, shape, c_img, c_ref, theta, scale, tx, ty, mirror):
     return qx + c_img[0], qy + c_img[1]
 
 
-def _rigid_fit(np, a_mask, b_mask, fit):
+def _rigid_fit(np, a_mask, b_mask, fit, init=None):
     """The rotation (within fit's range), one uniform scale, a shift and optionally a mirror that put the image's mask
     best on the reference's - never an affine, which would bend the painting toward the model and hide the gaps
     (FOUND 2026-12-03: a render whose camera sat a few degrees off the painting scored low for the pose, not the
-    shape). Returns (params dict, IoU after)."""
+    shape). Returns (params dict, IoU after).
+
+    init (c_img, c_ref, s0) pins the pivot pair and the starting scale instead of the masks' centroids and area ratio -
+    a region's image crop carries a margin of neighbouring parts, which would pull both off."""
     ys, xs = np.nonzero(a_mask)
     yb, xb = np.nonzero(b_mask)
-    c_img = (float(xs.mean()) + 0.5, float(ys.mean()) + 0.5)
-    c_ref = (float(xb.mean()) + 0.5, float(yb.mean()) + 0.5)
-    s0 = math.sqrt(len(xb) / float(len(xs)))
+    if init is not None:
+        c_img, c_ref, s0 = init
+    else:
+        c_img = (float(xs.mean()) + 0.5, float(ys.mean()) + 0.5)
+        c_ref = (float(xb.mean()) + 0.5, float(yb.mean()) + 0.5)
+        s0 = math.sqrt(len(xb) / float(len(xs)))
     am = a_mask.astype(np.float64)
     tried = [0]
 
@@ -817,7 +975,7 @@ def _rigid_fit(np, a_mask, b_mask, fit):
 
 
 def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, key, img_key=None, regions=None,
-                 rows=None, normalize="frame", edge_band=2, fit=None):
+                 rows=None, normalize="frame", edge_band=2, fit=None, key_own=True, outline=False):
     """One image against one reference: the scores, the masks and the RGB, for the reply and the overlay.
 
     key keys the reference's background and img_key the image's (False: that side is not keyed); regions are scored
@@ -863,11 +1021,17 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
     opaque = [label for label, has in (("image", a_has_alpha), ("reference", b_has_alpha)) if not has]
     if ref_mask_path:
         b_mask, b_src = _mask_from_file(ref_mask_path, bw, bh, "", enlarge=enlarge)
-    elif key:
+    # A REFERENCE WITH REAL ALPHA KEEPS IT over the call's shared subjectKey, as the image does (FOUND 2026-12-17): two
+    # transparent renders of one model scored with subjectKey set for a painted sheet keyed the reference's black
+    # trousers off as "background" and read region IoU 0.83 for two masks that were identical. Only the reference's
+    # own key (referenceSubjectKey, key_own) still keys a reference that has transparency.
+    elif key and (key_own or not b_has_alpha):
         b_mask, key_report = _key_mask(b, key)
         b_src = "subjectKey (%s distance from the background over %g)" % (key["mode"], key["tolerance"])
     elif b_has_alpha:
-        b_mask, b_src = b[..., 3] > 0.5, "alpha"
+        b_mask, b_src = b[..., 3] > 0.5, ("alpha" if not key else
+                                          "alpha (its transparency outranks the shared subjectKey; "
+                                          "referenceSubjectKey keys it anyway)")
     else:
         b_mask, b_src = b_luma > thresh, "luminance > %.3f" % thresh
     # THE IMAGE IS KEYED TOO (2026-12-02): with two opaque images - a render on a grey world against a painted
@@ -885,7 +1049,7 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
         a_src = "subjectKey (%s distance from the background over %g)" % (img_key["mode"], img_key["tolerance"])
     else:
         a_mask, a_src = a_luma > thresh, "luminance > %.3f" % thresh
-    if not ref_mask_path and not key and not img_mask_path and img_key_report is None:
+    if not ref_mask_path and key_report is None and not img_mask_path and img_key_report is None:
         if use_alpha:
             mask_source = "alpha (both images have transparency, which is a better mask than a threshold)"
         else:
@@ -1027,30 +1191,70 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
         row["rows"] = _rows_report(a_mask, b_mask, rows, aw, ah)
     if edge_band is not None and b_mask.any():
         row["edgeNoise"] = _edge_noise(np, a_mask, b_mask, edge_band)
+    if outline:
+        row["outline"] = _outline_px(np, a_mask, b_mask)
+    # COLOUR OVER THE SHARED SUBJECT (2026-12-17): meanAbsDiff above is luma over the whole grid, background included,
+    # so it could not say "the coat is darker than the painting"; these read only pixels both masks call subject
+    row.update(_colour_stats(np, a, b, a_mask, b_mask))
     # NAMED REGIONS (2026-12-02): a whole-frame IoU of 0.988 hid joins that were wrong in kind - an arch's tip and the
     # roof it sits on. Each region is scored on its own: IoU, missing and extra pixels inside its box.
-    rects = _region_rects(regions, aw, ah, orig[0], "No comparison was performed.")
-    if rects:
+    # IN THE SUBJECT'S BOX (2026-12-17): with normalize 'bbox' a region is a fraction of the REFERENCE subject's box,
+    # and the image side takes the same fraction of ITS subject's box (after any fit), so one fraction picks one body
+    # part on both when a render and a painted sheet differ in framing and proportion.
+    tail = "No comparison was performed."
+    rect_rows = []
+    if regions and normalize == "bbox":
+        b_box, a_box = _mask_box(np, b_mask), _mask_box(np, a_mask)
+        if b_box is None or a_box is None:
+            raise MifOpError("regions with normalize 'bbox' are fractions of each subject's box, and the %s's mask is "
+                             "empty in the compared square. %s" % ("reference" if b_box is None else "image", tail))
+        for rg in regions:
+            br_, ar_ = _box_rect(rg["box"], b_box, aw, ah), _box_rect(rg["box"], a_box, aw, ah)
+            if br_ is None or ar_ is None:
+                raise MifOpError("region '%s' (%s of the subject's box) covers no pixel of the %s at the compare size "
+                                 "%dx%d. %s" % (rg["name"], rg["box"], "reference" if br_ is None else "image", aw,
+                                                ah, tail))
+            rect_rows.append((rg, br_, ar_))
+        row["regionBoxes"] = {"reference": b_box, "image": a_box,
+                              "note": "each side's subject box in the compared square ([x0, y0, x1, y1] from the top "
+                                      "left, after any fit); a region box is a fraction of these"}
+    else:
+        by_name = {rg["name"]: rg for rg in regions or ()}
+        for name, _box, _units, px_box, _sl in _region_rects(regions, aw, ah, orig[0], tail):
+            rect_rows.append((by_name[name], px_box, px_box))
+    if rect_rows:
         rrows = []
-        for name, box, units, px_box, (rs, cs) in rects:
-            am, bm = a_mask[rs, cs], b_mask[rs, cs]
-            ri, ru = int((am & bm).sum()), int((am | bm).sum())
-            rrows.append({"name": name, "box": box, "units": units, "comparedBox": px_box,
-                          "silhouetteIoU": round(ri / float(ru), 4) if ru else None,
-                          "missingPixels": int((bm & ~am).sum()), "extraPixels": int((am & ~bm).sum()),
-                          "subjectPixels": {"image": int(am.sum()), "reference": int(bm.sum())},
-                          **({} if ru else {"note": "neither mask has a subject pixel inside this box"})})
+        for rg, br_, ar_ in rect_rows:
+            sc = _score_region(np, a, b, a_mask, b_mask, ar_, br_, rg.get("fit"))
+            r_ = {"name": rg["name"], "box": rg["box"], "units": rg["units"], "comparedBox": br_}
+            if ar_ != br_:
+                r_["imageComparedBox"] = ar_
+            r_.update(sc)
+            if not sc["subjectPixels"]["image"] and not sc["subjectPixels"]["reference"]:
+                r_["note"] = "neither mask has a subject pixel inside this box"
+            elif not sc["sharedPixels"]:
+                r_["note"] = "no pixel in this box is subject in both masks, so it has no colour to compare"
+            if rg.get("pass") is not None:
+                r_.update(_region_pass(r_, rg["pass"]))
+            rrows.append(r_)
         row["regions"] = rrows
         scored = [r for r in rrows if r["silhouetteIoU"] is not None]
         row["worstRegion"] = min(scored, key=lambda r: r["silhouetteIoU"])["name"] if scored else None
-    return row, (a, b, a_mask, b_mask, [r[3] for r in rects])
+        tested = [r for r in rrows if "passed" in r]
+        if tested:
+            row["regionsPassed"] = sum(1 for r in tested if r["passed"])
+            row["regionsFailed"] = sum(1 for r in tested if not r["passed"])
+            row["failedRegions"] = [r["name"] for r in tested if not r["passed"]]
+    return row, (a, b, a_mask, b_mask, [r[1] for r in rect_rows])
 
 
-def _write_overlay(path, tiles, style="side", opacity=0.5):
+def _write_overlay(path, tiles, style="side", opacity=0.5, colour_diff=False):
     """One row per view, top to bottom: the image, the reference, and the overlay - both gray, missing (in the
     reference, not the image) red, extra (in the image, not the reference) cyan. style 'over' (2026-12-11): the image
     drawn ON the reference at opacity with the reference's outline orange and the image's green, beside the overlay -
-    a reviewer sees the model on the art, not beside it."""
+    a reviewer sees the model on the art, not beside it. colour_diff (2026-12-17) adds a last tile: |image - reference|
+    over R, G and B where both are subject, black for the same colour and white for 0.25 or more, the rest dark blue -
+    the colour and shading misses INSIDE the outline, which the gray / red / cyan map cannot show."""
     import numpy as np                                   # noqa: PLC0415
     rows = []
     gap = 4
@@ -1076,10 +1280,15 @@ def _write_overlay(path, tiles, style="side", opacity=0.5):
             ov[bot:top + 1, c0] = ov[bot:top + 1, c1 - 1] = (1.0, 0.9, 0.1)
             ov[top, c0:c1] = ov[bot, c0:c1] = (1.0, 0.9, 0.1)
         sep = np.full((h, gap, 3), 0.5, dtype=np.float32)
-        if style == "over":
-            rows.append(np.concatenate([comp, sep, ov], axis=1))
-        else:
-            rows.append(np.concatenate([over_dark(a), sep, over_dark(b), sep, ov], axis=1))
+        row = [comp, sep, ov] if style == "over" else [over_dark(a), sep, over_dark(b), sep, ov]
+        if colour_diff:
+            cd = np.zeros((h, w, 3), dtype=np.float32)
+            cd[...] = (0.05, 0.07, 0.22)
+            both = am & bm
+            d = np.clip(np.abs(a[..., :3] - b[..., :3]).mean(axis=-1) / 0.25, 0.0, 1.0).astype(np.float32)
+            cd[both] = d[both][:, None]
+            row += [sep, cd]
+        rows.append(np.concatenate(row, axis=1))
     width = max(r.shape[1] for r in rows)
     padded = []
     for r in rows:
@@ -1109,21 +1318,36 @@ def _write_overlay(path, tiles, style="side", opacity=0.5):
         bpy.data.images.remove(img)
     return {"path": path, "width": ww, "height": hh, "bytes": os.path.getsize(path) if os.path.isfile(path) else 0,
             "layout": ("one row per view, top to bottom: the image at %g opacity on the reference | overlay" % opacity
-                       if style == "over" else "one row per view, top to bottom: image | reference | overlay"),
+                       if style == "over" else "one row per view, top to bottom: image | reference | overlay")
+                      + (" | colour difference" if colour_diff else ""),
             "style": style,
             "legend": dict({"gray": "in both", "red": "missing - in the reference, not the image",
                             "cyan": "extra - in the image, not the reference", "yellow": "a region's box"},
                            **({"orange": "the reference's outline", "green": "the image's outline",
                                "white": "both outlines on the same pixel"}
-                              if style == "over" else {}))}
+                              if style == "over" else {}),
+                           **({"colourDifference": "black: the same colour, white: 0.25 or more apart (mean of R, G, "
+                                                   "B), dark blue: not subject in both"} if colour_diff else {}))}
+
+
+def _write_report(out, path):
+    """The reply, written to path as JSON when a report was asked for; the reply gains report {path, bytes}."""
+    if path is None:
+        return out
+    import json                                          # noqa: PLC0415
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, indent=1, default=str)
+    out["report"] = {"path": path, "bytes": os.path.getsize(path)}
+    return out
 
 
 _COMPARE_KEYS = {"image", "reference", "comparePx", "threshold", "referenceMask", "imageMask", "subjectKey", "views",
                  "overlay", "overwrite", "imageSubjectKey", "referenceSubjectKey", "regions", "fullResolution",
                  "differenceImage", "rows", "normalize", "edgeBand", "candidates", "fit", "overlayStyle",
-                 "overlayOpacity", "landmarks"}
+                 "overlayOpacity", "overlayDifference", "landmarks", "report", "camera", "subject", "subjectDistance"}
 _VIEW_KEYS = {"name", "image", "reference", "referenceMask", "imageMask", "subjectKey", "threshold", "imageSubjectKey",
-              "referenceSubjectKey", "regions", "rows", "normalize", "weight", "fit"}
+              "referenceSubjectKey", "regions", "rows", "normalize", "weight", "fit", "camera", "subject",
+              "subjectDistance"}
 _FIT_KEYS = {"mode", "rotation", "mirror"}
 _CANDIDATE_KEYS = {"name", "views"}
 _CANDIDATE_VIEW_KEYS = {"name", "image", "imageMask", "imageSubjectKey"}
@@ -1173,7 +1397,9 @@ def _parse_normalize(raw, tail, where="normalize"):
         raise MifOpError("%s is 'frame' (pixel for pixel, the default) or 'bbox' (each side cut to its subject's box "
                          "and padded to a square: shape against shape), got %r. %s" % (where, raw, tail))
     return raw
-_REGION_KEYS = {"name", "box", "units"}
+_REGION_KEYS = {"name", "box", "units", "fit", "pass"}
+_REGION_PASS_KEYS = {"iou", "meanAbsDiffRgb", "lumaNcc"}
+_REGION_FIT_MARGIN = 0.25
 _FULLRES_MAX_PIXELS = 64 * 1024 * 1024     # a design choice: two RGBA float64 copies of this are 4 GB
 
 
@@ -1188,7 +1414,8 @@ def _parse_regions(raw, tail, where="regions"):
             raise MifOpError("%s[%d] is {name, box: [x0, y0, x1, y1], units}. %s" % (where, i, tail))
         bad = sorted(k for k in rg if k not in _REGION_KEYS)
         if bad:
-            raise MifOpError("%s[%d] takes name, box and units; %s is not one. %s" % (where, i, ", ".join(bad), tail))
+            raise MifOpError("%s[%d] takes %s; %s is not one. %s" % (where, i, ", ".join(sorted(_REGION_KEYS)),
+                                                                   ", ".join(bad), tail))
         name = str(rg.get("name") or "region%d" % i)
         if name in seen:
             raise MifOpError("%s names '%s' twice. %s" % (where, name, tail))
@@ -1205,7 +1432,52 @@ def _parse_regions(raw, tail, where="regions"):
         if box[2] <= box[0] or box[3] <= box[1] or min(box) < 0 or (units == "fraction" and max(box) > 1.0):
             raise MifOpError("%s[%d].box %s is not [x0, y0, x1, y1] with x0 < x1 and y0 < y1 inside the frame (%s). %s"
                              % (where, i, box, units, tail))
-        out.append({"name": name, "box": box, "units": units})
+        out.append({"name": name, "box": box, "units": units,
+                    "fit": _parse_region_fit(rg.get("fit"), tail, "%s[%d].fit" % (where, i)),
+                    "pass": _parse_region_pass(rg.get("pass"), tail, "%s[%d].pass" % (where, i))})
+    return out
+
+
+def _parse_region_fit(raw, tail, where):
+    """A region's own rigid fit: 'rigid' or {mode, rotation, mirror, margin} - the whole fit's keys and margin, the
+    share of the image box added on every side of the image crop (default 0.25)."""
+    if raw is None or raw is False or raw == "none":
+        return None
+    margin = _REGION_FIT_MARGIN
+    if isinstance(raw, dict) and "margin" in raw:
+        raw = dict(raw)
+        m = raw.pop("margin")
+        if isinstance(m, bool) or not isinstance(m, (int, float)):
+            raise MifOpError("%s.margin is a share of the region's image box, 0-1 (default 0.25), got %r. %s"
+                             % (where, m, tail))
+        margin = finite_float(m, where + ".margin")
+        if not 0.0 <= margin <= 1.0:
+            raise MifOpError("%s.margin is 0-1 (a share of the region's image box on every side), got %g. %s"
+                             % (where, margin, tail))
+    spec = _parse_fit(raw, tail, where)
+    spec["margin"] = margin
+    return spec
+
+
+def _parse_region_pass(raw, tail, where):
+    """{iou: the lowest silhouetteIoU that passes, meanAbsDiffRgb: the highest that passes, lumaNcc: the lowest that
+    passes} - at least one."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not raw:
+        raise MifOpError("%s is {iou: min 0-1, meanAbsDiffRgb: max 0-1, lumaNcc: min 0-1}, at least one, got %r. %s"
+                         % (where, raw, tail))
+    bad = sorted(k for k in raw if k not in _REGION_PASS_KEYS)
+    if bad:
+        raise MifOpError("%s takes iou, meanAbsDiffRgb and lumaNcc; %s is not one. %s" % (where, ", ".join(bad), tail))
+    out = {}
+    for k, v in raw.items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise MifOpError("%s.%s is a number 0-1, got %r. %s" % (where, k, v, tail))
+        v = finite_float(v, "%s.%s" % (where, k))
+        if not 0.0 <= v <= 1.0:
+            raise MifOpError("%s.%s is 0-1, got %g. %s" % (where, k, v, tail))
+        out[k] = v
     return out
 
 
@@ -1438,6 +1710,144 @@ def _lm_run(lm, tail):
                     "or short of (-) the traced tip). Precision is one cell"}
 
 
+def _outline_px(np, a_mask, b_mask):
+    """How far the image's outline lies from the reference's, in pixels of the compared grid: each side of the two
+    subject boxes (positive: the image reaches past the reference there), and every outline pixel's distance to the
+    other mask's nearest outline pixel, both ways (mean, 95th percentile, max). None where a mask is empty."""
+    a_box, b_box = _mask_box(np, a_mask), _mask_box(np, b_mask)
+    if a_box is None or b_box is None:
+        return {"sides": None, "imageToReference": None, "referenceToImage": None,
+                "note": "the %s mask is empty, so there is no outline to measure" % ("image" if a_box is None
+                                                                                     else "reference")}
+    sides = {"left": b_box[0] - a_box[0], "right": a_box[2] - b_box[2], "top": b_box[1] - a_box[1],
+             "bottom": a_box[3] - b_box[3]}
+
+    def edge_pts(m):
+        ys, xs = np.nonzero(m & ~_erode(m, 1))
+        return np.stack([xs + 0.5, ys + 0.5], axis=1).astype(np.float64)
+    pa, pb = edge_pts(a_mask), edge_pts(b_mask)
+
+    def nearest(src, dst):
+        out = np.empty(len(src))
+        for i in range(0, len(src), 1024):                # chunks keep the distance table small at 512 px
+            d = src[i:i + 1024, None, :] - dst[None, :, :]
+            out[i:i + 1024] = np.sqrt((d * d).sum(axis=2).min(axis=1))
+        return out
+
+    def stats(d):
+        return {"mean": round(float(d.mean()), 3), "p95": round(float(np.percentile(d, 95)), 3),
+                "max": round(float(d.max()), 3), "points": int(len(d))}
+    return {"sides": sides, "imageToReference": stats(nearest(pa, pb)), "referenceToImage": stats(nearest(pb, pa)),
+            "units": "pixels of comparedAt",
+            "note": "sides: each side of the image subject's box against the reference's (positive reaches past it, "
+                    "negative falls short). imageToReference: each image outline pixel's distance to the reference's "
+                    "outline; its max is how far the worst stretch of outline is off"}
+
+
+def _parse_scale_camera(spec, where, tail):
+    """(camera name or None for the scene's, subject name, subject distance) from {camera, subject, subjectDistance}."""
+    cam = spec.get("camera")
+    if cam is True:
+        cam = None
+    elif not isinstance(cam, str) or not cam.strip():
+        raise MifOpError("%scamera names the camera the image was rendered through (or true for the scene's camera), "
+                         "so outline errors come back in scene units too; got %r. %s" % (where, cam, tail))
+    subj = spec.get("subject")
+    if subj is not None and (not isinstance(subj, str) or not subj.strip()):
+        raise MifOpError("%ssubject is the object a perspective camera's scale is taken at, got %r. %s"
+                         % (where, subj, tail))
+    dist = spec.get("subjectDistance")
+    if dist is not None:
+        dist = finite_float(dist, "%ssubjectDistance" % where)
+        if dist <= 0:
+            raise MifOpError("%ssubjectDistance is the distance in scene units from the camera to the subject along "
+                             "its view, above 0, got %g. %s" % (where, dist, tail))
+    return cam, subj, dist
+
+
+def _scene_scale(cam_name, subj, dist, aw, ah, tail):
+    """Scene units per pixel of a compared grid aw x ah that is the whole frame of the camera: the orthographic scale,
+    or the lens and the subject's distance, over the pixels of the dimension the sensor fit spans."""
+    sc = bpy.context.scene
+    cam = get_object(cam_name) if cam_name else sc.camera
+    if cam is None or cam.type != "CAMERA":
+        raise MifOpError("camera %s is not a camera%s. %s" % (repr(cam_name) if cam_name else "(the scene's)",
+                                                             "" if cam_name else " - the scene has none; name one",
+                                                             tail))
+    r = sc.render
+    if abs(float(r.pixel_aspect_x) - float(r.pixel_aspect_y)) > 1e-6:
+        raise MifOpError("the scene renders non-square pixels (pixel aspect %g x %g), so one pixel is not one length "
+                         "across and down. %s" % (r.pixel_aspect_x, r.pixel_aspect_y, tail))
+    rx, ry = float(r.resolution_x), float(r.resolution_y)
+    if abs((aw / float(ah)) / (rx / ry) - 1.0) > 0.02:
+        raise MifOpError("the compared grid is %dx%d and %s frames %dx%d: a different aspect, so the image is not that "
+                         "camera's whole frame and its pixels have no length. %s"
+                         % (aw, ah, cam.name, int(rx), int(ry), tail))
+    data = cam.data
+    fit = data.sensor_fit
+    across = fit == "HORIZONTAL" or (fit == "AUTO" and rx >= ry)
+    grid_px = aw if across else ah
+    out = {"camera": cam.name, "type": data.type, "sensorFit": fit,
+           "spans": "width" if across else "height", "gridPixels": grid_px}
+    if data.type == "ORTHO":
+        span = float(data.ortho_scale)
+        out["from"] = "ortho_scale %g over %d px" % (span, grid_px)
+    elif data.type == "PERSP":
+        if dist is None:
+            if not subj:
+                raise MifOpError("%s is a perspective camera: its scale depends on how far the subject is - pass "
+                                 "subject (an object) or subjectDistance (scene units). %s" % (cam.name, tail))
+            obj = get_object(subj)
+            corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+            centre = sum(corners, Vector((0.0, 0.0, 0.0))) / 8.0
+            view = cam.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))
+            dist = float((centre - cam.matrix_world.translation).dot(view.normalized()))
+            if dist <= 0:
+                raise MifOpError("%s's centre is behind %s. %s" % (obj.name, cam.name, tail))
+            out["subject"] = obj.name
+        sensor = float(data.sensor_height if fit == "VERTICAL" else data.sensor_width)
+        span = dist * sensor / float(data.lens)
+        out["subjectDistance"] = round(dist, 6)
+        out["from"] = "lens %g mm, sensor %g mm, distance %g over %d px" % (data.lens, sensor, dist, grid_px)
+    else:
+        raise MifOpError("%s is a %s camera; scene units come from an orthographic or perspective one. %s"
+                         % (cam.name, data.type, tail))
+    upp = span / float(grid_px)
+    cm = float(sc.unit_settings.scale_length) * 100.0
+    out.update({"unitsPerPixel": round(upp, 8), "cmPerUnit": round(cm, 6), "cmPerPixel": round(upp * cm, 6)})
+    return out
+
+
+def _outline_units(row, scale):
+    """row's outline, rows and edge band in scene units and cm beside its pixels."""
+    upp, cm = scale["unitsPerPixel"], scale["cmPerUnit"]
+
+    def u(v):
+        return None if v is None else round(v * upp, 6)
+
+    def c(v):
+        return None if v is None else round(v * upp * cm, 4)
+    out = dict(scale)
+    ol = row.get("outline") or {}
+    if ol.get("sides") is not None:
+        out["sides"] = {k: u(v) for k, v in ol["sides"].items()}
+        out["sidesCm"] = {k: c(v) for k, v in ol["sides"].items()}
+        for k in ("imageToReference", "referenceToImage"):
+            out[k] = {m: u(ol[k][m]) for m in ("mean", "p95", "max")}
+            out[k + "Cm"] = {m: c(ol[k][m]) for m in ("mean", "p95", "max")}
+    if row.get("rows"):
+        out["rows"] = [{"row": rr["row"], "imageWidth": u(rr["imageWidth"]), "referenceWidth": u(rr["referenceWidth"]),
+                        "widthDiff": u(rr["widthDiff"]), "widthDiffCm": c(rr["widthDiff"])}
+                       for rr in row["rows"] if "widthDiff" in rr]
+    en = row.get("edgeNoise")
+    if en:
+        out["edgeBand"] = {"bandWidth": u(en["bandPx"]), "bandWidthCm": c(en["bandPx"])}
+    out["note"] = ("pixels of comparedAt times unitsPerPixel (from: how it was worked out); cm uses the scene's unit "
+                   "scale. Precision is one compared pixel (cmPerPixel): raise comparePx for finer. With fit, lengths are on the "
+                   "reference's grid")
+    row["sceneUnits"] = out
+
+
 def op_compare_to_reference(params):
     """How close is an image to a reference? Two numbers, because they fail differently.
 
@@ -1470,10 +1880,22 @@ def op_compare_to_reference(params):
       overwrite (bool)           default true for the overlay file
       imageSubjectKey (dict|false)     (2026-12-02) the image's own key; default: subjectKey keys an OPAQUE image too
                                  (an image with alpha keeps its alpha); false keeps the luminance threshold
-      referenceSubjectKey (dict|false) the reference's own key, over subjectKey; false: not keyed
-      regions (list)             (2026-12-02) [{name, box: [x0, y0, x1, y1], units}] from the top left, in fractions of
-                                 the frame or the image's own pixels (units default: fraction when every value is
-                                 within 0-1): each scored on its own (IoU, missing, extra) and drawn on the overlay
+      referenceSubjectKey (dict|false) the reference's own key, over subjectKey; false: not keyed. (2026-12-17) A
+                                 reference with real alpha keeps it over subjectKey; only this keys it anyway
+      regions (list)             (2026-12-02) [{name, box: [x0, y0, x1, y1], units, fit, pass}] from the top left, in
+                                 fractions of the frame or the image's own pixels (units default: fraction when every
+                                 value is within 0-1): each scored on its own (IoU, missing, extra) and drawn on the
+                                 overlay. (2026-12-17) With normalize 'bbox' a box is fractions of the REFERENCE
+                                 subject's box, and the image side takes the same fraction of its own subject's box
+                                 (after any fit), stretched to the reference crop's size (imageStretch). Each region row
+                                 and each view row carry colour over the pixels subject in BOTH masks: meanRgb {image,
+                                 reference} (0-1 as stored), meanAbsDiffRgb, lumaDiff (image less reference: negative
+                                 is darker), lumaNcc (the lumas' correlation: light and dark in the same places, blind
+                                 to brightness) and sharedPixels. fit 'rigid' or {rotation, mirror, margin (default 0.25 of
+                                 the box on every side of the image crop)} fits that region alone before scoring it
+                                 (its fit {angle, scale, shift, iouBefore, ...}); pass {iou: min, meanAbsDiffRgb: max, lumaNcc: min}
+                                 gives passed and failing, and the view regionsPassed / regionsFailed. A region with no
+                                 shared pixel never passes
       fullResolution (bool)      (2026-12-02) also compare the two files at their own size (they must match): psnr,
                                  mse, maxAbsDiff and where, per channel, meanAbsDiff, differingTexels
       differenceImage (str)      a float Non-Color image datablock made with |image - reference| per channel at full
@@ -1481,13 +1903,18 @@ def op_compare_to_reference(params):
       normalize (str)            (2026-12-11) 'frame' (default): pixel for pixel; two sides of different sizes are
                                  both scaled to comparePx (the smaller enlarged), and two aspects that differ are refused. 'bbox': each side's
                                  mask cut to its subject's box and padded to a square, so a render and a sheet
-                                 thumbnail compare as shapes; rows then count in that square, and regions are refused
+                                 thumbnail compare as shapes; rows then count in that square, and regions are fractions of
+                                 the subject's box
       fit (str|dict)             (2026-12-11) 'rigid' or {mode: 'rigid', rotation: half-range or [lo, hi] degrees (default
                                  20), mirror: 'auto' (default) | true | false}: the image is turned, scaled uniformly,
                                  shifted and (mirror) flipped onto the reference for the best IoU before scoring - never
                                  an affine. The row's fit gives angle, scale, shift, mirrored and iouBefore; per view too
       overlayStyle (str)         'side' (default) or 'over': the image at overlayOpacity (default 0.5) drawn on the
                                  reference with both outlines, beside the missing / extra map
+      overlayDifference (bool)   (2026-12-17) default false: add a colour-difference tile to each overlay row,
+                                 |image - reference| where both are subject (black same, white 0.25 apart or more)
+      report (str)               (2026-12-17) a .json path: the whole reply is written there too (overwrite as the
+                                 overlay's), and the reply gains report {path, bytes}
       landmarks (dict)           (2026-12-11) {camera, objects: [{object, points: [{name, x, z | point, direction}]}],
                                  window, resolution}: each object drawn alone through the camera (no render), every
                                  traced outline point's distance to its own outline, every tip (a point with a
@@ -1497,6 +1924,15 @@ def op_compare_to_reference(params):
                                  itself grown and shrunk by 1 px: the score its own outline noise already costs), the
                                  error split inBand / offBand of an edgeBand px band round the reference's outline, and
                                  the largest off-band error blobs (kind, pixels, centre, box). false leaves it out
+      camera (str|true)          (2026-12-19) the camera the image was rendered through (true: the scene's): each row
+                                 gains outline (pixels: each side of the subject boxes, positive where the image
+                                 reaches past the reference, and the outline-to-outline distances mean / p95 / max) and
+                                 sceneUnits - the same, the rows' widths and the edge band in scene units and cm, with
+                                 unitsPerPixel and how it was worked out (orthographic scale, or lens, sensor and the
+                                 subject's distance, over the pixels the sensor fit spans). The compared grid must have
+                                 the camera's aspect; not with normalize 'bbox'. Per view too
+      subject (str)              a perspective camera's scale is taken at this object's centre (distance along the view)
+      subjectDistance (float)    or at this distance in scene units
     """
     reject_unknown(params, _COMPARE_KEYS, "compare_to_reference")
     tail = "NOTHING was compared."
@@ -1528,8 +1964,12 @@ def op_compare_to_reference(params):
     opacity = finite_float(take_float(params, "overlayOpacity", default=0.5), "overlayOpacity")
     if not 0.0 <= opacity <= 1.0:
         raise MifOpError("overlayOpacity is 0-1, got %g. %s" % (opacity, tail))
+    colour_diff = params.get("overlayDifference", False)
+    if not isinstance(colour_diff, bool):
+        raise MifOpError("overlayDifference is true or false (add a colour-difference tile to each overlay row), got %r. "
+                         "%s" % (colour_diff, tail))
     if params.get("overlay") is None and (params.get("overlayStyle") is not None
-                                          or params.get("overlayOpacity") is not None):
+                                          or params.get("overlayOpacity") is not None or colour_diff):
         raise MifOpError("overlayStyle and overlayOpacity shape the overlay picture, and no overlay path was given. %s"
                          % tail)
     band_raw = params.get("edgeBand", 2)
@@ -1542,13 +1982,29 @@ def op_compare_to_reference(params):
         edge_band = band_raw
 
     def _keys(v):
-        """(reference key, image key) for one view: its own over the call's, each side's own over subjectKey."""
+        """(reference key, image key, reference key is its own) for one view: its own over the call's, each side's
+        own over subjectKey. Only the reference's own key outranks a reference's real alpha."""
         k = _parse_key(v["subjectKey"], tail) if v.get("subjectKey") is not None else key
         rk = (_parse_key(v["referenceSubjectKey"], tail, True, "referenceSubjectKey")
               if v.get("referenceSubjectKey") is not None else ref_key)
         ik = (_parse_key(v["imageSubjectKey"], tail, True, "imageSubjectKey")
               if v.get("imageSubjectKey") is not None else img_key)
-        return (k if rk is None else rk), (k if ik is None else ik)
+        return (k if rk is None else rk), (k if ik is None else ik), rk is not None
+    scale_top = (_parse_scale_camera(params, "", tail) if params.get("camera") is not None else None)
+    if scale_top is None and (params.get("subject") is not None or params.get("subjectDistance") is not None):
+        raise MifOpError("subject and subjectDistance set a perspective camera's scale, and no camera was given. %s"
+                         % tail)
+
+    def _scale_of(v, i):
+        if v.get("camera") is None:
+            if v.get("subject") is not None or v.get("subjectDistance") is not None:
+                if scale_top is None:
+                    raise MifOpError("views[%d] gives subject or subjectDistance without a camera. %s" % (i, tail))
+                return (scale_top[0], v.get("subject", scale_top[1]),
+                        _parse_scale_camera(dict(v, camera=True), "views[%d]." % i, tail)[2]
+                        if v.get("subjectDistance") is not None else scale_top[2])
+            return scale_top
+        return _parse_scale_camera(v, "views[%d]." % i, tail)
     views = params.get("views")
     lm = _lm_parse(params["landmarks"], tail) if params.get("landmarks") is not None else None
     if lm is not None and views is None and params.get("image") is None and params.get("reference") is None:
@@ -1570,8 +2026,8 @@ def op_compare_to_reference(params):
             if bad:
                 raise MifOpError("views[%d] takes %s; %s is not one. %s" % (i, ", ".join(sorted(_VIEW_KEYS)),
                                                                            ", ".join(bad), tail))
-            rk, ik = _keys(v)
-            specs.append({"name": str(v.get("name") or "view%d" % i), "image": v.get("image"),
+            rk, ik, rk_own = _keys(v)
+            specs.append({"name": str(v.get("name") or "view%d" % i), "image": v.get("image"), "referenceKeyOwn": rk_own,
                           "reference": v.get("reference"),
                           "referenceMask": v.get("referenceMask", params.get("referenceMask")),
                           "imageMask": v.get("imageMask", params.get("imageMask")),
@@ -1583,19 +2039,19 @@ def op_compare_to_reference(params):
                           "rows": parse_rows(v["rows"], tail) if v.get("rows") is not None else top_rows,
                           "normalize": (_parse_normalize(v["normalize"], tail, "views[%d].normalize" % i)
                                         if v.get("normalize") is not None else norm),
-                          "weight": _parse_weight(v.get("weight"), i, tail),
+                          "weight": _parse_weight(v.get("weight"), i, tail), "scale": _scale_of(v, i),
                           "fit": (_parse_fit(v["fit"], tail, "views[%d].fit" % i) if "fit" in v else fit)})
         names = [s["name"] for s in specs]
         if len(set(names)) != len(names):
             raise MifOpError("views names %s more than once - each view is one name. %s"
                              % (sorted({n for n in names if names.count(n) > 1}), tail))
     else:
-        rk, ik = _keys({})
-        specs = [{"name": None, "image": take(params, "image", required=True, kind=str),
+        rk, ik, rk_own = _keys({})
+        specs = [{"name": None, "image": take(params, "image", required=True, kind=str), "referenceKeyOwn": rk_own,
                   "reference": take(params, "reference", required=True, kind=str),
                   "referenceMask": params.get("referenceMask"), "imageMask": params.get("imageMask"),
                   "subjectKey": rk, "imageSubjectKey": ik, "regions": regions, "threshold": thresh, "rows": top_rows,
-                  "normalize": norm, "weight": 1.0, "fit": fit}]
+                  "normalize": norm, "weight": 1.0, "fit": fit, "scale": scale_top}]
     # CANDIDATES (2026-12-11): several models scored against one set of reference views and ranked, so the best is kept
     # and not the newest - five candidates against seven views took a hand-written loop. views give each view's
     # reference, masks and weight; each candidate gives an image per view.
@@ -1649,10 +2105,17 @@ def op_compare_to_reference(params):
                 cs.append(one)
             cand_specs.append((cname, cs))
     for s in specs:
-        if s["normalize"] == "bbox" and s["regions"]:
-            raise MifOpError("%sregions are boxes in the image's frame, and normalize 'bbox' scores a square cut to each "
-                             "subject's box, where those boxes do not land - score regions with normalize 'frame'. %s"
+        if s["scale"] is not None and s["normalize"] == "bbox":
+            raise MifOpError("%scamera turns pixels of the camera's frame into lengths, and normalize 'bbox' rescales "
+                             "each side to its subject's box, so those pixels have no length. %s"
                              % ("%s: " % s["name"] if s["name"] else "", tail))
+        # REGIONS WITH bbox (2026-12-17) are fractions of the reference subject's box, so a box in the image file's
+        # pixels has no meaning there
+        if s["normalize"] == "bbox" and s["regions"] and any(rg["units"] != "fraction" for rg in s["regions"]):
+            raise MifOpError("%swith normalize 'bbox' a region's box is fractions 0-1 of the reference subject's box, "
+                             "and %s give pixels. %s"
+                             % ("%s: " % s["name"] if s["name"] else "",
+                                [rg["name"] for rg in s["regions"] if rg["units"] != "fraction"], tail))
     for s in (specs if cand_specs is None else [one for _n, cs in cand_specs for one in cs]):
         for label in ("image", "reference", "referenceMask", "imageMask"):
             raw = s[label]
@@ -1680,13 +2143,32 @@ def op_compare_to_reference(params):
         parent = os.path.dirname(out_path)
         if parent and not os.path.isdir(parent):
             os.makedirs(parent, exist_ok=True)
+    # REPORT (2026-12-17): the whole reply as a JSON file too, so a round of many views and regions is read by a script
+    # into a table instead of travelling back through the conversation
+    report_path = take(params, "report", kind=str)
+    if report_path is not None:
+        if not report_path.lower().endswith(".json"):
+            raise MifOpError("report is a .json path, got %r. %s" % (report_path, tail))
+        rp = abs_output_path(report_path)
+        check_output_path(report_path, rp, "compared")
+        if os.path.exists(rp) and not overwrite:
+            raise MifOpError("%s already exists and overwrite is false. %s" % (rp, tail))
+        if os.path.dirname(rp) and not os.path.isdir(os.path.dirname(rp)):
+            os.makedirs(os.path.dirname(rp), exist_ok=True)
+        report_path = rp
 
     def run(specs):
         rows, tiles = [], []
         for s in specs:
             row, tile = _compare_one(s["image"], s["reference"], px, s["threshold"], s["referenceMask"], s["imageMask"],
                                      s["subjectKey"], s["imageSubjectKey"], s["regions"], s["rows"], s["normalize"],
-                                     edge_band, s["fit"])
+                                     edge_band, s["fit"], key_own=s.get("referenceKeyOwn", True),
+                                     outline=s.get("scale") is not None)
+            if s.get("scale") is not None:
+                # SCENE UNITS (2026-12-19): "within 1 cm of the reference" took a hand conversion through the lens or
+                # the orthographic scale and comparePx
+                _outline_units(row, _scene_scale(s["scale"][0], s["scale"][1], s["scale"][2], row["comparedAt"][0],
+                                                 row["comparedAt"][1], tail))
             if s["name"] is not None:
                 row = dict({"name": s["name"]}, **row)
             if full:
@@ -1724,6 +2206,10 @@ def op_compare_to_reference(params):
                 "worstView": worst["name"] if worst else None,
                 "scored": len(scored), "unscored": [r["name"] for r in rows if r["silhouetteIoU"] is None],
                 "meanAbsDiff": round(sum(r["meanAbsDiff"] for r in rows) / len(rows), 4),
+                **({"regionsPassed": sum(r.get("regionsPassed", 0) for r in rows),
+                    "regionsFailed": sum(r.get("regionsFailed", 0) for r in rows),
+                    "failedRegions": [[r["name"], n] for r in rows for n in r.get("failedRegions", ())]}
+                   if any("regionsPassed" in r for r in rows) else {}),
                 **({"minPsnr": min((r["fullResolution"]["psnr"] for r in rows
                                     if r["fullResolution"]["psnr"] is not None), default=None)} if full else {})}
 
@@ -1757,7 +2243,7 @@ def op_compare_to_reference(params):
     overlay_out = None
     if out_path is not None:
         before = file_before(out_path)
-        overlay_out = _write_overlay(out_path, tiles, style, opacity)
+        overlay_out = _write_overlay(out_path, tiles, style, opacity, colour_diff)
         overlay_out.update(replaced_fields(before))
     if views is None:
         out = dict(rows[0], **notes)
@@ -1765,7 +2251,7 @@ def op_compare_to_reference(params):
             out["overlay"] = overlay_out
         if lm is not None:
             out["landmarks"] = _lm_run(lm, tail)
-        return out
+        return _write_report(out, report_path)
     if cand_specs is not None:
         out = {"candidates": ranked, "candidateCount": len(ranked), "best": ranked[0]["name"],
                "ranking": [{"rank": i + 1, "name": c["name"], "weightedIoU": c["total"]["weightedIoU"],
@@ -1779,14 +2265,14 @@ def op_compare_to_reference(params):
             out["overlay"] = overlay_out
         if lm is not None:
             out["landmarks"] = _lm_run(lm, tail)
-        return out
+        return _write_report(out, report_path)
     out = {"views": rows, "viewCount": len(rows), "total": total_of(rows), "comparedAt": rows[0]["comparedAt"]}
     out.update(notes)
     if overlay_out is not None:
         out["overlay"] = overlay_out
     if lm is not None:
         out["landmarks"] = _lm_run(lm, tail)
-    return out
+    return _write_report(out, report_path)
 
 
 # ---------------------------------------------------------------------------
@@ -3834,6 +4320,10 @@ def _asset_image(out, result):
 def op_render_still(params):
     """Render the current frame and report whether a file actually appeared.
 
+    NO GRAPHICS DRIVER (drawcheck.py): EEVEE and Workbench would end Blender there, so the frame renders with Cycles on
+    the CPU at up to 16 samples (`samples` sets another count) and the reply has engineAsked, engineUsed, engineReason
+    and engineNote; noGpu "refuse" refuses instead. The scene's engine is put back. A machine with one is unaffected.
+
     With writeStill false the frame stays in Render Result. There is no output path to check or file to preview.
 
     BLOCKS Blender for the whole render. Start with small resolution/samples; a heavy frame will
@@ -3852,6 +4342,17 @@ def op_render_still(params):
     allowCpuFallback; every Cycles render's reply has `device` - the scene's device, the backend, the devices, rendersOn.
     """
     reject_unknown(params, _RENDER_KEYS, "render_still")
+    no_gpu = drawcheck.choice(params.get("noGpu"))
+    also = "BLENDER_WORKBENCH" if params.get("silhouette") else None
+    with drawcheck.engine(bpy.context.scene, no_gpu, also=also) as instead:
+        out = _render_still(params)
+    if instead is not None:
+        out.update(instead)
+    return out
+
+
+def _render_still(params):
+    """render_still's work, on a scene whose engine can draw here."""
     regions = _parse_regions(params.get("reviewRegions"), "NOTHING was rendered.", "reviewRegions")
     sc = bpy.context.scene
     # A NAMED CAMERA (1.5.2, FOUND in a user's error report: `camera` sent 15 times). Resolved before any write.
@@ -4366,7 +4867,7 @@ def op_render_info(params):
 # typo would render the wrong scene and report success against paths taken from the right one,
 # which is the exact failure the missing output override exists to prevent.
 _ANIM_KEYS = {"frameStart", "frameEnd", "start", "end", "frameStep", "step", "scene", "gpu", "gpuBackend", "memoryLimitGB",
-              "region", "regionPx", "crop", "listOverwritten"}
+              "region", "regionPx", "crop", "listOverwritten", "noGpu"}
 _GPU_BACKENDS = ("OPTIX", "CUDA", "HIP", "METAL", "ONEAPI")
 
 # THE GPU, ASKED FOR BY NAME (2026-09-13). The spawned Blender starts with the user's preferences, where Cycles
@@ -4627,6 +5128,8 @@ def op_render_animation(params):
                                  saved active scene on a name it does not know.
       gpu (bool)                 render Cycles on the GPU, trying OPTIX, CUDA, HIP, METAL, ONEAPI in turn
       gpuBackend (str)           with gpu:true, only this backend - CUDA where the OptiX kernel fails to load
+      noGpu (str)                where EEVEE or Workbench cannot draw (no graphics driver): "cycles" (default) renders the
+                                 frames with Cycles on the CPU and says so (engineAsked, engineUsed), "refuse" refuses
       memoryLimitGB (float)      end the render's process tree past this much memory (private commit on Windows,
                                  resident size elsewhere). Default MIF_CHILD_JOB_MEMORY_GB, else half of physical
                                  memory; 0 for none. render_status reports the peak and a kill.
@@ -4644,6 +5147,7 @@ def op_render_animation(params):
         raise MifOpError("memoryLimitGB is the render's memory ceiling in GB, 0 or more (0: none), not %r. NOTHING was "
                          "started." % (mem_gb,))
     # CHECKED FIRST, with the other shape errors, before the session is looked at.
+    no_gpu = drawcheck.choice(params.get("noGpu"))
     gpu_backend = take(params, "gpuBackend", default=None, kind=str)
     if gpu_backend is not None:
         gpu_backend = str(gpu_backend).upper()
@@ -4756,6 +5260,13 @@ def op_render_animation(params):
         except OSError:
             before[p] = None
 
+    # THE SECOND BLENDER NEEDS A GRAPHICS DRIVER TOO (drawcheck.py): without one it would end at its first EEVEE frame
+    instead = None
+    if drawcheck.needs_driver(sc) and not drawcheck.can_draw():
+        if no_gpu == "refuse":
+            raise drawcheck.refusal(" and ".join(drawcheck.needs_driver(sc)), "NOTHING was started.")
+        instead = drawcheck.report(r.engine, "CYCLES", [o.name for o in drawcheck.grease_pencil(sc)])
+
     exe = bpy.app.binary_path
     if not exe or not os.path.isfile(exe):
         raise MifOpError("bpy.app.binary_path is '%s', which is not a file - this Blender cannot "
@@ -4783,6 +5294,11 @@ def op_render_animation(params):
             fh.write(_REGION_SCRIPT.replace("@@BORDER@@", repr(tuple(region["border"])))
                      .replace("@@CROP@@", repr(region["crop"])))
         argv += ["--python", region_script]
+    if instead is not None:
+        cpu_script = os.path.join(outdir, "%s_cpu.py" % job_id)
+        with open(cpu_script, "w", encoding="utf-8") as fh:
+            fh.write(drawcheck.child_script())
+        argv += ["--python", cpu_script]                # last, so it stands whatever the scripts above chose
     argv += ["-s", str(start), "-e", str(end), "-j", str(step), "-a"]
 
     started = time.time()
@@ -4837,6 +5353,7 @@ def op_render_animation(params):
         "ok": True,
         "jobId": job_id,
         "pid": popen.pid,
+        **(instead or {}),
         "memoryLimitBytes": watch.limit or None,
         "gpuBackendRequested": gpu_backend,
         "device": anim_device,
@@ -5911,6 +6428,20 @@ def _preview_material(name, imgs, uv_name):
     return mat, wiring
 
 
+def _cull_in_cycles(mat):
+    """Make a preview's own material copy transparent from behind: Cycles ignores use_backface_culling."""
+    if not mat.use_nodes or mat.node_tree is None:
+        return
+    nt = mat.node_tree
+    for out in [n for n in nt.nodes if n.type == "OUTPUT_MATERIAL" and n.inputs["Surface"].is_linked]:
+        src = out.inputs["Surface"].links[0].from_socket
+        mix = nt.nodes.new("ShaderNodeMixShader")
+        nt.links.new(nt.nodes.new("ShaderNodeNewGeometry").outputs["Backfacing"], mix.inputs[0])
+        nt.links.new(src, mix.inputs[1])
+        nt.links.new(nt.nodes.new("ShaderNodeBsdfTransparent").outputs[0], mix.inputs[2])
+        nt.links.new(mix.outputs[0], out.inputs["Surface"])
+
+
 def op_preview_garment(params):
     """Render a garment alone the way an asset viewer lights it: EEVEE, an HDRI world, backface culling, its textures.
 
@@ -5934,6 +6465,8 @@ def op_preview_garment(params):
       resolution (int)              square, 64-2048, default 512; samples (EEVEE TAA, default 16, 1-256)
       outputDir (str, required), prefix (default the object name): files <prefix>_<view>.png
       backfaceCulling (default true), filmTransparent (default true; coverage is the alpha share)
+    Without a graphics driver EEVEE cannot draw: the views render with Cycles on the CPU, culling built into the copied
+    materials, and the reply has engineAsked, engineUsed and engineReason (drawcheck.py).
     """
     reject_unknown(params, _PREVIEW_KEYS, "preview_garment", {
         "engine": "this preview is EEVEE by design - Cycles ignores backface culling, which is the point of it.",
@@ -5993,6 +6526,7 @@ def op_preview_garment(params):
                                                              "cameras", "scenes")}
     made = {"objects": [], "meshes": [], "materials": [], "images": [], "worlds": [], "cameras": [], "scenes": []}
     rows, warnings = [], []
+    instead = None
     wiring = tex_info = view_transform = None
     t0 = time.perf_counter()
     try:
@@ -6061,6 +6595,9 @@ def op_preview_garment(params):
         r.image_settings.file_format = "PNG"
         r.image_settings.color_mode = "RGBA"
         scene.eevee.taa_render_samples = samples
+        if cull and not drawcheck.can_draw():
+            for m in {m for m in mesh.materials if m is not None}:
+                _cull_in_cycles(m)
         view_transform = scene.view_settings.view_transform
         cam_data = bpy.data.cameras.new("MifGarmentPreview")
         made["cameras"].append(cam_data)
@@ -6085,7 +6622,8 @@ def op_preview_garment(params):
             cam.rotation_euler = (center - pos).to_track_quat("-Z", "Y").to_euler()
             path = os.path.join(outdir, "%s_%s.png" % (prefix, label))
             r.filepath = path
-            bpy.ops.render.render(write_still=True, scene=scene.name)
+            with drawcheck.engine(scene) as instead:
+                bpy.ops.render.render(write_still=True, scene=scene.name)
             if not os.path.isfile(path):
                 raise MifOpError("the %s view rendered no file at %s." % (label, path))
             shot = bpy.data.images.load(path, check_existing=False)
@@ -6108,7 +6646,7 @@ def op_preview_garment(params):
                 except (ReferenceError, RuntimeError):
                     pass
     left = {k: len(getattr(bpy.data, k)) - v for k, v in counts_before.items() if len(getattr(bpy.data, k)) != v}
-    return {"object": src.name, "engine": eevee[0], "hdri": hdri_label, "hdriStrength": strength,
+    return {"object": src.name, "engine": instead["engineUsed"] if instead else eevee[0], **(instead or {}), "hdri": hdri_label, "hdriStrength": strength,
             "backfaceCulling": cull, "material": wiring if wiring is not None else "the object's own materials, copied",
             "textures": tex_info,
             "views": rows, "viewTransform": view_transform, "resolution": res, "samples": samples, "seconds": round(time.perf_counter() - t0, 3),

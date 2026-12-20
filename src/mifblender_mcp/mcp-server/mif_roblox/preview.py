@@ -12,6 +12,10 @@ import json
 import os
 import tempfile
 
+# What the reply says it used, so a caller can hold it against Studio's FBX import (RB1156) without reading this file.
+AXES = {"map": "Roblox (-x, z, y) from Blender (x, y, z)", "front": "Blender -Y is Roblox -Z",
+        "sameAs": "Studio's import of bl_export_mesh profile roblox", "determinant": 1}
+
 
 def _cross(a, b):
     return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
@@ -61,7 +65,12 @@ def preview(blender_call, rbx_mesh_preview, obj, name=None, parent="Workspace.Mi
                                corner_normals=cn)
         out = {"ok": bool(res.get("ok")), "object": obj, "blender": {"vertices": data.get("vertexCount"),
                "polygons": data.get("faceCount"), "triangles": len(tris) // 3, "spanStuds": span, "uvs": cuv is not None},
-               "roblox": {k: res.get(k) for k in ("path", "faces", "vertices", "meshSize", "error")}}
+               "roblox": {k: res.get(k) for k in ("path", "faces", "vertices", "meshSize", "error")}, "axes": AXES}
+        if position is None and b.get("min") and b.get("max"):
+            # The default place: Blender's bounding-box centre under the same map, so Blender's origin is Roblox's origin,
+            # where an FBX of this object would stand with its pivot (the file origin, RB1156) at (0, 0, 0).
+            cb = [(mn[i] + mx[i]) / 2 for i in range(3)]
+            out["positionStuds"] = [-cb[0], cb[2], cb[1]]
         # STUDIO'S OWN ERROR LEADS (FOUND 2026-11-27): when the preview failed, its faces are None and the count check
         # below answered "Studio holds None faces", dropping the real reason (a daemon connection aborted). The counts are
         # compared only when Studio built the mesh.

@@ -66,7 +66,7 @@ import traceback
 import bpy
 
 from . import artifacts, framing, journal, registry, reqids
-from .ops_common import MifOpError, finite_float, jsonable, take_bool
+from .ops_common import MifOpError, finite_float, jsonable, mode_exit, take_bool
 
 # The listener this process registered (port, pid), so an exit without stop() still removes its entry (registry.py).
 _REGISTERED = [None]
@@ -678,7 +678,8 @@ def _run_batch(params, table, started, committing=False):
                 applied.append(name)
         except MifOpError as exc:
             row["ok"] = False
-            row["error"] = str(exc)
+            row["error"], leave = _refusal(name, exc)
+            row.update(leave)
             failed.append(name)
         except Exception as exc:                                   # noqa: BLE001
             traceback.print_exc()
@@ -1003,6 +1004,14 @@ def _late_refusal(endpoint):
                      "again." % (endpoint, late)}
 
 
+def _refusal(endpoint, exc):
+    """(error text, {leaveMode} or {}) of a refused op: one about a mode also says the typed call that leaves that mode
+    (ops_common.mode_exit). set_object_mode's own refusals are left alone - the caller is already there."""
+    text = str(exc)
+    way = None if endpoint == "set_object_mode" or "set_object_mode" in text else mode_exit(text)
+    return (text + way["hint"], {"leaveMode": way["leaveMode"]}) if way else (text, {})
+
+
 def _dispatch(request, started):
     endpoint = request.get("endpoint") or request.get("op") or request.get("type")
     params = request.get("params") or {}
@@ -1138,9 +1147,11 @@ def _dispatch(request, started):
         # print a traceback for these, the message IS the diagnosis. A capped call's preview rides in its payload.
         # OK AND ERROR LEAD THE REPLY (found 2026-11-18): after a 170-name targets list, a log line cut at 1,500
         # characters lost both, and a driver read a capped delete as done. They go first, the payload after them.
-        out = {"ok": False, "endpoint": endpoint, "error": str(exc)}
+        error, leave = _refusal(endpoint, exc)
+        out = {"ok": False, "endpoint": endpoint, "error": error}
         out.update(getattr(exc, "payload", None) or {})
-        out.update(ok=False, endpoint=endpoint, error=str(exc),
+        out.update(leave)
+        out.update(ok=False, endpoint=endpoint, error=error,
                    elapsedMs=round((time.perf_counter() - started) * 1000.0, 2))
         return jsonable(out)
     except Exception as exc:  # noqa: BLE001

@@ -18,6 +18,7 @@ import time
 import bpy
 import mathutils
 
+from . import drawcheck
 from .ops_common import (MifOpError, check_output_path, finite_float, finite_floats, get_object, reject_unknown, remove_objects, rnd,
                          require_editable, take, take_bool, take_float, take_int)
 
@@ -440,7 +441,7 @@ def op_set_sun_position(params):
 # --------------------------------------------------------------------------------------------- render_viewport
 
 _RV_KEYS = ("filePath", "folder", "frameStart", "frameEnd", "frameStep", "camera", "shading", "colorType", "resolutionX",
-            "resolutionY", "percentage", "overlays", "silhouette")
+            "resolutionY", "percentage", "overlays", "silhouette", "noGpu")
 
 
 def op_render_viewport(params):
@@ -468,9 +469,12 @@ def op_render_viewport(params):
       silhouette            true | {color, background, collections {name: [r,g,b]}} - every object one flat colour on a
                             flat background (black on white by default), anti-aliasing off: two values in the file. It
                             takes the Workbench route in any session; shading and colorType do not apply
+      noGpu (str)           where Workbench cannot draw (no graphics driver): "cycles" (default) draws the same plain
+                            look with Cycles on the CPU and says so (engineAsked, engineUsed), "refuse" refuses
     The scene's engine, camera, resolution and output are put back after.
     """
     reject_unknown(params, _RV_KEYS, "render_viewport")
+    no_gpu = drawcheck.choice(params.get("noGpu"))
     tail = "NOTHING was rendered."
     sc = bpy.context.scene
     still = take(params, "filePath", default=None, kind=str)
@@ -530,6 +534,12 @@ def op_render_viewport(params):
                 win, view3d = w, area
                 break
     route = "viewport" if view3d is not None and sil is None else "workbench"
+    instead = None
+    if route == "workbench" and not drawcheck.can_draw():
+        if no_gpu == "refuse":
+            raise drawcheck.refusal("the engine BLENDER_WORKBENCH", tail)
+        instead = drawcheck.report("BLENDER_WORKBENCH", "CYCLES", [o.name for o in drawcheck.grease_pencil(sc)])
+    flat_undo = []
     t0 = time.time()
     written = []
     sil_undo, sil_reply = [], None
@@ -559,6 +569,10 @@ def op_render_viewport(params):
             # temporary Wireframe modifier on every visible mesh, solid-shaded, removed again in the finally below.
             if shading == "WIREFRAME":
                 temp_wire = _rv_add_wire(sc)
+            if instead is not None:
+                drawcheck.use_cycles(sc, flat_undo)
+                if sil is None:
+                    cycles_flat_look(sc, flat_undo, ctype)
         if sil is not None:
             sil_reply = silhouette_apply(sc, sil, sil_undo)
         for f, p in zip(frames, paths):
@@ -581,6 +595,7 @@ def op_render_viewport(params):
                 written_frames.append(f)
     finally:
         sil_failed = review_restore(sil_undo)
+        review_restore(flat_undo)
         _rv_remove_wire(temp_wire)
         if route == "workbench" and "shading" in saved:
             disp = sc.display.shading
@@ -604,6 +619,8 @@ def op_render_viewport(params):
                                          "shading stands in for the viewport. Open a 3D View for the viewport route"),
            "frames": len(frames), "framesWritten": len(written), "files": written[:20], "camera": cam.name,
            "seconds": round(secs, 3), "secondsPerFrame": round(secs / max(len(frames), 1), 4)}
+    if instead is not None:
+        out.update(instead, routeNote="no graphics driver here: Cycles on the CPU draws each surface in its plain colour")
     if folder is not None:
         out["frameStep"] = step
         out["framesRendered"] = written_frames[:500]
@@ -989,10 +1006,100 @@ def _clay_wire(sc, plan, undo):
             "wirePx": plan["wirePx"] if "wire" in mode else None}
 
 
+def _flat_background(world, rgb):
+    world.use_nodes = True
+    for n in world.node_tree.nodes:
+        if n.type == "BACKGROUND":
+            n.inputs["Color"].default_value = tuple(rgb) + (1.0,)
+            n.inputs["Strength"].default_value = 1.0
+
+
+def _flat_shader(nt, out, color_type, shade, rgb=None):
+    """Emission into `out`: the colour Workbench would take (`rgb`, or what color_type reads from the object or the
+    mesh), dimmed as it turns from a light over the viewer's shoulder when `shade`."""
+    em = _emission(nt, rgb or (0.8, 0.8, 0.8))
+    if rgb is None and color_type == "OBJECT":
+        nt.links.new(nt.nodes.new("ShaderNodeObjectInfo").outputs["Color"], em.inputs["Color"])
+    elif rgb is None and color_type == "VERTEX":
+        nt.links.new(nt.nodes.new("ShaderNodeVertexColor").outputs["Color"], em.inputs["Color"])
+    elif rgb is None and color_type == "RANDOM":
+        hsv = nt.nodes.new("ShaderNodeCombineHSV" if hasattr(bpy.types, "ShaderNodeCombineHSV") else
+                           "ShaderNodeCombineColor")
+        if hasattr(hsv, "mode"):
+            hsv.mode = "HSV"
+        hsv.inputs[1].default_value, hsv.inputs[2].default_value = 0.5, 0.8
+        nt.links.new(nt.nodes.new("ShaderNodeObjectInfo").outputs["Random"], hsv.inputs[0])
+        nt.links.new(hsv.outputs[0], em.inputs["Color"])
+    if shade:
+        geo, turn, dot, level = (nt.nodes.new(k) for k in ("ShaderNodeNewGeometry", "ShaderNodeVectorTransform",
+                                                           "ShaderNodeVectorMath", "ShaderNodeMath"))
+        turn.vector_type, turn.convert_from, turn.convert_to = "NORMAL", "WORLD", "CAMERA"
+        # from over the viewer's left shoulder, as the studio light's key; +Z points into the picture here
+        dot.inputs[1].default_value = (-0.55, 0.45, -0.70)
+        dot.operation, level.operation = "DOT_PRODUCT", "MULTIPLY_ADD"
+        level.inputs[1].default_value, level.inputs[2].default_value = 0.4, 0.25
+        nt.links.new(geo.outputs["Normal"], turn.inputs[0])
+        nt.links.new(turn.outputs[0], dot.inputs[0])
+        nt.links.new(dot.outputs["Value"], level.inputs[0])
+        nt.links.new(level.outputs[0], em.inputs["Strength"])
+    nt.links.new(em.outputs[0], out.inputs["Surface"])
+
+
+def cycles_flat_look(sc, undo, color_type, shade=True):
+    """What a Workbench render shows, made in Cycles for a machine that cannot draw Workbench (drawcheck.py): every
+    surface an even colour of its own, lit from the camera when `shade`. MATERIAL (and TEXTURE) takes each material's
+    viewport colour; the other colour types use one material for the whole view layer. Every write is in undo."""
+    if color_type not in ("MATERIAL", "TEXTURE"):
+        mat, nt, out = _new_material(undo, "FlatLook")
+        single = tuple(sc.display.shading.single_color)[:3] if color_type == "SINGLE" else None
+        if color_type == "VERTEX" and not any(getattr(o.data, "color_attributes", None) for o in _render_visible_meshes(sc)):
+            single = (0.8, 0.8, 0.8)
+        _flat_shader(nt, out, color_type, shade, single)
+        _override(sc, undo, mat)
+        return
+    plain, done, copies = None, set(), {}
+    for o in _render_visible_meshes(sc, ("MESH", "CURVE", "SURFACE", "META", "FONT")):
+        if not any(sl.material is not None for sl in o.material_slots) and o.library is None and o.data.library is None:
+            # no material: Workbench's default grey, on a copy of the data. A slot added to the data itself and popped
+            # again leaves the object with an empty slot and can move the faces' material indices.
+            if plain is None:
+                plain, nt, out = _new_material(undo, "FlatPlain")
+                _flat_shader(nt, out, color_type, shade, (0.8, 0.8, 0.8))
+            if len(o.material_slots):
+                _set(undo, o.material_slots[0], "material", plain)
+            else:
+                if o.data not in copies:
+                    copies[o.data] = o.data.copy()
+                    copies[o.data].materials.append(plain)
+                    undo.append(lambda d=copies[o.data]: bpy.data.batch_remove([d]))
+                _set(undo, o, "data", copies[o.data])
+        for m in {sl.material for sl in o.material_slots if sl.material is not None}:
+            if m is plain or m == plain or m.name_full in done:
+                continue
+            done.add(m.name_full)
+            if not m.use_nodes:
+                _set(undo, m, "use_nodes", True)
+            nt = m.node_tree
+            had, active = set(nt.nodes), next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"
+                                               and n.is_active_output), None)
+            out = nt.nodes.new("ShaderNodeOutputMaterial")
+            out.target = "CYCLES"
+            _flat_shader(nt, out, color_type, shade, tuple(m.diffuse_color)[:3])
+            out.is_active_output = True
+
+            def back(nt=nt, had=had, active=active):
+                for n in [n for n in nt.nodes if n not in had]:
+                    nt.nodes.remove(n)
+                if active is not None:
+                    active.is_active_output = True
+            undo.append(back)
+
+
 def silhouette_apply(sc, sil, undo):
     """Workbench, flat light, one colour per object (the silhouette's, or its collection's), anti-aliasing off, a
     background colour, the Standard view, no dither - two values in the file. Every write is in undo."""
-    _set(undo, sc.render, "engine", "BLENDER_WORKBENCH")
+    in_cycles = not drawcheck.can_draw()            # no graphics driver: the same flat colours as Cycles emission
+    _set(undo, sc.render, "engine", "CYCLES" if in_cycles else "BLENDER_WORKBENCH")
     sh = sc.display.shading
     by_material = bool(sil.get("materials"))
     _set(undo, sh, "light", "FLAT")
@@ -1046,6 +1153,11 @@ def silhouette_apply(sc, sil, undo):
             if o.type in ("MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES", "POINTCLOUD", "VOLUME"):
                 _set(undo, o, "color", tuple(by_obj.get(o.name, sil["color"])) + (1.0,))
                 coloured += 1
+    if in_cycles:
+        _flat_background(world, sil["background"])
+        cycles_flat_look(sc, undo, "MATERIAL" if by_material else "OBJECT", shade=False)
+        _set(undo, sc.cycles, "device", "CPU")
+        _id_sharp(sc, undo)
     by_mat_reply = ({"colorBy": "MATERIAL", "materialsColoured": mats_done, "objectsWithoutMaterial": bare[:50] or None}
                     if by_material else {"colorBy": "OBJECT"})
     return {"silhouette": True, "color": list(sil["color"]), "background": list(sil["background"]),
@@ -1053,7 +1165,7 @@ def silhouette_apply(sc, sil, undo):
             "objects": {k: list(v) for k, v in (sil.get("objects") or {}).items()} or None,
             "materials": {k: list(v) for k, v in (sil.get("materials") or {}).items()} or None,
             **by_mat_reply, "objectsColoured": coloured,
-            "engine": "BLENDER_WORKBENCH", "silhouetteNote": "a Workbench render, flat light, anti-aliasing off: every "
+            "engine": sc.render.engine, "silhouetteNote": "a flat render (Workbench, or Cycles with no graphics driver), flat light, anti-aliasing off: every "
             "pixel is the background or an object's colour. Shader displacement does not draw in Workbench."}
 
 
@@ -1505,7 +1617,8 @@ def cast_check(sc, threshold, tail="NOTHING was rendered.", bounds=None):
             elif cam.data.type == "ORTHO":
                 cam.data.ortho_scale = radius * 2.3
         t0 = time.time()
-        bpy.ops.render.render(write_still=True)
+        with drawcheck.engine(sc, tail=tail):
+            bpy.ops.render.render(write_still=True)
         secs = time.time() - t0
         w, h, px = _png_pixels(path)
         try:

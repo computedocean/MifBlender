@@ -691,9 +691,8 @@ def op_book(params):
         return book_index.off_answer("the add-on preference 'Use the book' is unticked")
     if book_index.off_by_env():
         return book_index.off_answer("MIF_BOOK=%s in this Blender's environment" % os.environ.get(book_index.OFF_ENV))
-    book_dir = os.path.join(PACKAGE_DIR, "book")
     try:
-        out = book_index.search(book_dir, params.get("query"), params.get("chapter"), params.get("maxChars"),
+        out = book_index.search(book_index.find_book(PACKAGE_DIR), params.get("query"), params.get("chapter"), params.get("maxChars"),
                                 params.get("limit"))
     except book_index.BookError as exc:
         return dict({"ok": False, "error": str(exc)}, **exc.extra)

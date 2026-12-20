@@ -214,8 +214,8 @@ def _var_targets(var):
 
 
 def _python_allowed():
-    from .ops_scene import _prefs   # noqa: PLC0415
-    return bool(getattr(_prefs(), "allow_run_python", False))
+    from .ops_scene import run_python_allowed   # noqa: PLC0415
+    return run_python_allowed()
 
 
 # WHAT BLENDER RUNS WITH AUTO RUN PYTHON SCRIPTS OFF (MEASURED 2026-12-02 on 3.6.23, 4.2, 5.0.1 and 5.3.0, factory
@@ -679,8 +679,8 @@ def op_driver_edit(params):
         autoexec = _autoexec_in_force()[0]
         why = None
         if not _python_allowed():
-            from .ops_scene import RUN_PYTHON_HELP   # noqa: PLC0415
-            why = "it would run as Python, and Allow run_python is off. %s" % RUN_PYTHON_HELP
+            from .ops_scene import run_python_help   # noqa: PLC0415
+            why = "it would run as Python, which is not allowed here. %s" % run_python_help()
         elif not autoexec:
             blocked = _blocked_without_autoexec(drv.expression, [v.name for v in drv.variables],
                                                 bool(getattr(drv, "use_self", False)))

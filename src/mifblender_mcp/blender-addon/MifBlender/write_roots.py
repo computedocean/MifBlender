@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Where a tool may write on disk: the project folder, the tool's scratch folder, and folders the person lists.
 
 WHY (Mifsopo, 2026-11-22, on a code audit's S13 "writes that take any path": "Confine writes" - "Project, scratch and

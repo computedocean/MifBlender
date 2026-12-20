@@ -53,6 +53,12 @@ over - is restored from it under the lock by the next writer or reader, and the 
 <version>.restore.log with the stamp of the record found (none: a writer older than format 2). Each process that writes
 leaves its stamp in writers/<pid>.json; rbx_status names every running MCP server whose code is older (older_writers).
 
+A WRITER THAT CANNOT HAVE THE RECORD IN TIME (2026-12-15): the lock has no queue, so on a loaded disk a process that
+releases it can take it again before a waiting one looks. A waiting writer gave up after 30 s, note() swallowed that, and
+the proof was lost (1 to 3 of 240 in each stress round). Now its members go to a file of its own, pending/<version>/
+<pid>-<time>.json, which needs no lock. Whoever holds the record next merges every such file and removes it after the
+record is on disk; a reader merges them too, and a process with members of its own looks once more as it ends.
+
 DECLINED (spec "a declined list with reasons"): roblox_declined.json beside the catalog lists, one row per member, the
 counted members no plugin can prove and why - each rule with its the internal notes or doc section. They stay in the 4,758 (the
 catalog's is_counted is unchanged); rbx_coverage answers the number over both denominators, and a declined member that
@@ -61,6 +67,7 @@ shows up reached is a problem the offline gate fails on (declined_problems).
 tools.py calls note() from its _reports wrapper, one line, after every reported tool returns. note() never raises and never
 changes an answer.
 """
+import atexit
 import json
 import os
 import re
@@ -74,6 +81,8 @@ _LOCK = threading.Lock()
 # regresses. note() adds every member it records here too, {"Owner.Member": {"how": [...]}}, and a live suite judges
 # its floor on run_proved(); the record check stays as a second assertion.
 RUN_PROVED = {}
+RECORD_WAIT_SECONDS = 5.0     # a tool call waits this long for the record's lock, then leaves its members in pending/
+END_WAIT_SECONDS = 30.0       # the same wait once, as the process ends
 READ_RETRY_SECONDS = 5.0      # a record held open by another process (a replace in flight, a scanner) is read again
 FORMAT = 2                    # 1 (no field): P1's machine-wide record; 2: writer stamp, last good copy, the hows below
 HOWS = ("read", "write", "write-same", "call", "call-verified", "event",
@@ -215,16 +224,58 @@ def _restore(path, doc):
     return len(lost)
 
 
-def record(version, members, since=None):
+def _pending_dir(path):
+    return os.path.join(os.path.dirname(path), "pending", os.path.basename(path)[:-5])
+
+
+def _leave_pending(path, members):
+    """Keep members for the next holder of the record in a file only this call writes. Raises when that fails too."""
+    folder = _pending_dir(path)
+    os.makedirs(folder, exist_ok=True)
+    _replace(os.path.join(folder, "%d-%d.json" % (os.getpid(), time.time_ns())), {"members": members, "writer": _stamp()})
+
+
+def _pending(path):
+    """[(file, members)] of every pending file that can be read; one that is no record is put aside as .bad."""
+    folder, out = _pending_dir(path), []
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.endswith(".json"))
+    except OSError:
+        return out
+    for name in names:
+        file = os.path.join(folder, name)
+        doc, state = _read(file, wait=1.0)
+        if state == "ok":
+            out.append((file, doc["members"]))
+        elif state == "bad":
+            try:
+                os.replace(file, file + ".bad")
+            except OSError:
+                pass
+    return out
+
+
+def _merge_pending_at_end():
+    """As a process that recorded something ends: merge what is still pending, its own or another's. Nothing is lost when
+    this cannot have the lock either, or the process is killed: the files stay for the next writer or reader."""
+    for version in sorted(_WROTE):
+        try:
+            if _pending(_path(version)):
+                record(version, {}, wait=END_WAIT_SECONDS)
+        except Exception:  # noqa: BLE001 - a process on its way out has nobody to tell
+            pass
+
+
+def record(version, members, since=None, wait=None):
     """Merge {"Owner.Member": {"first", "last", "how"}} into the machine's record for this build, under its file lock.
     Returns (added, path). Never starts over a record it could not read: raises OSError instead (busy), and keeps a record
     that is not one aside as <version>.corrupt-<time>.json before starting a new one. A record smaller than its last good
     copy is restored from it first (a writer on old code reset it, RB2129); the record and the good copy are then written
-    with this writer's stamp."""
+    with this writer's stamp. Members other writers left pending are merged with these."""
     from mif_roblox import launch as L
     path = _path(version)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with _LOCK, L.RecordLock(path[:-5] + ".lock", wait=30):
+    with _LOCK, L.RecordLock(path[:-5] + ".lock", wait=RECORD_WAIT_SECONDS if wait is None else wait):
         doc, state = _read(path)
         prior = json.loads(json.dumps(doc)) if state == "ok" and doc else None   # the record as it was: next good copy
         if state == "busy":
@@ -238,6 +289,11 @@ def record(version, members, since=None):
         starts += [t for t in (doc.get("since"), since) if isinstance(t, str)]
         doc["since"] = min(starts) if starts else doc.get("since")
         added = _merge_into(doc, members)
+        pending = _pending(path)
+        for _file, left in pending:
+            added = _merge_into(doc, left) or added
+            starts = [r.get("first") for r in left.values() if isinstance(r, dict) and isinstance(r.get("first"), str)]
+            doc["since"] = min(starts + [doc["since"]]) if isinstance(doc.get("since"), str) else doc.get("since")
         doc["format"] = FORMAT
         doc["writer"] = _stamp()
         # The good copy is one generation behind, written from the record as it was before this write, never from this
@@ -249,24 +305,34 @@ def record(version, members, since=None):
                 pass
         _replace(_good_path(path), prior if prior is not None else doc)
         _replace(path, doc)
+        for file, _left in pending:              # only now: until the record is on disk these files are the proof
+            try:
+                os.remove(file)
+            except OSError:
+                pass                             # merged again next time, which changes nothing
     _register()
     return added or bool(restored), path
 
 
 def _current(version):
-    """The record for reading: restored first when it holds fewer members than its last good copy. Never raises."""
+    """The record for reading: restored first when it holds fewer members than its last good copy, and with every pending
+    member, merged into the file when the lock is free and into this answer either way. Never raises."""
     path = _path(version)
     doc = _load(path)
     good = _load(_good_path(path))
-    if good and (doc is None or set(good["members"]) - set(doc["members"])):
+    left = _pending(path)
+    if left or (good and (doc is None or set(good["members"]) - set(doc["members"]))):
         try:
             record(version, {})
             doc = _load(path)
         except Exception:  # noqa: BLE001 - a reader that cannot repair still reports what it read
-            pass
+            for _file, members in left:
+                doc = doc or {"studio": version, "since": None, "members": {}}
+                _merge_into(doc, members)
     return doc
 
 
+_WROTE = set()                    # the builds this process recorded for (_merge_pending_at_end)
 _REGISTERED = []
 _OLDER_CACHE = []                 # [monotonic, named]: rbx_status asks often, the process table is read every 30 s
 
@@ -525,9 +591,15 @@ def note(tool, args, kwargs, out, answered=None, ops=None):
             return False                     # no running Roblox Studio answered: a fake or a dead plugin proves nothing
         _run_add(found)
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
-        added, _path_ = record(studio["version"], {k: {"first": now, "last": now, "how": [how]}
-                                                   for k, how in found.items()})
-        return added
+        members = {k: {"first": now, "last": now, "how": [how]} for k, how in found.items()}
+        if not _WROTE:
+            atexit.register(_merge_pending_at_end)
+        _WROTE.add(studio["version"])
+        try:
+            return record(studio["version"], members)[0]
+        except OSError:                      # the lock or a file stayed held: kept beside the record, never dropped
+            _leave_pending(_path(studio["version"]), members)
+            return False                     # whoever merges it reports the new member
     except Exception:  # noqa: BLE001 - coverage is a record, never a reason a tool fails
         return False
 

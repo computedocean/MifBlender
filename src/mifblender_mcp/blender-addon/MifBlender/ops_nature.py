@@ -43,6 +43,7 @@ except ImportError:                     # pragma: no cover - every Blender 3.6-5
     # numpy costs these ops, not the import (ops_tree and ops_audio do the same).
     np = None
 
+from .game_ready_build import over_budget_note
 from .ops_common import remove_objects, MifOpError, finite_float, reject_unknown, take, take_bool, take_float, take_int
 from .ops_create import _created, _link_new, _place, _place_values, _resolve_collection
 from .ops_mesh import _bvh_crossing_pairs, op_create_collision_hull, op_uv_unwrap, uv_degeneracy
@@ -879,21 +880,59 @@ def _decimate(mesh, target):
     return reduced
 
 
-def _untangle_rock(mesh):
-    """Ease only faces pushed through a nearby layer by collapse. Recheck each pass since moving
-    one triangle moves its neighbors too. Keep every edge and vertex, and stop on a clean mesh."""
+def _untangle_lod(sources, lod):
+    """An LOD's own collapse folds it too, and where depends on the exact count: one that will not come clear is reduced
+    again at a count a few per cent away, from each of `sources` in turn: the clean LOD above it, then the rock itself
+    (2026-12-15: of six slab seeds three never came clear from the rock and one never from the LOD above). Returns a note when none of them does - a
+    far LOD is not worth refusing the rock."""
+    want = len(lod.data.polygons)
+    for source, k, ease in [(source, k, ease) for source in sources for k in sorted(range(-4, 5), key=abs) for ease in (0, 2, 6)]:
+        trial = lod.data.copy() if k == 0 else _decimate(source.copy(), round(want * (1 + 0.02 * k)))
+        try:
+            _untangle_rock(trial, ease=ease)
+        except MifOpError as exc:
+            note = str(exc)
+            bpy.data.meshes.remove(trial)
+            continue
+        old, name = lod.data, lod.data.name
+        lod.data = trial
+        bpy.data.meshes.remove(old)
+        trial.name = name
+        return None
+    return note
+
+
+def _untangle_rock(mesh, ease=12):
+    """Clear the faces pushed through a nearby layer, by collapse or by the field's own folds, and touch no other. The
+    first `ease` passes smooth them, which keeps every edge and vertex; each rechecks, since moving one triangle moves its
+    neighbors too. What is left then loses the shortest edge of each pair that can go without pinching the skin. Measured
+    on slab LODs (2026-12-15): easing more or wider added crossings (4 became 16), collapsing any shortest edge cleared
+    them and left non-manifold edges, and this clears most within 5 passes for 1% of the triangles."""
     bm = bmesh.new()
     try:
         bm.from_mesh(mesh)
-        for step in range(13):
+        for step in range(ease + 25):
             pairs = _bvh_crossing_pairs(bm, want_list=True)
             if not pairs:
                 if step:
                     bm.to_mesh(mesh)
                     mesh.update()
                 return
-            if step == 12:
+            if step == ease + 24:
                 raise MifOpError("build_rock could not separate %d crossing face pairs after reduction." % len(pairs))
+            if step >= ease:
+                edges, used = [], set()
+                for a, b in pairs:
+                    # only an edge whose ends share two neighbors: any other pinches the skin into a non-manifold edge
+                    for edge in sorted({e for i in (a, b) for e in bm.faces[i].edges}, key=lambda e: e.calc_length()):
+                        ends = [{e.other_vert(v) for e in v.link_edges} for v in edge.verts]
+                        if len(ends[0] & ends[1]) == 2 and not used & (ends[0] | ends[1]):
+                            edges.append(edge)
+                            used |= ends[0] | ends[1]
+                            break
+                bmesh.ops.collapse(bm, edges=edges, uvs=True)
+                bm.faces.ensure_lookup_table()
+                continue
             affected = {v for pair in pairs for i in pair for v in bm.faces[i].verts}
             bmesh.ops.smooth_vert(bm, verts=sorted(affected, key=lambda v: v.index), factor=0.5,
                                   use_axis_x=True, use_axis_y=True, use_axis_z=True)
@@ -1465,6 +1504,15 @@ def _rock_game_ready(params, game, started):
     if game["lods"]:
         from .ops_kit import op_build_lod_chain                             # noqa: PLC0415
         lod_reply = op_build_lod_chain({"object": low.name, "ratios": game["lods"]})
+        above = low
+        for row in lod_reply.get("lods") or []:                             # each is its own collapse, with its own folds
+            lod = bpy.data.objects.get(row.get("object") or "")
+            if lod is not None and lod is not low:
+                note = _untangle_lod([above.data] + ([low.data] if above is not low else []), lod)
+                if note:
+                    row["note"] = note
+                above = lod
+                row["triangles"] = sum(len(p.vertices) - 2 for p in lod.data.polygons)
     n = sum(len(p.vertices) - 2 for p in low.data.polygons)
     budget = triangle_budget_for_size(low) or {}
     out["output"] = "gameReady"
@@ -1614,12 +1662,11 @@ def op_build_rock(params):
     mesh.from_pydata(verts.tolist(), [], quads.tolist())
     mesh.update()
     mesh = _decimate(mesh, triangles)
-    if kind in ("slab", "cliff"):
-        try:
-            _untangle_rock(mesh)
-        except Exception:
-            bpy.data.meshes.remove(mesh)
-            raise
+    try:
+        _untangle_rock(mesh)
+    except Exception:
+        bpy.data.meshes.remove(mesh)
+        raise
     n = len(mesh.vertices)
     fv = np.empty(n * 3)
     mesh.vertices.foreach_get("co", fv)
@@ -1648,7 +1695,7 @@ def op_build_rock(params):
     uv_note = _world_uvs(obj)
     folds_eased = _ease_folds(mesh, "UVMap") if uv_note is None else 0
     # Both cleanup passes can move a vertex after the reduction check.
-    if kind in ("slab", "cliff") and (slivers_cleared or folds_eased):
+    if slivers_cleared or folds_eased:
         try:
             _untangle_rock(mesh)
         except Exception:
@@ -1687,6 +1734,8 @@ def op_build_rock(params):
         "output": output,
         "elapsedSeconds": round(time.perf_counter() - started, 2),
     })
+    over_budget_note(out, obj, "this is the dense rock, for Nanite or to bake from; output gameReady makes one at the count, "
+                               "with its LODs")
     return out
 
 
@@ -3444,6 +3493,9 @@ def op_build_plant(params):
                                    "turn")
             out["weedsGrown"] = weed_report
     out["output"] = output
+    if not game:
+        over_budget_note(out, obj, "this is the dense plant, for Nanite or to bake from; output gameReady makes one of "
+                                   "cards at the count, with its LODs")
     if game:
         # THE REPLY ABOVE DESCRIBES THE GEOMETRY THE CARDS ARE BAKED FROM (its size, its sink, its counts); what follows
         # replaces it by the cards, which take its name, its collection and the placement asked for

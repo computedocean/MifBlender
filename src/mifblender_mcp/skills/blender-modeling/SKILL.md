@@ -35,12 +35,11 @@ Before you use a pack's tools for the first time, read that pack's traps in `TRA
 
 Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. No pack needs enabling first: `mif_enable_pack` only adds a pack's tools to your own list, which rewrites the cached prompt on the next request.
 
-### Blender: Modelling & Mesh (`blender_modeling`, 38 tools)
+### Blender: Modelling & Mesh (`blender_modeling`, 37 tools)
 
 - `bl_add_modifier`: Add a modifier to a Blender object's stack
 - `bl_apply_modifier`: Bake a modifier into a Blender mesh's data
 - `bl_apply_transform`: Bake an object's loc/rot/scale into its MESH DATA in Blender
-- `bl_audit_placement`: Sweep a whole Blender scene for objects that stick out of the room, float, sink ...
 - `bl_boolean_op`: Cut, merge or intersect mesh `target` with mesh `cutter`
 - `bl_build_downspout`: Build a downspout down a wall in Blender
 - `bl_build_dumpster`: Build a front-load dumpster in Blender
@@ -247,9 +246,10 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_set_texture_space`: Set or freeze the texture space of a Blender mesh, curve, text or metaball
 - `bl_snap_vertices_to_grid`: Round a Blender mesh's vertices to a grid step per axis, in local or world space
 
-### Blender: Scene Tools & Audits (`blender_scene_tools`, 22 tools)
+### Blender: Scene Tools & Audits (`blender_scene_tools`, 23 tools)
 
 - `bl_apply_visual_transform`: Write where Blender's constraints and parent put objects or pose bones into ...
+- `bl_audit_placement`: Sweep a whole Blender scene for objects that leave the room, float, sink into ...
 - `bl_link_collection`: Link an existing Blender collection under another collection or a scene's root ...
 - `bl_map_review_marks`: Say which Blender objects, materials and vertex groups a reviewer's coloured ...
 - `bl_mirror_object`: Mirror Blender objects across a world plane, in place

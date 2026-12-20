@@ -44,7 +44,7 @@ from .ops_common import (MifOpError, simulation_guard, check_axis_dict, exclude_
                          finite_int, get_object, limit_rows, mesh_counts, refuse_override_data, require_editable,
                          reject_unknown, rnd, select_only, selection_restore, selection_snapshot, shared_data_note,
                          rna_properties, take, take_bool, take_float, take_int, write_rna_property, drop_doubled_and_fin_faces,
-                         open_collapsed_uvs_of, project_flat_uvs)
+                         open_collapsed_uvs_of, project_flat_uvs, read_through_edit_mode)
 
 
 def _bone_dict(bone):
@@ -292,6 +292,9 @@ def op_list_vertex_groups(params):
     the reply; a zero carries emptyResult (ops_common.empty_listing)."""
     reject_unknown(params, {"object", "name", "limit", "nameExcludes", "region", "nameContains", "nonzeroOnly",
                             "brief", "all"}, "list_vertex_groups")
+    mid_edit = read_through_edit_mode(op_list_vertex_groups, params)
+    if mid_edit is not None:
+        return mid_edit
     # A BOUNDED DEFAULT (2026-12-11, found 2026-12-06): a garment skinned to a 288-bone rig printed every group, ~200
     # of them empty (~30k tokens). nonzeroOnly drops the groups that weight nothing; brief keeps name and
     # weightedVertexCount per row; and with neither limit nor all, a mesh past _VG_DEFAULT_ROWS groups answers that

@@ -110,8 +110,11 @@ def check(call, obj):
                  "armature": inf.get("armature"),
                  "note": None if roots_known else "vertex groups but no Armature modifier: the root bone is unknown"})
         failed = sorted(k for k, v in checks.items() if not v["pass"])
-        return {"ok": True, "pass": not failed, "object": obj, "checks": checks, "failed": failed,
-                "limits": LIMITS, "unconfirmed": UNCONFIRMED}
+        out = {"ok": True, "pass": not failed, "object": obj, "checks": checks, "failed": failed,
+               "limits": LIMITS, "unconfirmed": UNCONFIRMED}
+        if st.get("readInEditMode"):
+            out["readInEditMode"] = True        # the mesh as edited so far; the object is still in edit mode
+        return out
     except Exception as exc:  # noqa: BLE001 - never raise
         return {"ok": False, "error": "the preflight failed: %r" % (exc,)}
 

@@ -571,6 +571,28 @@ def _off_the_loop(tool):
         pass
 
 
+def _drop_nulls(schema: dict, args):
+    """args without the nulls that mean "not given": the one rule for a direct call and for mif_call.
+
+    Some clients fill every argument they do not use with null. 12,384 optional parameters here default to None while
+    their schema names one type (measured 2026-12-16 over 2,457 tools), so null was refused where leaving it out worked.
+    Accepting it here costs no schema text. Kept as sent: a required parameter, and one whose own schema takes null while
+    its default is something else (set_property's value), where null is a value."""
+    if not isinstance(args, dict) or not any(v is None for v in args.values()):
+        return args
+    required = set((schema or {}).get("required") or ())
+    props = (schema or {}).get("properties") or {}
+
+    def given(key):
+        prop = props.get(key) or {}
+        kinds = [prop] + list(prop.get("anyOf") or ()) + list(prop.get("oneOf") or ())
+        typed = any(k.get("type") or k.get("enum") or k.get("$ref") for k in kinds)
+        takes_null = not typed or any(k.get("type") == "null" or "null" in (k.get("type") if isinstance(k.get("type"), list)
+                                                                           else ()) for k in kinds)
+        return key in required or (takes_null and prop.get("default") is not None)
+    return {k: v for k, v in args.items() if v is not None or given(k)}
+
+
 class _SlimFastMCP(_sdk.ServerBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -679,6 +701,7 @@ class _SlimFastMCP(_sdk.ServerBase):
             # the same "you said X - did you mean Y?" as mif_call's refusal, meaning first (_unknown_params_refusal)
             raise ValueError(_unknown_params_refusal(name, unknown, accepted, required=schema.get("required") or (),
                                                      given=arguments)[0])
+        arguments = _drop_nulls(schema, arguments)
         if controls and tool is not None:
             ctx = context if context is not None else _sdk.current_context(self)
             raw = await _rc_run(name, controls, lambda: self._tool_manager.call_tool(
@@ -3039,6 +3062,9 @@ _FIND_INTENTS = (
      ("batch",)),
     (("bone",), ("world", "position", "location", "pie", "live", "where", "pose", "space"), False,
      ("read_component_pose",)),
+    # LEAVING EDIT MODE (FOUND 2026-12-18): "leave edit mode" found only bl_bisect_plane, so an agent whose file opened
+    # mid-edit wrote Python to leave it. The tool's name says set, object and mode, not leave or edit.
+    (("mode",), ("edit", "leave", "exit", "object", "sculpt", "pose", "paint"), False, ("bl_set_object_mode",)),
     (("socket",), ("world", "position", "location", "pie", "live", "where"), False, ("read_component_pose",)),
     ((), ("screenshot", "see", "capture", "picture", "image", "render"), True,
      ("capture_viewport", "ui_scenario_capture")),
@@ -4654,11 +4680,18 @@ def bl_book(query: str = None, chapter: int | str = None, max_chars: int = None,
 
 def _book_reply(res, query, chapter, max_chars, limit):
     """bl_book's answer from the add-on's reply res: res itself, unless no Blender answered or its add-on has no `book`
-    op - then the search of this MCP package's copy. Reads files only (gen_tool_access PURE_HELPERS)."""
+    op or no book folder - then the search of this MCP package's copy. Reads files only (gen_tool_access PURE_HELPERS)."""
     err = str(res.get("error") or "") if isinstance(res, dict) else ""
-    why = ("no Blender answered" if err.startswith("Blender backend unreachable")
+    # WHICH BLENDER DID NOT ANSWER (FOUND 2026-12-18): "no Blender answered" was said while one ran on another port - this
+    # session pointed at a port nothing listened on. The port is named, and _bl_unreachable's other listeners with it.
+    others = [r.get("port") for r in (res.get("listeners") or []) if isinstance(r, dict)] if err else []
+    why = ("nothing answered on :%s, the Blender port this session uses%s"
+           % (BLENDER_PORT, "; a MifBlender is listening on :%s - bl_status(port=...) switches this session to it"
+                            % ", :".join(str(p) for p in others) if others else "")
+           if err.startswith("Blender backend unreachable")
            else "the Blender that answered has an add-on without the book lookup" if "unknown endpoint 'book'" in err
-           else None)
+           else "the Blender that answered runs an add-on folder without the book"
+           if err.startswith("the book folder ") or err.startswith("this is a source checkout") else None)
     if why is None:
         return res
     mod = _book_index()
@@ -4666,7 +4699,7 @@ def _book_reply(res, query, chapter, max_chars, limit):
         return {"ok": False, "error": "%s, and this MCP install carries no book lookup (%s) - update MifBlender"
                                       % (why, os.path.join(_BOOK_ADDON_DIR, "book_index.py"))}
     try:
-        out = mod.search(os.path.join(_BOOK_ADDON_DIR, "book"), query, chapter, max_chars, limit)
+        out = mod.search(mod.find_book(_BOOK_ADDON_DIR), query, chapter, max_chars, limit)
     except mod.BookError as exc:
         return dict({"ok": False, "error": "%s (searched this MCP package's copy: %s)" % (exc, why)}, **exc.extra)
     out["source"] = "package"
@@ -5371,15 +5404,17 @@ def bl_mesh_quality(object: str = None, uv_layer: str = None, texel_density_for=
                     thickness_min_cm: float = None, game_ready: bool | dict = None, profile: str = None,
                     print_ready: bool = None, garment: bool | dict = None, triangle_density: bool | dict = None,
                     objects: list[str] = None, self_intersections: bool = None,
-                    duplicate_faces: bool = None, lean: bool = None, shape=None, density=None) -> dict:
-    "Measure the objectively checkable things that get an asset REJECTED from a store: ngons, non-manifold edges, loose verts and edges, zero-area faces, unapplied scale and rotation, empty material slots, UV loops outside the 0-1 tile, and texel density spread across faces. Returns every NUMBER plus `concerns`, which lists only defects with a defensible objective threshold - it says NOTHING about whether the asset looks good and does not pretend to. READ notMeasured BEFORE TRUSTING A CLEAN REPORT: a mesh with no UV layer gets no UV verdict at all, which is an absence of data rather than a pass, and an empty concerns list beside a skipped check is not a clean bill of health. Measures the mesh AS AUTHORED, not the evaluated result, because that is what exports and what a store inspects - a subdivision modifier would make every ngon and density figure describe something the file does not contain. texel_density_for takes a size or [w, h]. game_ready {triangleBudget, targetEdge, hem, allowNgons, uvOneTile, allowFloating, allowWaste} adds gameReady: pass or fail, each reason a measured number with its limit and the call that fixes it, or `choices` where only you can tell: floating parts, and triangles over the size class's number, the budget when no triangleBudget is given. Parts 2% or more of the longest side away, slivers under 10 micrometers, near-zero tangents and wasted faces fail it: 90% flat with no painted colors, or half out of any ray's reach. garment judges UV islands as pattern pieces. shape adds each face's aspect, smallest corner and quad twist past limits; density, faces per square metre either side of a direction or a vertex group."
+                    duplicate_faces: bool = None, lean: bool = None, shape=None, density=None,
+                    assembly: bool = None, allow_pairs: list = None) -> dict:
+    "Measure the objectively checkable things that get an asset REJECTED from a store: ngons, non-manifold edges, loose verts and edges, zero-area faces, unapplied scale and rotation, empty material slots, UV loops outside the 0-1 tile, and texel density spread across faces. Returns every NUMBER plus `concerns`, which lists only defects with a defensible objective threshold - it says NOTHING about whether the asset looks good and does not pretend to. READ notMeasured BEFORE TRUSTING A CLEAN REPORT: a mesh with no UV layer gets no UV verdict at all, which is an absence of data rather than a pass, and an empty concerns list beside a skipped check is not a clean bill of health. Measures the mesh AS AUTHORED, not the evaluated result, because that is what exports and what a store inspects - a subdivision modifier would make every ngon and density figure describe something the file does not contain. texel_density_for takes a size or [w, h]. game_ready {triangleBudget, targetEdge, hem, allowNgons, uvOneTile, allowFloating, allowWaste} adds gameReady: pass or fail, each reason a measured number with its limit and the call that fixes it, or `choices` where only you can tell: floating parts, and triangles over the size class's number, the budget when no triangleBudget is given. With `objects` it also judges the parts TOGETHER (assembly, default true): one that passes through another and comes out again, or that nothing holds up, makes allGameReady false; allow_pairs [[a, b]] names crossings that are meant, assembly false is for separate assets. Parts 2% or more of the longest side away, slivers under 10 micrometers, near-zero tangents and wasted faces fail it: 90% flat with no painted colors, or half out of any ray's reach. garment judges UV islands as pattern pieces. shape adds each face's aspect, smallest corner and quad twist past limits; density, faces per square metre either side of a direction or a vertex group."
     return _blender("mesh_quality", object=object, uvLayer=uv_layer,
                     texelDensityFor=texel_density_for, conventions=conventions, kind=kind, module=module_cm,
                     boundaryLoops=boundary_loops, bone=bone, armature=armature, poles=poles, jointRings=joint_rings,
                     facingAgainst=facing_against, flippedAgainst=flipped_against, collection=collection,
                     thickness=thickness, thicknessMinCm=thickness_min_cm, gameReady=game_ready, profile=profile,
                     printReady=print_ready, garment=garment, triangleDensity=triangle_density, objects=objects,
-                    selfIntersections=self_intersections, duplicateFaces=duplicate_faces, lean=lean, shape=shape, density=density)
+                    selfIntersections=self_intersections, duplicateFaces=duplicate_faces, lean=lean, shape=shape, density=density,
+                    assembly=assembly, allowPairs=allow_pairs)
 
 
 @mcp.tool()
@@ -6048,7 +6083,7 @@ def bl_build_tree(name: str = None, preset: str = None, seed: int = None, height
                   growth_stage: str = None, crown_base_ratio: float = None, whorl_spacing: float = None,
                   branch_mortality: float = None, leader_damage: float = None, crown_asymmetry: float = None,
                   light_azimuth: float = None, card_profile: str = None, envelope_blend: float = None,
-                  bark: dict[str, float | str] = None) -> dict:
+                  bark: dict[str, float | str] = None, branch_length: float = None, crown_base: float = None) -> dict:
     "Build a tree in Blender with real geometry leaves - one object with a bark slot and a leaf slot, its pivot at the trunk's base, the same tree for the same seed. stump builds a stump instead: flare, buttress roots and a cut, one closed mesh. Call mif_help(\"bl_build_tree\") first."
     return _blender("build_tree", name=name, preset=preset, seed=seed, height=height, trunkRadius=trunk_radius,
                     levels=levels, crownShape=crown_shape, leafShape=leaf_shape, leafSize=leaf_size,
@@ -6058,7 +6093,8 @@ def bl_build_tree(name: str = None, preset: str = None, seed: int = None, height
                     textureFolder=texture_folder, textureSize=texture_size, lods=lods, triangleBudget=triangle_budget,
                     stump=stump, growthStage=growth_stage, crownBaseRatio=crown_base_ratio, whorlSpacing=whorl_spacing,
                     branchMortality=branch_mortality, leaderDamage=leader_damage, crownAsymmetry=crown_asymmetry,
-                    lightAzimuth=light_azimuth, cardProfile=card_profile, envelopeBlend=envelope_blend, bark=bark, _timeout=600.0)
+                    lightAzimuth=light_azimuth, cardProfile=card_profile, envelopeBlend=envelope_blend, bark=bark,
+                    branchLength=branch_length, crownBase=crown_base, _timeout=600.0)
 
 @mcp.tool()
 def bl_build_kit_piece(kind: str = None, opening: str = None, module: float = None, length: float = None,
@@ -7847,24 +7883,28 @@ def bl_symmetrize_mesh(object: str, mode: str = None, axis: str = None, directio
 
 @mcp.tool()
 def bl_smooth_vertices(object: str, vertices: list = None, vertex_group: str = None, min_weight: float = None,
-                       iterations: int = None, factor: float = None, axes: str = None, keep_boundary: bool = None,
+                       iterations: int = None, factor: float = None, axes: str = None, keep_boundary: Any = None,
                        laplacian: bool = None, preserve_volume: bool = None, weighted: bool = None,
-                       implicit_strength: float = None) -> dict:
-    "Smooth a region of a Blender mesh - vertices, a vertex group or all - by iterations and factor along chosen axes, boundary kept, optionally Laplacian; displacement read back. weighted scales each vertex's step by its vertex_group weight; implicit_strength smooths out that length in one solve. See mif_help."
+                       implicit_strength: float = None, along: Literal["horizontal", "X", "Y", "Z"] | list[float] = None,
+                       along_angle: float = None) -> dict:
+    "Smooth a region of a Blender mesh - vertices, a vertex group or all - by iterations and factor along chosen axes, boundary kept, optionally Laplacian; displacement read back. weighted scales each vertex's step by its vertex_group weight; implicit_strength smooths out that length in one solve. along names a plane by its normal and averages only loop neighbours lying in it, so a wave along a band goes and its profile stays; keep_boundary 'group' holds the region's own edge. See mif_help."
     return _blender("smooth_vertices", object=object, vertices=vertices, vertexGroup=vertex_group,
                     minWeight=min_weight, iterations=iterations, factor=factor, axes=axes, keepBoundary=keep_boundary,
                     laplacian=laplacian, preserveVolume=preserve_volume, weighted=weighted,
-                    implicit=None if implicit_strength is None else {"strength": implicit_strength})
+                    implicit=None if implicit_strength is None else {"strength": implicit_strength}, along=along,
+                    alongAngle=along_angle)
 
 
 @mcp.tool()
 def bl_snap_to_surface(object: str, target: str, vertices: list = None, vertex_group: str = None, mode: str = None,
                        axis: str = None, offset: float = None, outside_only: bool = None,
-                       max_distance: float = None, riders: list = None, target_materials: list = None) -> dict:
-    "Snap a Blender mesh's vertices onto another mesh's surface: NEAREST, PROJECT_NORMAL or PROJECT_AXIS, an offset along the surface normal, outside_only to push out only. Reports the vertices that found no surface. riders carry meshes lying on it along."
+                       max_distance: float = None, riders: list = None, target_materials: list = None,
+                       target_loop: dict = None, strip_materials: list = None) -> dict:
+    "Snap a Blender mesh's vertices onto another mesh's surface: NEAREST, PROJECT_NORMAL or PROJECT_AXIS, an offset along the surface normal, outside_only to push out only. Reports the vertices that found no surface. riders carry meshes lying on it along. mode LOOP moves a strip (vertices, vertex_group or strip_materials) onto target_loop {edges | vertexGroup}, each cross-section whole; maxGap read back."
     return _blender("snap_to_surface", object=object, target=target, vertices=vertices, vertexGroup=vertex_group,
                     mode=mode, axis=axis, offset=offset, outsideOnly=outside_only, maxDistance=max_distance,
-                    riders=riders, targetMaterials=target_materials)
+                    riders=riders, targetMaterials=target_materials, targetLoop=target_loop,
+                    stripMaterials=strip_materials)
 
 
 @mcp.tool()
@@ -10106,8 +10146,8 @@ def bl_render_still(file_path: str = None, frame: float = None, samples: int = N
                     wire_color: list = None, wire_px: float = None, silhouette: Any = None, preview: bool = None,
                     solo_light: str = None, cast_check: Any = None, camera: str = None,
                     allow_cpu_fallback: bool = None, normal_space: str = None,
-                    review_regions: list[dict] = None, review_asset: _StillReview = None) -> dict:
-    "Render the current frame to a file. BLOCKS Blender's main thread for the whole render, so start small - a heavy frame exceeds the addon's job timeout and reads as a hung bridge. render() returns FINISHED whether or not a file appeared, so the file is stat'd afterwards and wroteFile/fileBytes are measurements rather than the operator's opinion. PASS return_image=True TO SEE THE RENDER: it comes back as an image block, scaled to preview_max_px on its longest edge (default 1024, at most 1568) and to preview_max_bytes of PNG (default 512 KB), smaller rather than refused; imageBlocks describes it and filePath stays the full file. With _image 'data' it comes back the old way, as `image`, a base64 PNG in the text at preview_max_px (default 128), omitted if its PNG exceeds preview_max_bytes (default 30000); imageOmittedReason then directs the caller to reduce preview_max_px or inspect file_path. renderedWidth/renderedHeight always describe the full artifact. A frame that would step a live simulation is refused unless allow_simulation. COMPUTE BACKEND (2026-10-05): compute_backend CPU (or NONE, Blender's word for it), OPTIX, CUDA, HIP, METAL or ONEAPI chooses Cycles' device for this in-process still - the choice that bl_render_animation's gpu option makes in its own process. It writes compute_device_type, a USER PREFERENCE and not a scene setting: it stays for every later Cycles render in this Blender session (and is kept if the preferences are saved), and the reply's computeBackend says so with preferenceWas / preferenceNow, the devices ticked and the scene's device. A backend that lists no device here is REFUSED with the backends that do, the preference put back and nothing rendered - measured headless on 5.2.2 with no GPU: compute_device_type takes CUDA though CUDA lists nothing, and Cycles then renders on the CPU in silence. Refused too on a scene that does not render with Cycles. Measured: NONE on the CPU on 4.2.23, 4.4.0, 5.0.1 and 5.2.2; a GPU backend's success path was not run (no GPU on that host). DEVICE GUARD: a Cycles scene asking for the GPU while compute_device_type enables no device (every fresh Blender) is REFUSED - it would render on the CPU in silence, 69.27 s against 1.10 s a frame - unless allow_cpu_fallback=True, which renders on the CPU and says so (cpuFallback); every Cycles reply's `device` names the scene device, backend, enabled devices and rendersOn. CAMERA: camera='Name' renders through that camera for this render only; scene.camera is put back after (a failed render too) and cameraOverride reads it back. MODE adds the debug renders normals (normal_space world or camera), flat, materialId and objectId (no antialiasing: each pixel one id's colour) and uvChecker (see mif_help); sceneReadBack says the scene is as it was."
+                    review_regions: list[dict] = None, review_asset: _StillReview = None, no_gpu: str = None) -> dict:
+    "Render the current frame to a file. BLOCKS Blender's main thread for the whole render, so start small - a heavy frame exceeds the addon's job timeout and reads as a hung bridge. render() returns FINISHED whether or not a file appeared, so the file is stat'd afterwards and wroteFile/fileBytes are measurements rather than the operator's opinion. PASS return_image=True TO SEE THE RENDER: it comes back as an image block, scaled to preview_max_px on its longest edge (default 1024, at most 1568) and to preview_max_bytes of PNG (default 512 KB), smaller rather than refused; imageBlocks describes it and filePath stays the full file. With _image 'data' it comes back the old way, as `image`, a base64 PNG in the text at preview_max_px (default 128), omitted if its PNG exceeds preview_max_bytes (default 30000); imageOmittedReason then directs the caller to reduce preview_max_px or inspect file_path. renderedWidth/renderedHeight always describe the full artifact. A frame that would step a live simulation is refused unless allow_simulation. COMPUTE BACKEND (2026-10-05): compute_backend CPU (or NONE, Blender's word for it), OPTIX, CUDA, HIP, METAL or ONEAPI chooses Cycles' device for this in-process still - the choice that bl_render_animation's gpu option makes in its own process. It writes compute_device_type, a USER PREFERENCE and not a scene setting: it stays for every later Cycles render in this Blender session (and is kept if the preferences are saved), and the reply's computeBackend says so with preferenceWas / preferenceNow, the devices ticked and the scene's device. A backend that lists no device here is REFUSED with the backends that do, the preference put back and nothing rendered - measured headless on 5.2.2 with no GPU: compute_device_type takes CUDA though CUDA lists nothing, and Cycles then renders on the CPU in silence. Refused too on a scene that does not render with Cycles. Measured: NONE on the CPU on 4.2.23, 4.4.0, 5.0.1 and 5.2.2; a GPU backend's success path was not run (no GPU on that host). DEVICE GUARD: a Cycles scene asking for the GPU while compute_device_type enables no device (every fresh Blender) is REFUSED - it would render on the CPU in silence, 69.27 s against 1.10 s a frame - unless allow_cpu_fallback=True, which renders on the CPU and says so (cpuFallback); every Cycles reply's `device` names the scene device, backend, enabled devices and rendersOn. CAMERA: camera='Name' renders through that camera for this render only; scene.camera is put back after (a failed render too) and cameraOverride reads it back. MODE adds the debug renders normals (normal_space world or camera), flat, materialId and objectId (no antialiasing: each pixel one id's colour) and uvChecker (see mif_help); sceneReadBack says the scene is as it was. NO GRAPHICS DRIVER (a container, a server): EEVEE and Workbench would end Blender there, so it renders with Cycles on the CPU and the reply says engineAsked, engineUsed and engineReason; no_gpu 'refuse' refuses instead."
     # THE ADD-ON'S OWN DEFAULTS (128 px, 30,000 bytes) ARE FOR BASE64 IN TEXT. A block is fitted here (_with_pictures), so the
     # add-on hands over a big preview rather than withholding one: 10 of the 25 previews asked for in a 22-run measurement
     # came back imageOmitted, and a model said so ("the preview was too large to come back to me").
@@ -10121,7 +10161,7 @@ def bl_render_still(file_path: str = None, frame: float = None, samples: int = N
                    mode=mode, clayColor=clay_color, wireColor=wire_color, wirePx=wire_px, silhouette=silhouette,
                    preview=preview, soloLight=solo_light, castCheck=cast_check, camera=camera,
                    allowCpuFallback=allow_cpu_fallback, normalSpace=normal_space, reviewRegions=review_regions,
-                   reviewAsset=review_asset)
+                   reviewAsset=review_asset, noGpu=no_gpu)
     if block and isinstance(res, dict):
         res = dict(res, _imageLimits=[preview_max_px, preview_max_bytes])
     return res
@@ -10134,7 +10174,9 @@ def bl_compare_to_reference(image: str = None, reference: str = None, compare_px
                             overwrite: bool = None, image_subject_key: Any = None, reference_subject_key: Any = None,
                             regions: list = None, full_resolution: bool = None, difference_image: str = None, rows: list[float] = None,
                             normalize: str = None, edge_band: Any = None, candidates: list = None, fit: Any = None,
-                            overlay_style: str = None, overlay_opacity: float = None, landmarks: dict = None) -> dict:
+                            overlay_style: str = None, overlay_opacity: float = None, landmarks: dict = None,
+                            overlay_difference: bool = None, report: str = None, camera: Any = None,
+                            subject: str = None, subject_distance: float = None) -> dict:
     "TURN 'match this reference' INTO A NUMBER. Returns silhouetteIoU (intersection over union of the two subject masks - ignores colour and lighting entirely and asks only whether the subject occupies the same space in frame, which is the number for matching a blockout) and meanAbsDiff (per-pixel luminance difference - sensitive to lighting and materials, so useful for 'is this the same shot' and useless for 'is this the same shape'). Reported separately rather than blended, because one score would hide which of the two moved. RENDER WITH A TRANSPARENT FILM FIRST (bl_set_render_settings film_transparent) - with an opaque background every pixel counts as subject, the mask becomes the whole frame, and IoU is 1.0 by definition; the op detects that and returns null with degenerateMask explaining, rather than a meaningless number. This is PIXEL similarity, not semantic similarity: a render matching a blockout's silhouette exactly with entirely wrong materials scores well and should."
     return _blender("compare_to_reference", image=image, reference=reference,
                     comparePx=compare_px, threshold=threshold, referenceMask=reference_mask, imageMask=image_mask,
@@ -10142,7 +10184,8 @@ def bl_compare_to_reference(image: str = None, reference: str = None, compare_px
                     imageSubjectKey=image_subject_key, referenceSubjectKey=reference_subject_key, regions=regions,
                     fullResolution=full_resolution, differenceImage=difference_image, rows=rows, normalize=normalize,
                     edgeBand=edge_band, candidates=candidates, fit=fit, overlayStyle=overlay_style,
-                    overlayOpacity=overlay_opacity, landmarks=landmarks)
+                    overlayOpacity=overlay_opacity, landmarks=landmarks, overlayDifference=overlay_difference,
+                    report=report, camera=camera, subject=subject, subjectDistance=subject_distance)
 
 
 @mcp.tool()
@@ -10205,11 +10248,12 @@ def bl_set_color_management(view_transform: str = None, look: str = None, exposu
 def bl_render_animation(frame_start: int = None, frame_end: int = None,
                         frame_step: int = None, scene: str = None, gpu: bool = None,
                         gpu_backend: str = None, memory_limit_gb: float = None, region: list = None,
-                        region_px: list = None, crop: bool = None, list_overwritten: bool = None) -> dict:
+                        region_px: list = None, crop: bool = None, list_overwritten: bool = None,
+                        no_gpu: str = None) -> dict:
     "Render a frame RANGE out of process and return immediately with a jobId to poll - the only shape that works, because every addon op runs on Blender's main thread under a 150s job timeout, so an in-process animation render freezes the bridge and the MCP gives up while the render carries on. It renders the SAVED .blend, not this session, so it refuses on an unsaved or dirty file rather than silently rendering the wrong scene - save with bl_save_file repoint_session true, since a plain save writes a copy and leaves the session unsaved; there is deliberately no output override, because -o would desynchronise the frame paths from the ones progress is measured against. Every expected frame path is stat'd BEFORE the render so a leftover file from an earlier run cannot be counted as progress. Poll with bl_render_status. gpu=true switches Cycles to the GPU with the OptiX denoiser for this job only, by injecting a script that runs after the file loads and before the first frame. Its warnings name every simulation that will not animate in that render (bl_render_info outOfProcessSimulations): bake_physics, then save, then render. gpu:true tries OPTIX, CUDA, HIP, METAL, ONEAPI in turn and keeps the first that lists a device; gpu_backend (with gpu:true) uses only that one - pass CUDA where OptiX lists the card but its kernel fails to load and no frame renders. On the GPU the job also turns on persistent data and, off OptiX, the denoiser on the GPU where the build has it - measured 18.5 s to 4.1 s for 12 frames on an RTX 4080 SUPER with CUDA, frames unchanged; the job log names what was applied. One heavy job at a time machine-wide (MIF_MAX_CHILD_JOBS, default 1): refused while another holds the slot; memory_limit_gb ends the render's process tree past that (default half of RAM, 0 none). existingFramesOverwritten is {count, first, last}; list_overwritten true adds every path."
     return _blender("render_animation", frameStart=frame_start, frameEnd=frame_end,
                     frameStep=frame_step, scene=scene, gpu=gpu, gpuBackend=gpu_backend, memoryLimitGB=memory_limit_gb,
-                    region=region, regionPx=region_px, crop=crop, listOverwritten=list_overwritten)
+                    region=region, regionPx=region_px, crop=crop, listOverwritten=list_overwritten, noGpu=no_gpu)
 
 
 @mcp.tool()
@@ -11590,12 +11634,12 @@ def bl_set_object_properties(settings: dict[str, Any], object: str = None, objec
 def bl_render_batch(output_dir: str, frames: list[int] = None, cameras: list[str] = None, prefix: str = None,
                     overwrite: bool = None, sheet: str = None, columns: int = None, resolution_x: int = None,
                     resolution_y: int = None, samples: int = None, max_seconds: float = None,
-                    allow_simulation: bool = None, review_asset: _BatchReview = None) -> dict:
-    "Render a set of Blender cameras and frames in one call, a file each, and tile them into a contact sheet - each render measured on disk, the camera and frame put back."
+                    allow_simulation: bool = None, review_asset: _BatchReview = None, no_gpu: str = None) -> dict:
+    "Render a set of Blender cameras and frames in one call, a file each, tiled into a contact sheet; camera and frame put back."
     return _blender("render_batch", outputDir=output_dir, frames=frames, cameras=cameras, prefix=prefix,
                     overwrite=overwrite, sheet=sheet, columns=columns, resolutionX=resolution_x,
                     resolutionY=resolution_y, samples=samples, maxSeconds=max_seconds,
-                    allowSimulation=allow_simulation, reviewAsset=review_asset, _timeout=900.0)
+                    allowSimulation=allow_simulation, reviewAsset=review_asset, noGpu=no_gpu, _timeout=900.0)
 
 
 @mcp.tool()
@@ -13028,7 +13072,7 @@ def bl_add_procedural_texture(material: str, type: str, node_name: str = None,
 def bl_set_color_ramp(node: str, material: str = None, tree: str = None, stops: list = None,
                       interpolation: str = None, color_mode: str = None,
                       hue_interpolation: str = None) -> dict:
-    "Set the STOPS of a Blender ColorRamp node - the one thing the generic node writer cannot do. bl_add_group_node writes node properties by their RNA name and REFUSES pointers, correctly, because a datablock named as a string is stored and ignored; a colour ramp is a pointer to a ColorRamp holding a COLLECTION of elements, so it falls outside that writer twice over. The result was that a ramp could be added to a material and never given a stop - two black-to-white defaults and no way to change them, which makes the node an expensive no-op. A ramp is how a procedural pattern becomes a material: noise on its own is grey mush, noise through three stops is concrete, rust or moss. Address the tree with `material` (a material name) or `tree` (any tree address - a node group, 'material:<name>', 'scene:world', 'scene:compositor'); they are separate parameters rather than two spellings of one because a material NAME and a tree ADDRESS are different things. stops is [{position: 0..1, color: [r,g,b] or [r,g,b,a]}]. A POSITION OUTSIDE 0..1 IS REFUSED RATHER THAN CLAMPED, because Blender clamps silently and the ramp then reads back agreeing with itself and disagreeing with the request. Every stop is validated before the first is written, since the write clears the ramp down to one element before rebuilding it. Blender keeps elements SORTED BY POSITION, so stops sent out of order come back reordered and the response says when that happened - the ramp is correct and the indices are Blender's."
+    "Set the STOPS of a Blender ColorRamp node - the one thing the generic node writer cannot do. bl_add_group_node writes node properties by their RNA name and REFUSES pointers, correctly, because a datablock named as a string is stored and ignored; a colour ramp is a pointer to a ColorRamp holding a COLLECTION of elements, so it falls outside that writer twice over. The result was that a ramp could be added to a material and never given a stop - two black-to-white defaults and no way to change them, which makes the node an expensive no-op. A ramp is how a procedural pattern becomes a material: noise on its own is grey mush, noise through three stops is concrete, rust or moss. Address the tree with `material` (a material name) or `tree` (any tree address - a node group, 'material:<name>', 'scene:world', 'scene:compositor'); they are separate parameters rather than two spellings of one because a material NAME and a tree ADDRESS are different things. stops is [{position: 0..1, color: [r,g,b] or [r,g,b,a]}], or plain [position, color] pairs. A POSITION OUTSIDE 0..1 IS REFUSED RATHER THAN CLAMPED, because Blender clamps silently and the ramp then reads back agreeing with itself and disagreeing with the request. Every stop is validated before the first is written, since the write clears the ramp down to one element before rebuilding it. Blender keeps elements SORTED BY POSITION, so stops sent out of order come back reordered and the response says when that happened - the ramp is correct and the indices are Blender's."
     return _blender("set_color_ramp", node=node, material=material, tree=tree, stops=stops,
                     interpolation=interpolation, colorMode=color_mode,
                     hueInterpolation=hue_interpolation)
@@ -13306,10 +13350,12 @@ def bl_object_relations(action: str, objects: Any = None, source: str = None, ta
 @mcp.tool()
 def bl_list_library_assets(library: str = None, folder: str = None, file: str = None, kinds: list = None,
                            catalog: str = None, tag: str = None, name: str = None, limit: int = None,
-                           offset: int = None, catalogs: bool = None) -> dict:
+                           offset: int = None, catalogs: bool = None, max_seconds: float = None,
+                           max_files: int = None, from_file: int = None) -> dict:
     "Browse a Blender asset library (a library name, a folder or one .blend) without opening its files: assets with kind, catalog, tags, description, author, preview; filtered and paged; the catalog tree. Bring one in with bl_append_from_file. See mif_help."
     return _blender("list_library_assets", library=library, folder=folder, file=file, kinds=kinds, catalog=catalog,
-                    tag=tag, name=name, limit=limit, offset=offset, catalogs=catalogs)
+                    tag=tag, name=name, limit=limit, offset=offset, catalogs=catalogs, maxSeconds=max_seconds,
+                    maxFiles=max_files, fromFile=from_file)
 
 
 @mcp.tool()
@@ -13554,12 +13600,12 @@ class _Silhouette(TypedDict, total=False):     # ops_lookdev.silhouette_plan, _S
 def bl_render_viewport(file_path: str = None, folder: str = None, frame_start: int = None, frame_end: int = None,
                        frame_step: int = None, camera: str = None, shading: str = None, color_type: str = None, resolution_x: int = None,
                        resolution_y: int = None, percentage: int = None, overlays: bool = None,
-                       silhouette: bool | _Silhouette = None) -> dict:
-    "A Blender playblast: Viewport Render in a session with a 3D View, a matching Workbench render headless - a still or a frame range (every frame_step-th frame) in seconds per frame; the reply names the route. See mif_help."
+                       silhouette: bool | _Silhouette = None, no_gpu: str = None) -> dict:
+    "A Blender playblast: Viewport Render in a session with a 3D View, a matching Workbench render headless - a still or a frame range; the reply names the route. See mif_help."
     return _blender("render_viewport", filePath=file_path, folder=folder, frameStart=frame_start, frameEnd=frame_end,
                     frameStep=frame_step, camera=camera, shading=shading, colorType=color_type, resolutionX=resolution_x,
                     resolutionY=resolution_y, percentage=percentage, overlays=overlays, silhouette=silhouette,
-                    _timeout=600.0)
+                    noGpu=no_gpu, _timeout=600.0)
 
 
 @mcp.tool()
@@ -13723,12 +13769,12 @@ def bl_recipe_detail_bake(object: str = None, detail: str = None, build: dict = 
 def bl_audit_placement(bounds: Any = None, floor: float = None, floor_tolerance: float = None,
                        prefix: str = None, collection: str = None, ignore: list = None,
                        check_overlaps: bool = None, max_report: int = None,
-                       evaluated: bool = None) -> dict:
-    "Sweep a whole Blender scene for objects that stick out of the room, float, sink into the floor, or collide - the level-dressing question, which bl_objects_overlap cannot answer because it asks about ONE pair and dressing asks about every object at once, hundreds of round trips away. IT CAUGHT A REAL DEFECT: two camp cots authored 0.75 x 1.95 were rotated 90 degrees about an object origin still at the world origin, swinging them from x 11.13 to 13.08 - straight through an east wall at x 13.0, which nothing in the render made obvious. EVERY TEST HERE IS AABB, and said so in the response: a cage and the pallet inside it share a bounding box without touching, so treat 'overlaps' as CANDIDATES and settle the ones that matter with bl_objects_overlap, which tests real geometry. A FLOATING OBJECT IS NOT AUTOMATICALLY WRONG - lights, wall fixtures and anything hung read as floating because they are - so 'floor' is opt-in and 'ignore' takes name prefixes, letting the caller say what is meant to rest on the ground. Bounds and floor are both optional and each enables its own test; with neither, this reports only what it audited. check_overlaps is off by default because it is O(n^2). Lists are capped at max_report and every one is returned beside its untruncated *Total, so a cap can never read as a clean scene. An object that draws instances - Geometry Nodes instances, particles, instancing - answers with instancesNote: instances are not part of any evaluated mesh, so this does not see them (measured on 3.6-5.2)."
+                       evaluated: bool = None, allow_pairs: list = None) -> dict:
+    "Sweep a whole Blender scene for objects that leave the room, float, sink into the floor or collide - the level-dressing question, which bl_objects_overlap cannot answer because it asks about ONE pair and dressing asks about every object at once, hundreds of round trips away. IT CAUGHT A REAL DEFECT: two camp cots authored 0.75 x 1.95 were rotated 90 degrees about an object origin still at the world origin, swinging them from x 11.13 to 13.08 - straight through an east wall at x 13.0, which nothing in the render made obvious. The bounds, floor and 'overlaps' tests are on bounding boxes: a cage and the pallet inside it share one without touching. check_overlaps then tests the pairs whose boxes meet on their REAL triangles, in `assembly`: passThrough (goes into another and comes out again), sinksIn (stops inside, as a joint does), touchesNothing (held up by nothing); allow_pairs names crossings that are meant. A FLOATING OBJECT IS NOT AUTOMATICALLY WRONG - lights, wall fixtures and anything hung read as floating because they are - so 'floor' is opt-in and 'ignore' takes name prefixes, letting the caller say what is meant to rest on the ground. Bounds and floor are both optional and each enables its own test; with neither, this reports only what it audited. check_overlaps is off by default because it is O(n^2). Lists are capped at max_report and every one is returned beside its untruncated *Total, so a cap can never read as a clean scene. An object that draws instances - Geometry Nodes instances, particles, instancing - answers with instancesNote: instances are not part of any evaluated mesh, so this does not see them (measured on 3.6-5.2)."
     return _blender("audit_placement", bounds=bounds, floor=floor,
                     floorTolerance=floor_tolerance, prefix=prefix, collection=collection,
                     ignore=ignore, checkOverlaps=check_overlaps, maxReport=max_report,
-                    evaluated=evaluated)
+                    evaluated=evaluated, allowPairs=allow_pairs)
 
 
 @mcp.tool()
@@ -14986,6 +15032,11 @@ def bl_enable_addon(module: str = None, file: str = None, enable: bool = None, p
     "Enable or disable a Blender add-on by module, or install a .py, .zip or 4.2+ extension package (into repo, default user_default) and enable it; uninstall removes it. Replies its name, version and classes. Gated by Allow run_python."
     return _blender("enable_addon", module=module, file=file, enable=enable, persistent=persistent, uninstall=uninstall,
                     repo=repo)
+
+
+def _editor_use_restore():
+    """No Unreal Editor in the Blender-only server, so no saved editor port to go back to."""
+    return None
 
 # ---------------------------------------------------------------------------
 # GAP REPORTS, DRAFTED IN A SESSION (2026-10-11, spec "File a gap report from inside a session").
@@ -16645,12 +16696,8 @@ async def mif_call(tool: str, args: dict | None = None) -> Any:
     # AN EXPLICIT null ON AN OPTIONAL PARAMETER MEANS "NOT GIVEN" (2026-12-08). A cold Haiku worker sent
     # bl_add_procedural_texture color_ramp: null and got a type refusal, because the schema's type is list and only its
     # absence means the default. Optional parameters default to None, so dropping the key is the call the model meant;
-    # a required one is left for the tool to refuse.
-    try:
-        required = set((getattr(registry[name], "parameters", None) or {}).get("required") or [])
-    except Exception:  # noqa: BLE001 - an unknown shape keeps the args as sent
-        required = set(args)
-    args = {k: v for k, v in args.items() if v is not None or k in required}
+    # a required one is left for the tool to refuse. The rule is _drop_nulls, as for a direct call.
+    args = _drop_nulls(getattr(registry[name], "parameters", None) or {}, args)
     wrapped = {} if _DOCS_FIRST else _wrap_lone_strings(registry[name].parameters, args)
     if not _DOCS_FIRST:
         renamed.update(_rename_row_keys(registry[name].parameters, args))
@@ -16789,6 +16836,11 @@ def main():
     args = parser.parse_args()
     DEBUG = args.debug or os.environ.get("MIF_BRIDGE_DEBUG", "").lower() in ("1", "true", "yes")
     print(_start_line(), file=sys.stderr, flush=True)       # always: a bug report names the SDK it started on (L13546)
+    back = _editor_use_restore()                             # a mif_editor use choice from before a restart, if still true
+    if back:                                                 # None in the Blender-only server, which has no editor port
+        print("MifBridge editor port %s: %s" % (back["port"], back["reason"] if back["restored"] or back.get("savedPort")
+                                                else "%s; %s" % (back["portFrom"], back["reason"])),
+              file=sys.stderr, flush=True)
     _log(f"starting; ue={BASE} timeout={TIMEOUT}s token={'from MIF_BRIDGE_TOKEN' if TOKEN is not None else _CRED.bridge_tokens()[1]}")
     # Reported, never dialled: connecting to Blender at startup would block the
     # MCP handshake whenever Blender is closed. bl_* tools connect lazily.

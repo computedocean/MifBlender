@@ -60,7 +60,7 @@ def op_ping(params):
         "sceneName": bpy.context.scene.name if bpy.context.scene else None,
         "objectCount": len(bpy.data.objects),
         "unitsPerBlenderUnit": UU_PER_BU,
-        "runPythonAllowed": bool(getattr(prefs, "allow_run_python", False)),
+        "runPythonAllowed": run_python_allowed(),
         # the add-on's two generative switches (ops_gen.py): the preference, the open file's project mode, and whether
         # the gen_* ops may run under both; the MCP server's bl_status adds its own switch
         "allowGenerative": _gen.preference_allows(),
@@ -76,6 +76,8 @@ def op_ping(params):
     # HOW THIS LISTENER AUTHENTICATES (1.4, token_store.py), never the token: per-install, custom, none, argument or the
     # headless default
     from . import _server as _live
+    if not out["runPythonAllowed"]:
+        out["runPythonNote"] = run_python_help()
     out["tokenSource"] = getattr(_live, "token_source", None) if _live is not None else None
     # WHO ELSE IS CONNECTED (2026-12-02): open client connections and how many have not shown a token yet. A background
     # Blender serves them all, one request at a time (server._serve_multiplexed), so a count here is never a lock-out.
@@ -1205,11 +1207,38 @@ def op_delete_object(params):
 # run_python  -- the escape hatch
 # ---------------------------------------------------------------------------
 
-RUN_PYTHON_HELP = (
+_RUN_PYTHON_OFF = (
     "run_python is disabled. Enable it in Edit > Preferences > Add-ons > MifBlender "
     "> 'Allow run_python'. It executes arbitrary code inside Blender with your user's "
     "privileges -- only enable it on a machine you control."
 )
+_RUN_PYTHON_NO_PREFS = (
+    "Allow run_python was not switched off: this Blender has no preferences for MifBlender at all, because the add-on "
+    "was registered without being enabled (imported and register() called, as scripts and the bpy module do), and with "
+    "no setting to read, run_python stays refused. Enable the add-on instead: import addon_utils; "
+    "addon_utils.enable(%r, default_set=True) - in place of register(), or after MifBlender's unregister(). Its setting "
+    "'Allow run_python' is on by default. It executes arbitrary code inside Blender with your user's privileges."
+)
+
+
+def run_python_state():
+    """"on", "off" (the preference is unticked) or "no-preferences" (the add-on is registered and not enabled, so there
+    is no preference to read). THE ONE READER of allow_run_python for every op that runs a caller's code: each kept its
+    own getattr(prefs, ..., False), which answered a missing preferences entry as if somebody had switched it off
+    (filed from use, 2026-12-15)."""
+    prefs = _prefs()
+    if prefs is None or not hasattr(prefs, "allow_run_python"):
+        return "no-preferences"
+    return "on" if prefs.allow_run_python else "off"
+
+
+def run_python_allowed():
+    return run_python_state() == "on"
+
+
+def run_python_help():
+    """Why code may not run here, and what to do about it."""
+    return _RUN_PYTHON_NO_PREFS % __package__ if run_python_state() == "no-preferences" else _RUN_PYTHON_OFF
 
 
 def op_run_python(params):
@@ -1246,9 +1275,8 @@ def op_run_python(params):
                    "run_python", {"reset": "fresh:true runs one call in a clean namespace; the shared one is cleared "
                                            "when a .blend loads.",
                                   "persistent": "names persist by default; fresh:true opts one call out."})
-    prefs = _prefs()
-    if not getattr(prefs, "allow_run_python", False):
-        raise MifOpError(RUN_PYTHON_HELP)
+    if not run_python_allowed():
+        raise MifOpError(run_python_help())
 
     code = take(params, "code", "script")
     path = take(params, "file", "filepath")
@@ -2910,9 +2938,9 @@ _BRIDGE_OPERATOR_CALLS = []
 
 
 def _require_run_python_gate(op):
-    if not getattr(_prefs(), "allow_run_python", False):
+    if not run_python_allowed():
         raise MifOpError("%s is refused: it runs code with the user's privileges, so it is gated by the same Allow "
-                         "run_python preference as run_python, and that is off. %s NOTHING was done." % (op, RUN_PYTHON_HELP))
+                         "run_python preference as run_python. %s NOTHING was done." % (op, run_python_help()))
 
 
 def _operator_by_id(op_id):

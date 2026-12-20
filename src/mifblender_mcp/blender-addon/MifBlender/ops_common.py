@@ -1452,6 +1452,65 @@ def assign_id_name(idblock, wanted, collection):
 # Object lookup / info
 # ---------------------------------------------------------------------------
 
+_MODE_REFUSAL = re.compile(r"\b(object|edit|sculpt|pose|particle|\w*paint\w*|edit_\w+|\w+_edit)\b[ -]mode\b", re.I)
+
+
+def mode_exit(text):
+    """{leaveMode: [{object, mode, op, params}], hint} for a refusal whose text is about a mode, naming the typed call that
+    leaves it - or None when the text is about something else or every object is in Object Mode.
+
+    WHY (FOUND 2026-12-18). About thirty ops refuse outside Object Mode, each in its own words ("leave edit mode first"),
+    and none said how; a file saved mid-edit then took Python although set_object_mode exists. The server's dispatcher
+    asks this once for every refusal, so an op written later is covered too."""
+    if not _MODE_REFUSAL.search(text or ""):
+        return None
+    rows = [{"object": o.name, "mode": o.mode, "op": "set_object_mode", "params": {"object": o.name, "mode": "OBJECT"}}
+            for o in bpy.data.objects if getattr(o, "mode", "OBJECT") != "OBJECT"][:10]
+    if not rows:
+        return None
+    return {"leaveMode": rows,
+            "hint": " To leave it: bl_set_object_mode(object=%r, mode='OBJECT')%s." % (
+                rows[0]["object"], ", and the same for each object in leaveMode" if len(rows) > 1 else "")}
+
+
+def read_through_edit_mode(op, params):
+    """A READ op's answer for a mesh that is in EDIT mode, or None when it is not (the op then reads as usual).
+
+    In edit mode Blender keeps the mesh in an edit BMesh: mesh.polygons holds the state from before the edits, and UV and
+    attribute data read as empty. So the open edits are flushed to the mesh (update_from_editmode, what a save does), an
+    unlinked-from-editing copy of the object and its mesh is put beside it under the object's own names, the op reads
+    that, and the copy is removed. The object stays in edit mode, its edits open and its selection as it was."""
+    name = params.get("object") or params.get("name")
+    obj = bpy.data.objects.get(name) if isinstance(name, str) else None
+    if obj is None or obj.type != "MESH" or obj.mode != "EDIT" or obj.library is not None or obj.data.library is not None:
+        return None
+    obj.update_from_editmode()
+    mesh, obj_name, mesh_name = obj.data, obj.name, obj.data.name
+    twin = twin_mesh = None
+    try:
+        twin_mesh = mesh.copy()
+        twin = obj.copy()
+        twin.data = twin_mesh
+        obj.name, mesh.name = "mif_edit_open", "mif_edit_open"
+        twin.name, twin_mesh.name = obj_name, mesh_name
+        for coll in obj.users_collection:
+            coll.objects.link(twin)
+        bpy.context.view_layer.update()
+        out = op(dict(params))
+    finally:
+        if twin is not None:
+            remove_objects([twin])      # the one removal path (test_blender_view_layer_after_delete VL100)
+        if twin_mesh is not None:
+            bpy.data.meshes.remove(twin_mesh)
+        obj.name, mesh.name = obj_name, mesh_name
+        bpy.context.view_layer.update()
+    if obj.name != obj_name or obj.mode != "EDIT":
+        raise MifOpError("reading '%s' in edit mode left it named '%s' in %s mode. Do not trust this state."
+                         % (obj_name, obj.name, obj.mode))
+    out["readInEditMode"] = True
+    return out
+
+
 def get_object(name, want_mesh=False):
     if not isinstance(name, str) or not name:
         raise MifOpError("'object' is required (an object name; list them with list_objects)")
@@ -1580,7 +1639,8 @@ def edit_mode_stale(obj):
         "objectMode": obj.mode,
         "staleNote": ("'%s' is in %s mode, so these figures are the mesh as it was when OBJECT "
                       "mode was last left - Blender keeps live edits in a separate BMesh. Leave "
-                      "edit mode and call again for the current state." % (obj.name, obj.mode)),
+                      "edit mode (bl_set_object_mode(object=%r, mode='OBJECT')) and call again for the current "
+                      "state." % (obj.name, obj.mode, obj.name)),
     }
 
 

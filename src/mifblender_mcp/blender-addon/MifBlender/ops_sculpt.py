@@ -784,7 +784,7 @@ def op_symmetrize_mesh(params):
 
 # --------------------------------------------------------------------------------------------------- smooth_vertices
 _SMV_KEYS = {"object", "vertices", "vertexGroup", "minWeight", "iterations", "factor", "axes", "keepBoundary",
-             "laplacian", "preserveVolume", "weighted", "implicit"}
+             "laplacian", "preserveVolume", "weighted", "implicit", "along", "alongAngle"}
 
 
 # PER-VERTEX WEIGHTS AND ONE IMPLICIT SOLVE (2026-12-11, found 2026-12-06): the vertex group was only a mask, and bmesh's
@@ -913,6 +913,48 @@ def _laplacian_pass(bm, verts, factor, axes, hc):
         v.co = smoothed[i]
 
 
+def _along_normal(raw, tail):
+    """The plane's normal (a unit Vector, world) from along: 'horizontal', an axis letter or [x, y, z]."""
+    if isinstance(raw, str):
+        key = raw.strip().upper()
+        axes = {"HORIZONTAL": (0.0, 0.0, 1.0), "X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}
+        if key in axes:
+            return Vector(axes[key]), raw.strip().lower()
+    elif (isinstance(raw, (list, tuple)) and len(raw) == 3
+          and all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in raw)):
+        n = Vector(finite_floats(raw, "along"))
+        if n.length > 1e-9:
+            return n.normalized(), [round(c, 6) for c in n.normalized()]
+    raise MifOpError("along is 'horizontal', an axis X, Y or Z, or [x, y, z]: the world normal of the plane the loops to "
+                     "smooth along run in, got %r. %s" % (raw, tail))
+
+
+def _loop_neighbours(verts, mw3, normal, max_sin):
+    """{vertex index: [neighbour indices]} along the loops that run in the plane of `normal` (world). At a vertex of four
+    edges, each in two quads, the two edge loops through it are its opposite edge pairs, and the pair lying more nearly in
+    the plane is taken; elsewhere every edge within the angle of the plane. A cross-section edge is never averaged in, so
+    a profile across the band (a bead, a rib) keeps its shape."""
+    def off_plane(v, e):
+        d = mw3 @ (e.other_vert(v).co - v.co)
+        return abs(d.normalized().dot(normal)) if d.length > 1e-12 else 1.0
+    out = {}
+    for v in verts:
+        es = list(v.link_edges)
+        quad = len(es) == 4 and all(len(e.link_faces) == 2 and all(len(f.verts) == 4 for f in e.link_faces) for e in es)
+        if quad:
+            e0 = es[0]
+            f0 = set(e0.link_faces)
+            opp = [e for e in es[1:] if not (set(e.link_faces) & f0)]
+            if len(opp) == 1:
+                rest = [e for e in es[1:] if e is not opp[0]]
+                pairs = [(e0, opp[0]), tuple(rest)]
+                best = min(pairs, key=lambda pr: off_plane(v, pr[0]) + off_plane(v, pr[1]))
+                out[v.index] = [e.other_vert(v).index for e in best]
+                continue
+        out[v.index] = [e.other_vert(v).index for e in es if off_plane(v, e) <= max_sin]
+    return out
+
+
 def op_smooth_vertices(params):
     """Smooth a region of a mesh's vertices - a list, a vertex group, or all - with bmesh's smooth or Laplacian smooth.
 
@@ -925,10 +967,17 @@ def op_smooth_vertices(params):
       vertices [indices] | vertexGroup (with minWeight, default 0: every vertex with weight in it) - default all
       iterations (1-500, default 1), factor (0-1, default 0.5)
       axes                  'XYZ' (default) or any of its letters - the axes the smoothing moves along
-      keepBoundary (bool)   default true: open-boundary vertices stay put
       laplacian (bool)      default false: a Laplacian pass (own code since 1.5.4), with preserveVolume (default true: HC correction)
       weighted (bool)       with vertexGroup: each vertex's step is scaled by its weight (a weight 0.05 moves a twentieth
                             as far); without it the group is a mask (minWeight in or out), as before
+      along                 (2026-12-19) 'horizontal', an axis X / Y / Z or [x, y, z]: the world normal of the plane the
+                            loops run in. Each chosen vertex averages only its two neighbours on the edge loop through it
+                            that lies most nearly in that plane (at a vertex of four quad edges; elsewhere its edges
+                            within alongAngle, default 45 degrees, of the plane), so a wave along a band goes and the
+                            profile across it (a bead, a rib) stays. axes still limits the coordinates that move. Not with
+                            laplacian or implicit
+      keepBoundary          true (default): open-boundary vertices stay put; 'group' (2026-12-19) also holds every chosen
+                            vertex with a neighbour outside the chosen ones - the edge of the region, on a closed mesh too
       implicit {strength}   one implicit solve of (I + t W L) V' = V instead of iterations: strength is the length scale
                             smoothed out, in the mesh's own units (t = strength^2, L weighted by 1/edge length^2); W the
                             weights with weighted, else 1 on the chosen vertices. Excludes iterations, factor, laplacian.
@@ -958,8 +1007,27 @@ def op_smooth_vertices(params):
     axes = str(take(params, "axes", default="XYZ", kind=str)).upper()
     if not 1 <= its <= 500 or not 0.0 <= factor <= 1.0 or not axes or set(axes) - set("XYZ"):
         raise MifOpError("iterations 1-500, factor 0-1, axes letters of XYZ. %s" % tail)
-    keep_b = take_bool(params, "keepBoundary", default=True)
+    keep_raw = params.get("keepBoundary", True)
+    if keep_raw == "group":
+        keep_b, keep_group = True, True
+    elif isinstance(keep_raw, bool):
+        keep_b, keep_group = keep_raw, False
+    else:
+        raise MifOpError("keepBoundary is true (open-boundary vertices stay), false, or 'group' (the chosen region's own "
+                         "edge stays too), got %r. %s" % (keep_raw, tail))
     lap = take_bool(params, "laplacian", default=False)
+    along = None
+    if params.get("along") is not None:
+        along, along_label = _along_normal(params["along"], tail)
+        clash = [k for k in ("laplacian", "implicit", "preserveVolume") if params.get(k) not in (None, False)]
+        if clash:
+            raise MifOpError("along averages each vertex with its loop neighbours only; %s smooth over every neighbour. "
+                             "%s" % (", ".join(clash), tail))
+    elif params.get("alongAngle") is not None:
+        raise MifOpError("alongAngle goes with along. %s" % tail)
+    along_angle = finite_float(params.get("alongAngle", 45.0), "alongAngle")
+    if not 0.0 < along_angle < 90.0:
+        raise MifOpError("alongAngle is degrees between 0 and 90, got %g. %s" % (along_angle, tail))
     if params.get("preserveVolume") is not None and not lap:
         raise MifOpError("preserveVolume goes with laplacian:true. %s" % tail)
     obj = _mesh_object(take(params, "object", required=True, kind=str), "smooth")
@@ -995,13 +1063,18 @@ def op_smooth_vertices(params):
         bm.verts.ensure_lookup_table()
         start = [v.co.copy() for v in bm.verts]
         verts = [v for v in bm.verts if pick is None or v.index in pick]
-        kept = 0
+        kept = group_kept = 0
         if keep_b:
             before = len(verts)
             verts = [v for v in verts if not v.is_boundary]
             kept = before - len(verts)
+        if keep_group and pick is not None:
+            before = len(verts)
+            verts = [v for v in verts if all(e.other_vert(v).index in pick for e in v.link_edges)]
+            group_kept = before - len(verts)
         if not verts:
-            raise MifOpError("no vertex is left to smooth (all on the open boundary, and keepBoundary is on). %s" % tail)
+            raise MifOpError("no vertex is left to smooth (all on the %s, and keepBoundary holds it). %s"
+                             % ("open boundary or the region's edge" if keep_group else "open boundary", tail))
         wts = {v.index: (wmap[v.index] if weighted else 1.0) for v in verts}
         bm.normal_update()
         normals = [tuple(v.normal) for v in bm.verts]
@@ -1016,6 +1089,18 @@ def op_smooth_vertices(params):
             new, solve = implicit_smooth(co, edges, w, strength * strength, ["XYZ".index(a) for a in axes])
             for v in verts:
                 v.co = Vector(new[v.index])
+        elif along is not None:
+            nbr = _loop_neighbours(verts, obj.matrix_world.to_3x3(), along, math.sin(math.radians(along_angle)))
+            mask = [1.0 if a in axes else 0.0 for a in "XYZ"]
+            no_loop = [i for i, ns in nbr.items() if not ns]
+            for _ in range(its):
+                pos = {v.index: v.co.copy() for v in bm.verts}
+                for v in verts:
+                    ns = nbr[v.index]
+                    if not ns:
+                        continue
+                    step = (sum((pos[k] for k in ns), Vector()) / len(ns) - pos[v.index]) * (factor * wts[v.index])
+                    v.co = pos[v.index] + Vector((step.x * mask[0], step.y * mask[1], step.z * mask[2]))
         else:
             for _ in range(its):
                 prev = {v.index: v.co.copy() for v in verts} if weighted else None
@@ -1042,6 +1127,12 @@ def op_smooth_vertices(params):
            else None, "axes": axes, "laplacian": lap, "weighted": weighted,
            "verticesChosen": len(pick) if pick is not None else n, "verticesMoved": len(moved),
            "maxDisplacement": round(worst, 6), "boundaryKept": kept, "displacement": stats}
+    if keep_group:
+        out["groupEdgeKept"] = group_kept
+    if along is not None:
+        out["along"] = {"normal": along_label, "alongAngle": along_angle, "verticesWithoutLoop": len(no_loop),
+                        "note": "each vertex averaged its neighbours on the loop through it that lies in the plane; a "
+                                "vertex with none (verticesWithoutLoop) stayed put"}
     if strength is not None:
         out["implicit"] = {"strength": strength, "t": strength * strength, **solve}
     if not moved:

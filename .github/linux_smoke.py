@@ -6,7 +6,8 @@ server over stdio the way an AI app drives it.
 It starts serve-headless, waits for its one ready line on stdout, then starts the MCP server (no arguments, stdio) with
 the same port and token file and calls, through mif_call: bl_status (it must say background true), bl_create_primitive
 (a cube), bl_set_render_settings (Cycles on the CPU, 128 px, 4 samples) and bl_render_still. The PNG it writes must not
-be a blank frame: its pixels are decoded here and more than one colour must be found. Each step prints one line; with
+be a blank frame: its pixels are decoded here and more than one colour must be found. Then the same on EEVEE, which needs
+a graphics driver: without one the add-on must render with Cycles and say so. Each step prints one line; with
 --summary the same lines go to that file (GITHUB_STEP_SUMMARY) beside the Blender and mcp versions it ran. Blender is
 stopped through serve-headless, by the process this started, never by name. Standard library only.
 """
@@ -225,6 +226,25 @@ def windows_image_check(rpc, png):
             raise SystemExit("FAIL bl_set_image_path: expected Textures/albedo.PNG with pixels: %s" % str(result)[:500])
 
 
+def eevee_check(rpc, png):
+    """EEVEE on a runner that may have no graphics driver: a picture either way, the reply naming the engine used, the
+    scene's engine put back, and Blender still answering."""
+    rpc.call("bl_set_render_settings", {"engine": "EEVEE"})
+    asked = rpc.call("bl_render_info", {}).get("engine")
+    out = os.path.splitext(png)[0] + "_eevee.png"
+    still = rpc.call("bl_render_still", {"file_path": out}, timeout=600)
+    if not os.path.isfile(out) or len(png_colours(out)) < 2:
+        raise SystemExit("FAIL bl_render_still on EEVEE: no picture: %s" % json.dumps(still)[:600])
+    used = still.get("engineUsed") or still.get("engine")
+    if used != asked and (still.get("engineAsked") != asked or not still.get("engineReason")):
+        raise SystemExit("FAIL bl_render_still on EEVEE: %s rendered and the reply does not say why" % used)
+    now = rpc.call("bl_render_info", {}).get("engine")
+    if now != asked:
+        raise SystemExit("FAIL bl_render_still on EEVEE: the scene's engine is %s, it was %s" % (now, asked))
+    return "bl_render_still on EEVEE: %s used, Blender alive, the engine put back%s" % (
+        used, " (%s)" % still["engineReason"] if still.get("engineReason") else "")
+
+
 def run(a):
     lines = []
 
@@ -270,6 +290,7 @@ def run(a):
         shutil.copyfile(out, a.out)
         say("PASS bl_render_still: %s, %d bytes, %s colours" % (os.path.basename(out), size,
                                                                "64 or more" if colours >= 64 else colours))
+        say("PASS " + eevee_check(rpc, out))
         if sys.platform.startswith("linux"):
             windows_image_check(rpc, out)
             say("PASS Windows image path: reopened .blend, reported missing texture and reloaded Textures/albedo.PNG")

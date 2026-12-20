@@ -18,6 +18,17 @@ _PLAIN = {"create_mesh", "create_primitive", "sdf_union"}
 _NOT_MESH_BUILDS = {"build_node_graph", "build_pass_composite"}
 
 
+def over_budget_note(out, obj, remedy):
+    """Say in a build's reply that the mesh is over game_ready's count for its size, and what makes one that is not. The
+    count alone left a dense default looking like a fault (found in use, 2026-12-15)."""
+    from .ops_mesh import mesh_counts, triangle_budget_for_size          # noqa: PLC0415
+    row = triangle_budget_for_size(obj)
+    tris = mesh_counts(obj)["tris"]
+    if row and tris > row["triangleBudget"]:
+        out["gameReadyNote"] = ("%d triangles, over the %d that mesh_quality gameReady takes for a %s object (%g cm): %s"
+                                % (tris, row["triangleBudget"], row["sizeClass"], row["longestSideCm"], remedy))
+
+
 def applies(endpoint):
     return isinstance(endpoint, str) and endpoint not in _NOT_MESH_BUILDS and (endpoint in _PLAIN or endpoint.startswith("build_"))
 

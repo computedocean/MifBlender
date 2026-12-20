@@ -173,6 +173,35 @@ def _stamp(book_dir, files):
     return tuple(st)
 
 
+def find_book(addon_dir):
+    """The book folder to search for the add-on at addon_dir: its own book/ when that holds a chapter, else - in a source
+    checkout, whose add-on folder never has one - the book build a dev tool names.
+
+    WHY (FOUND 2026-12-18). Only a release carries book/ (build_blender_public.copy_book); it is not in git. A Blender or
+    an MCP server run from a checkout therefore answered "reinstall the add-on from the release zip" on a machine that had
+    the book. Returns the add-on's own path when neither holds a book, so load() refuses naming where it belongs."""
+    own = os.path.join(addon_dir, "book")
+    if _files(own)[0]:
+        return own
+    finder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(addon_dir))), "blender_book_source.py")
+    if os.path.isfile(finder):
+        import importlib.util                        # noqa: PLC0415 - only a checkout gets here
+        try:
+            spec = importlib.util.spec_from_file_location("_mif_blender_book_source", finder)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            built = mod.book_source()
+        except Exception as exc:                     # noqa: BLE001 - a lookup that cannot look says so, below
+            raise BookError("this is a source checkout, whose add-on folder carries no book, and %s could not say where "
+                            "the book build is: %s: %s" % (finder, type(exc).__name__, exc))
+        if _files(built)[0]:
+            return built
+        raise BookError("the book folder %s is missing - this is a source checkout, whose add-on folder never carries the "
+                        "book, and there is no book build at %s either (name one with MIF_BLENDER_BOOK or blenderBook in "
+                        "~/.mifbridge/local.json, or install the add-on from a release zip)" % (own, built))
+    return own
+
+
 def load(book_dir):
     """The index of the book at book_dir: {dir, info, chapters, sections, df, avgdl}. Raises BookError when the folder
     is missing or holds no chapter to search."""
@@ -361,7 +390,7 @@ def search(book_dir, query, chapter=None, max_chars=None, limit=None):
     out = {"ok": True, "query": query, "results": results,
            "chars": sum(len(r["excerpt"]) for r in results), "maxChars": max_chars,
            "matchedSections": len(scored),
-           "book": {"addonVersion": idx["info"].get("addon_version"), "chapters": len(idx["chapters"]),
+           "book": {"dir": book_dir, "addonVersion": idx["info"].get("addon_version"), "chapters": len(idx["chapters"]),
                     "sections": len(idx["sections"])}}
     if paths is not None:
         out["chapterFilter"] = sorted(paths)

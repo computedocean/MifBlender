@@ -72,7 +72,9 @@ def setup_steps():
          "The Studio plugin (MifBridge.server.lua) is in %s: copy it from there into Studio's local plugins folder "
          "(Studio: Plugins tab > Plugins Folder), then restart Studio." % _MC.other_engines_zip()),
         "Open a place (a new Baseplate is fine for a first run).",
-        "Press MifBridge > Connect in the Plugins tab. When Studio asks whether the plugin may reach 127.0.0.1, allow it.",
+        "Press MifBridge > Connect in the Plugins tab. When Studio asks whether the plugin may reach localhost, allow it.",
+        "Connected before and not now? Since December 2026 Studio refuses a plugin older than 0.17.24, which dials 127.0.0.1 (Output "
+        "says 'Request to private/reserved IP addresses is not allowed'): copy the plugin again and restart Studio.",
         "Port %d and token are the plugin's settings; they must match MIF_ROBLOX_PORT and MIF_ROBLOX_TOKEN here." % PORT,
         "Optional, beside MifBridge: Roblox's own Studio MCP server (execute_luau, input, save_place). Turn it on in "
         "Studio: Assistant > Manage MCP Servers > Enable Studio as MCP server, then add Roblox_Studio to your client "

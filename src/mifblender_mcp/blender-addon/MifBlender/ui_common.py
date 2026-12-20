@@ -365,11 +365,14 @@ def health_checks(refresh_slow=False):
     else:
         rows.append({"id": "token", "status": "ok", "text": "Own token · loopback only",
                      "detail": "127.0.0.1 only, and every request must carry your token.", "fix": None})
-    allow = bool(settings.allow_run_python) if settings else True
+    from .ops_scene import run_python_help, run_python_state          # the one reader of the preference
+    state = run_python_state()
+    allow = state == "on"
     rows.append({"id": "run_python", "status": "info",
                  "text": "run_python allowed" if allow else "run_python blocked",
                  "detail": "The escape hatch that runs arbitrary Python. Untick it in the preferences if you do not "
-                           "need it." if allow else "Scripts sent by a client are refused.", "fix": "prefs"})
+                           "need it." if allow else run_python_help() if state == "no-preferences" else
+                           "Scripts sent by a client are refused.", "fix": "prefs"})
     # THE GENERATIVE MODE, BOTH SWITCHES THIS SIDE HOLDS (ops_gen.py): the preference, for every file, and this file's
     # project mode, the user's choice. A project whose mode is not chosen works as generative and says so.
     from . import ops_gen

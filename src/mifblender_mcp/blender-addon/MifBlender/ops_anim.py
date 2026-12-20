@@ -3705,15 +3705,15 @@ def op_add_driver(params):
         # Auto Run Python Scripts is on - a route to running code with Allow run_python off. Checked before the first
         # evaluation below; a refused driver is taken off again, so nothing is left behind.
         if getattr(drv, "is_simple_expression", True) is False:
-            from .ops_scene import _prefs, RUN_PYTHON_HELP   # noqa: PLC0415
-            if not getattr(_prefs(), "allow_run_python", False):
+            from .ops_scene import run_python_allowed, run_python_help   # noqa: PLC0415
+            if not run_python_allowed():
                 try:
                     owner.driver_remove(dpath) if index is None else owner.driver_remove(dpath, int(index))
                 except (RuntimeError, TypeError, ValueError):
                     pass
-                raise MifOpError("expression %r is not one Blender evaluates by itself, so it would run as Python, and "
-                                 "Allow run_python is off. Use arithmetic on the variables (var * 2 + 1, min(a, b), sin(var)) "
-                                 "or a SUM/AVERAGE/MIN/MAX driver. %s NOTHING was added." % (expression, RUN_PYTHON_HELP))
+                raise MifOpError("expression %r is not one Blender evaluates by itself, so it would run as Python, "
+                                 "which is not allowed here. Use arithmetic on the variables (var * 2 + 1, min(a, b), sin(var)) "
+                                 "or a SUM/AVERAGE/MIN/MAX driver. %s NOTHING was added." % (expression, run_python_help()))
     if curve_pts is not None:
         # THE GENERATOR GOES FIRST: a new driver curve carries a Generator modifier that maps value to value, and
         # keyframes beside it are overridden by it, so a response curve needs it removed.

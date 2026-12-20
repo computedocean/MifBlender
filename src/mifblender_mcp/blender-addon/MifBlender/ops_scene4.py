@@ -46,6 +46,7 @@ import bmesh
 import bpy
 from mathutils import Matrix, Vector
 
+from . import drawcheck
 from .ops_common import (MifOpError, check_output_path, finite_floats, get_object, refuse_override_data,
                          reject_unknown, require_editable, rnd, take, take_bool, take_float, take_int)
 from .ops_sceneaudit import _axes, _move_world, _object_list, world_bounds
@@ -1113,6 +1114,15 @@ def op_solve_exposure(params):
     applied, exposureAfter (read back), predictedMean (measuredMean x 2^exposure).
     """
     reject_unknown(params, SOLVE_EXPOSURE_PARAMS, "solve_exposure")
+    with drawcheck.engine(bpy.context.scene, tail=_CHANGED) as instead:       # no graphics driver: Cycles on the CPU
+        out = _solve_exposure(params)
+    if instead is not None:
+        out.update(instead)
+    return out
+
+
+def _solve_exposure(params):
+    """solve_exposure's work, on a scene whose engine can draw here."""
     tail = _CHANGED
     sc = bpy.context.scene
     if sc.camera is None:

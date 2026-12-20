@@ -6193,6 +6193,11 @@ def _material_or_refuse(name, tail="NOTHING was changed."):
     return mat
 
 
+def is_stop_pair(item):
+    """[position, color]: the plain form of a ramp stop most callers try first (found in use, 2026-12-15)."""
+    return isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[1], (list, tuple))
+
+
 def _check_ramp_stops(raw, tail="NOTHING was changed."):
     """Validate a stops list completely and return [(position, [r,g,b,a])]. Writes NOTHING.
 
@@ -6213,9 +6218,11 @@ def _check_ramp_stops(raw, tail="NOTHING was changed."):
                          % (_MAX_RAMP_STOPS, len(raw), tail))
     out = []
     for i, item in enumerate(raw):
+        if is_stop_pair(item):
+            item = {"position": item[0], "color": item[1]}
         if not isinstance(item, dict):
             raise MifOpError("stop %d must be an object like {\"position\": 0.5, \"color\": "
-                             "[0.2,0.2,0.2]}, got %r. %s" % (i, item, tail))
+                             "[0.2,0.2,0.2]} or the pair [0.5, [0.2,0.2,0.2]], got %r. %s" % (i, item, tail))
         unknown = [k for k in item if k not in ("position", "pos", "color", "colour")]
         if unknown:
             raise MifOpError("stop %d has unknown key(s) %s - a stop takes position and color. %s"
@@ -6634,6 +6641,8 @@ def op_set_color_ramp(params):
                            and [round(p, 6) for p, _ in stops]
                            != [s["position"] for s in after["stops"]]),
     }
+    if stops is not None and any(is_stop_pair(s) for s in raw_stops):
+        out["stopsReadAs"] = [{"position": p, "color": c} for p, c in stops]
     if out["stopsReordered"]:
         out["orderNote"] = ("Blender keeps a colour ramp's elements SORTED BY POSITION, so the "
                             "stops came back in a different order than they were sent. The ramp is "

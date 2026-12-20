@@ -39,6 +39,7 @@ except ImportError:                     # pragma: no cover - every Blender 3.6-5
     # missing numpy costs this op, not the import. ops_audio does the same.
     np = None
 
+from .game_ready_build import over_budget_note
 from .ops_common import (MifOpError, finite_float, finite_int, reject_unknown, remove_objects, take, take_bool,
                          take_float, take_int)
 from .ops_create import _created, _link_new, _place, _place_values, _resolve_collection
@@ -50,6 +51,7 @@ BUILD_TREE_PARAMS = (
     "leafCount", "leafColor", "leafColor2", "barkColor", "bark", "collision", "location", "rotation", "collection",
     "leafClusters", "leavesPerCluster", "output", "textureFolder", "textureSize", "lods", "triangleBudget", "stump",
     "cardProfile", "envelopeBlend", "growthStage", "crownBaseRatio", "whorlSpacing", "branchMortality", "leaderDamage", "crownAsymmetry", "lightAzimuth",
+    "branchLength", "crownBase",
 )
 _STUMP_KEYS = {"height", "radius", "flare", "flareHeight", "roots", "cut", "segments", "sink"}
 _ROOT_KEYS = {"count", "spread", "divePoint", "archHeight", "thickness", "seed", "style", "lift", "sides"}
@@ -1770,6 +1772,10 @@ def op_build_tree(params):
       levels (int)          branch levels below the trunk, 1 to 3
       crownShape (str)      conical, spherical, hemispherical, cylindrical, taperedCylindrical, flame, inverseConical,
                             tendFlame - the envelope the first-level branch lengths follow
+      branchLength (float)  0.05 to 3, default 1: the first-level branches' length as a share of the preset's (0.3
+                            gives a cane or a reed short side shoots along its stem instead of a crown)
+      crownBase (float)     0 to 0.9: where the first-level branches start, a share of the height; default the
+                            preset's (0.5 leaves a stem bare for its lower half). With growthStage use crownBaseRatio
       leafShape (str)       ovate, lanceolate, round (6 triangles), needle (a bundle of three, 6 triangles),
                             palmate (26), lobed (32), cordate (12), pinnate (a compound leaf of 14 leaflets, 58)
       leafSize (cm)         the leaf's length, 0.5 to 60; each leaf varies +-25%
@@ -1846,6 +1852,22 @@ def op_build_tree(params):
     if crown not in _CROWNS:
         raise MifOpError("crownShape must be one of %s, got '%s'. NOTHING was created." % (", ".join(_CROWNS), crown))
     cfg["crown"] = crown
+    branch_length = take_float(params, "branchLength", default=None)
+    if branch_length is not None:
+        if not 0.05 <= branch_length <= 3.0:
+            raise MifOpError("branchLength is %g; it must be 0.05 to 3 (a share of the preset's first-level branch "
+                             "length). NOTHING was created." % branch_length)
+        ln = cfg["lengths"]
+        cfg["lengths"] = (ln[0], ln[1] * branch_length) + tuple(ln[2:])
+    crown_base = take_float(params, "crownBase", default=None)
+    if crown_base is not None:
+        if cfg.get("growthStage"):
+            raise MifOpError("crownBase shapes a tree with no growthStage; with growthStage pass crownBaseRatio. "
+                             "NOTHING was created.")
+        if not 0.0 <= crown_base <= 0.9:
+            raise MifOpError("crownBase is %g; it must be 0 to 0.9 (a share of the height). NOTHING was created."
+                             % crown_base)
+        cfg["baseSize"] = crown_base
     leaf_shape = take(params, "leafShape", default=cfg["leafShape"], kind=str)
     if leaf_shape not in _LEAF_SHAPES:
         raise MifOpError("leafShape must be one of %s, got '%s'. NOTHING was created."
@@ -2140,6 +2162,9 @@ def op_build_tree(params):
         "elapsedSeconds": round(time.perf_counter() - started, 2),
     })
     out["output"] = output
+    if not game:
+        over_budget_note(out, obj, "this is the dense tree, for Nanite or to bake from; output gameReady makes one of cards at "
+                                   "the count, with its LODs")
     if game:
         total = bark_tris + len(leaf_t)
         out["uvMap"]["leaves"] = "each card spans the whole 0-1 square, u along the cluster from its base"

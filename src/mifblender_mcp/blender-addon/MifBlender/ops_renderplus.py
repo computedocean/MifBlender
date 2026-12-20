@@ -24,6 +24,7 @@ import time
 
 import bpy
 
+from . import drawcheck
 from .ops_common import (MifOpError, abs_output_path, check_output_path, check_writable_dir, get_object,
                          live_simulations, reject_unknown, take, take_bool, take_float, take_int)
 
@@ -52,7 +53,7 @@ def _load(path, tail):
 # ------------------------------------------------------------------------------------------------------ render_batch
 
 RENDER_BATCH_PARAMS = ("frames", "cameras", "outputDir", "prefix", "overwrite", "sheet", "columns", "resolutionX",
-                       "resolutionY", "samples", "maxSeconds", "allowSimulation", "reviewAsset")
+                       "resolutionY", "samples", "maxSeconds", "allowSimulation", "reviewAsset", "noGpu")
 
 
 def _asset_passes(options):
@@ -87,6 +88,8 @@ def op_render_batch(params):
                             most 600); what is left comes back as continueWith. In a window Blender reads 'not
                             responding' while a call runs, and the reply warns past 10 s
       allowSimulation (bool) frames that step a live simulation are refused without it
+      noGpu (str)           render_still's: "cycles" (default) or "refuse" where there is no graphics driver; the reply
+                            then has engineAsked, engineUsed and engineReason
     Reply: renders [{camera, frame, file, wroteFile, fileBytes, seconds}], rendered, skipped (past maxSeconds), sheet
     {file, width, height, columns, rows, cell}, cameraRestored, frameRestored.
     """
@@ -183,6 +186,8 @@ def op_render_batch(params):
                          "allowSimulation true. %s" % (frames, len(others), ", ".join(
                              "%s%s" % (r["object"] + " / " if r["object"] else "", r["modifier"]) for r in others),
                              tail))
+    no_gpu = drawcheck.choice(params.get("noGpu"))
+    instead = {}
     from .ops_render import op_render_still
     cam0, frame0 = sc.camera, int(sc.frame_current)
     rows, skipped, t0, took = [], [], time.time(), []
@@ -197,12 +202,14 @@ def op_render_batch(params):
                 skipped.append(skip)
                 continue
             sc.camera = cam
-            call = dict(overrides, filePath=stem, frame=f, allowSimulation=True)
+            call = dict(overrides, filePath=stem, frame=f, allowSimulation=True, noGpu=no_gpu)
             t1 = time.time()
             if label:
                 call.update(extra, camera=cam.name)
             r = op_render_still(call)
             took.append(time.time() - t1)
+            instead = instead or {k: v for k, v in r.items() if k.startswith(("engineAsked", "engineUsed", "engineReason",
+                                                                              "engineNote", "notDrawn"))}
             rows.append({"camera": cam.name, "frame": f, "file": r.get("filePath"),
                          "wroteFile": bool(r.get("wroteFile")), "fileBytes": r.get("fileBytes"),
                          "seconds": r.get("elapsedSeconds"), "resolution": r.get("resolution")})
@@ -217,7 +224,7 @@ def op_render_batch(params):
             sc.frame_set(frame0)
     out = {"rendered": sum(1 for r in rows if r["wroteFile"]), "renders": rows, "skipped": skipped,
            "totalSeconds": round(time.time() - t0, 3), "cameraRestored": sc.camera == cam0,
-           "frameRestored": int(sc.frame_current) == frame0}
+           "frameRestored": int(sc.frame_current) == frame0, **instead}
     if skipped:
         out["skippedNote"] = ("%d render(s) not started: the next would have run past maxSeconds %g. continueWith holds "
                               "the call(s) that render them" % (len(skipped), max_s))

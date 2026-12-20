@@ -1395,13 +1395,15 @@ def _start_bake_job(work, stamp, sid, obj, types, bakes, orm, backend, baked, me
         raise MifOpError("could not start %s (%s). %s" % (exe, exc, tail))
     watch = childproc.watch(popen, sid, mem_bytes, "blender bake")
     job_id = "bakeset_%s" % stamp
+    advice = _bake_advice(backend, [b for p in sets for b in p["bakes"]] if sets is not None else bakes)
     if sets is not None:
-        return _start_bake_sets_reply(job_id, popen, watch, log_fh, log_path, out_path, blend, snapped, waited, sets)
+        return dict(_start_bake_sets_reply(job_id, popen, watch, log_fh, log_path, out_path, blend, snapped, waited, sets),
+                    **advice)
     _JOBS[job_id] = {"popen": popen, "watch": watch, "logHandle": log_fh, "log": log_path, "out": out_path,
                      "types": types, "started": time.time(), "baked": baked, "ormAsked": bool(orm),
                      "files": {b["type"]: b["params"]["filepath"] for b in bakes}}
     dl = caller_deadline()
-    return {"jobId": job_id, "object": obj.name, "outOfProcess": True, "pid": popen.pid, "maps": types,
+    return {**advice, "jobId": job_id, "object": obj.name, "outOfProcess": True, "pid": popen.pid, "maps": types,
             "files": {b["type"]: b["params"]["filepath"] for b in bakes},
             "orm": orm["filepath"] if orm else None, "sessionCopy": blend, "log": log_path,
             # WHICH STATE THE JOB BAKES, said in the reply: the copy was written before this answer, so nothing the
@@ -1418,6 +1420,33 @@ def _start_bake_job(work, stamp, sid, obj, types, bakes, orm, backend, baked, me
                 ". The baked material '%s' is built by the poll that sees the job finish (or by the next save of this "
                 "file once it has): a job never polled or saved leaves none" % baked["name"] if baked is not None
                 else "")}
+
+
+# WHAT A START REPLY LEFT OUT (found in use 2026-12-15): five 2048 maps at 128 samples took 405 s on the CPU and 23 s with
+# computeBackend OPTIX, and nothing said a faster device was there. The default stays the CPU.
+_FLAT_MAPS = ("BASE_COLOR", "NORMAL", "ROUGHNESS", "METALLIC")          # read per texel, not integrated over light (B148)
+_FLAT_MAP_SAMPLES = 8
+_SAMPLES_DEFAULT = 16                                                   # bake_texture's own; said only above it
+
+
+def _bake_advice(backend, bakes):
+    """{fasterDevice, samplesNote}, each only when there is something to say."""
+    from .ops_render import faster_backends                              # noqa: PLC0415
+    out = {}
+    others = faster_backends() if backend in (None, "NONE") else {}
+    if others:
+        best = next(iter(others))
+        out["fasterDevice"] = {
+            "devices": others, "argument": {"computeBackend": best},
+            "note": "this job bakes on the CPU%s; %s is here, and computeBackend \"%s\" bakes on it"
+                    % (", the default" if backend is None else ", as asked", ", ".join(others[best]), best)}
+    over = {b["type"]: b["params"].get("samples") for b in bakes
+            if b["type"] in _FLAT_MAPS and (b["params"].get("samples") or 0) > _SAMPLES_DEFAULT}
+    if over:
+        out["samplesNote"] = ("%s at %s samples: these maps read one value per texel, so more than a few samples buy only time - "
+                              "bake them at 4 to %d, and keep the count for AO and the lit maps"
+                              % (", ".join(sorted(over)), max(over.values()), _FLAT_MAP_SAMPLES))
+    return out
 
 
 # ONE JOB FOR MANY OBJECTS (1.5.6, spec L12982, found 2026-12-06): 111 one-object jobs on a 77 MB scene each wrote a full

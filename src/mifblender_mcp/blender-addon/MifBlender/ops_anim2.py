@@ -1021,9 +1021,9 @@ def op_driver_copy(params):
                              % (downer.name, dpath, didx, tail))
         drv = fc.driver
         if drv.type == "SCRIPTED" and getattr(drv, "is_simple_expression", True) is False and not _python_allowed():
-            from .ops_scene import RUN_PYTHON_HELP   # noqa: PLC0415
-            raise MifOpError("the driver on %s runs its expression %r as Python, and Allow run_python is off. %s %s"
-                             % (_label(fc), drv.expression, RUN_PYTHON_HELP, tail))
+            from .ops_scene import run_python_help   # noqa: PLC0415
+            raise MifOpError("the driver on %s runs its expression %r as Python, which is not allowed here. %s %s"
+                             % (_label(fc), drv.expression, run_python_help(), tail))
         vars_ = []
         for v in drv.variables:
             tgts = []

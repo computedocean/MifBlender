@@ -4936,8 +4936,10 @@ def _cylinder(buf, x, y, z0, r, rings, sides, role, tile, s):
                                ((k + 1) * 2 * math.pi * r / sides / tile, rings[ri][0] / tile),
                                ((k + 1) * 2 * math.pi * r / sides / tile, rings[ri + 1][0] / tile),
                                (k * 2 * math.pi * r / sides / tile, rings[ri + 1][0] / tile)])
+    # THE TOP IN TRIANGLES (2026-12-15): one face of 6 or 8 corners failed gameReady, and an engine cuts it its own way
     top = ids[-1]
-    buf.face(tuple(top), role, None, tile=tile)
+    for k in range(1, sides - 1):
+        buf.face((top[0], top[k], top[k + 1]), role, None, tile=tile)
 
 
 def _runs(comps):

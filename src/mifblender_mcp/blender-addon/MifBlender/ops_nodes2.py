@@ -26,6 +26,7 @@ BLENDER VERSIONS. A graph spec names node types by bl_idname, so a type this bui
 made, naming it. The zones name their release: simulation 3.6, repeat 4.0, for-each element 4.3, closures 5.0. A group's
 interface is tree.inputs / tree.outputs on 3.6 and tree.interface from 4.0 (_iface_new and _iface_spec take both).
 """
+import copy
 import json
 import math
 import os
@@ -34,7 +35,9 @@ import bpy
 
 from .ops_common import (MifOpError, finite_floats, get_object, reject_unknown, rnd, take, take_bool, take_float,
                          take_int)
+from . import drawcheck
 from . import ops_nodes as N
+from .ops_material import is_stop_pair
 
 SPEC_FORMAT = "mif.nodegraph/1"
 _TREE_TYPES = ("GeometryNodeTree", "ShaderNodeTree", "CompositorNodeTree")
@@ -301,9 +304,9 @@ def _check_spec(spec, tail, what="spec"):
         raise MifOpError("%s names node(s) %s more than once. %s" % (what, dup, tail))
     for k, lk in enumerate(spec.get("links") or []):
         if not (isinstance(lk, list) and len(lk) == 4 and lk[0] in names and lk[2] in names
-                and isinstance(lk[1], int) and isinstance(lk[3], int)):
-            raise MifOpError("%s links[%d] is [fromNode, outputIndex, toNode, inputIndex] between named nodes, got "
-                             "%r. %s" % (what, k, lk, tail))
+                and all(isinstance(v, (int, str)) and not isinstance(v, bool) and v != "" for v in (lk[1], lk[3]))):
+            raise MifOpError("%s links[%d] is [fromNode, output, toNode, input] between named nodes, each socket its index, "
+                             "name or identifier, got %r. %s" % (what, k, lk, tail))
     for k, it in enumerate(spec.get("interface") or []):
         if not isinstance(it, dict) or not isinstance(it.get("name"), str) or it.get("inOut") not in ("INPUT",
                                                                                                     "OUTPUT") \
@@ -405,9 +408,15 @@ def _set_ramp(node, ramp, tail):
         els.remove(els[len(els) - 1])
     while len(els) < len(stops):
         els.new(0.5)
+    stops = [{"position": s[0], "color": s[1]} if is_stop_pair(s) else s for s in stops]
+    for s in stops:
+        if not isinstance(s, dict):
+            raise MifOpError("node '%s' colorRamp stops are {position, color} objects or [position, color] pairs, got %r. %s"
+                             % (node.name, s, tail))
     for e, st in zip(els, sorted(stops, key=lambda s: s.get("position", 0.0))):
         e.position = float(st.get("position", 0.0))
-        e.color = tuple(finite_floats(list(st.get("color") or [0, 0, 0, 1]), "colorRamp.color"))
+        rgba = finite_floats(list(st.get("color") or [0, 0, 0, 1]), "colorRamp.color")
+        e.color = tuple(rgba + [1.0] if len(rgba) == 3 else rgba)
 
 
 def _set_curves(node, cm):
@@ -474,6 +483,31 @@ def _find_in(node, coll, idx, ident):
     return coll[idx] if 0 <= idx < len(coll) else None
 
 
+def _link_socket(node, side, ref, link, tail):
+    """The index of the socket a link names: an index as it is, or a name or identifier, case aside, among the sockets in use.
+    MORE THAN ONE MATCH IS REFUSED WITH THE CHOICES - a Math node has two inputs called Value, and picking the first would
+    wire the wrong one in silence. A group's identifiers are counters a new tree restarts, so there only names count."""
+    coll = getattr(node, side)
+    n = len(coll)
+    if isinstance(ref, int):
+        if 0 <= ref < n:
+            return ref
+        raise MifOpError("link %s cannot be made: '%s' has %d %s on this build. %s" % (link, node.name, n, side, tail))
+    live = [(i, s) for i, s in enumerate(coll) if getattr(s, "enabled", True) and s.identifier != "__extend__"]
+    idents = not _by_index_only(node)
+    for same in (lambda a: a == ref, lambda a: a.strip().lower() == ref.strip().lower()):
+        hits = [i for i, s in live if same(s.name) or (idents and same(s.identifier))]
+        if hits:
+            break
+    if len(hits) == 1:
+        return hits[0]
+    rows = ", ".join("%d %s%s" % (i, s.name or "(no name)", " (%s)" % s.identifier if idents and s.identifier != s.name else "")
+                     for i, s in live if not hits or i in hits)
+    raise MifOpError("link %s cannot be made: %s of '%s' %s %r. Choose by index%s: %s. %s"
+                     % (link, "%d %s" % (len(hits), side) if hits else "none of the %s" % side, node.name,
+                        "answer to" if hits else "is called", ref, " or identifier" if idents else "", rows, tail))
+
+
 def _clear_tree(tree):
     for n in list(tree.nodes):
         tree.nodes.remove(n)
@@ -485,7 +519,7 @@ def _clear_tree(tree):
                 coll.clear()
 
 
-def _fill(tree, spec, group_map, tail):
+def _fill(tree, spec, group_map, tail, read_as=None):
     """Build spec into an EMPTY tree. Raises MifOpError naming what would not go in; the caller rolls back."""
     made = {}
     if _has_interface(tree):
@@ -611,12 +645,13 @@ def _fill(tree, spec, group_map, tail):
                                                                                   exc, tail))
     for lk in spec.get("links") or []:
         a, b = made[lk[0]], made[lk[2]]
-        out = a.outputs[lk[1]] if 0 <= lk[1] < len(a.outputs) else None
-        inp = b.inputs[lk[3]] if 0 <= lk[3] < len(b.inputs) else None
-        if out is None or inp is None:
-            raise MifOpError("link %s cannot be made: '%s' has %d outputs and '%s' %d inputs on this build. %s"
-                             % (lk, a.name, len(a.outputs), b.name, len(b.inputs), tail))
-        tree.links.new(out, inp)
+        asked = list(lk)
+        # the spec is the op's own copy: the index goes into it, for the read-back to compare with
+        lk[1], lk[3] = _link_socket(a, "outputs", lk[1], asked, tail), _link_socket(b, "inputs", lk[3], asked, tail)
+        if asked != lk and read_as is not None:
+            read_as.append({"asked": asked, "readAs": list(lk),
+                            "sockets": [a.outputs[lk[1]].name, b.inputs[lk[3]].name]})
+        tree.links.new(a.outputs[lk[1]], b.inputs[lk[3]])
     return made
 
 
@@ -718,7 +753,8 @@ def op_build_node_graph(params):
                        open, description, parent, sockets [interface index]}] (4.0+; nested panels 4.4+), nodes [{name,
                        type (bl_idname), location, width, label, parent, mute, hide, properties, nodeGroup,
                        pairedOutput, items {collection: [{name, type}]}, inputs [{i, id, value}], outputs [{i,
-                       value}] (a Value or RGB node's own value), colorRamp, curveMapping}], links [[fromNode, outputIndex, toNode, inputIndex]], groups {name: spec}}
+                       value}] (a Value or RGB node's own value), colorRamp, curveMapping}], links [[fromNode, output, toNode, input]] (a socket's index, name or
+                       identifier; linksReadAs gives the index each name was read as), groups {name: spec}}
       specFile (str)   instead of spec: a .json file holding it (a generator's output, so a big spec does not pass
                        inline); refused beside spec, or when missing or not JSON
       group (str)      build into a NEW node group of this name (refused when one exists); or
@@ -738,6 +774,7 @@ def op_build_node_graph(params):
     tail = "NOTHING was changed."
     spec = _spec_from_file(params, tail)
     _check_spec(spec, tail)
+    spec, read_as = copy.deepcopy(spec), []
     gname = take(params, "group", kind=str)
     tname = take(params, "tree", kind=str)
     replace = take_bool(params, "replace", default=False)
@@ -784,7 +821,7 @@ def op_build_node_graph(params):
             g = bpy.data.node_groups.new(name, sub["treeType"])
             made_groups.append(g)
             group_map[name] = g
-            _fill(g, sub, group_map, tail_back)
+            _fill(g, sub, group_map, tail_back, read_as)
         for row in spec["nodes"]:
             if row.get("nodeGroup"):
                 need(row["nodeGroup"])
@@ -793,7 +830,7 @@ def op_build_node_graph(params):
             made_groups.append(target)
         else:
             _clear_tree(target)
-        _fill(target, spec, group_map, tail_back)
+        _fill(target, spec, group_map, tail_back, read_as)
     except Exception:
         if tname is not None and before is not None:
             _clear_tree(target)
@@ -814,6 +851,11 @@ def op_build_node_graph(params):
            "groupsBuilt": [g.name for g in made_groups if g != target], "groupsReused": reused,
            "replaced": len(before["nodes"]) if before else 0, "matchesSpec": not diffs,
            "differences": diffs[:_LIMIT_DIFFS]}
+    if read_as:
+        out["linksReadAs"] = read_as[:_LIMIT_DIFFS]
+    pairs = [r["name"] for r in spec["nodes"] if any(is_stop_pair(s) for s in (r.get("colorRamp") or {}).get("stops") or [])]
+    if pairs:
+        out["stopsReadAs"] = {"nodes": pairs, "form": "[position, color]"}
     if len(diffs) > _LIMIT_DIFFS:
         out["differencesTruncated"] = len(diffs)
     if spec.get("blender") and spec["blender"] != bpy.app.version_string:
@@ -1620,7 +1662,10 @@ def probe_compositor(tree, target, sock, pixels, percent):
         r.use_compositing, r.use_sequencer, r.resolution_percentage = True, False, percent
         fmt.file_format = "OPEN_EXR"
         fmt.color_depth, fmt.color_mode = "32", "RGBA"
-        bpy.ops.render.render(write_still=False)
+        with drawcheck.engine(sc) as instead:
+            bpy.ops.render.render(write_still=False)
+        if instead is not None:
+            out.update(instead)
         res = bpy.data.images.get("Render Result")
         if res is None:
             raise MifOpError("the render left no Render Result. The links and settings are put back.")

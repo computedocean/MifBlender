@@ -90,9 +90,10 @@ import bmesh
 import bpy
 from mathutils import Matrix, Vector
 
+from . import assembly
 from .ops_common import (remove_objects, MifOpError, UU_PER_BU, simulation_guard, assign_id_name, axis_index, bone_segment, check_output_path,
                          children_by_parent,
-                         edit_mode_stale, file_before, finite_float, finite_floats,
+                         edit_mode_stale, read_through_edit_mode, file_before, finite_float, finite_floats,
                          get_object, mesh_counts, object_info, reject_unknown, replaced_fields, require_editable,
                          rnd, rotation_is_identity, select_only, selection_restore, selection_snapshot,
                          shared_data_note, take, take_bool, take_float, take_int,
@@ -12517,6 +12518,9 @@ def op_mesh_stats(params):
                             answers its instances only. See _instance_rows.
     """
     reject_unknown(params, _STATS_KEYS, "mesh_stats")
+    mid_edit = read_through_edit_mode(op_mesh_stats, params)
+    if mid_edit is not None:
+        return mid_edit
     frame = take_int(params, "frame")
     comps, av = _parse_geometry_request(params)
     inst = _parse_instances(params)
@@ -13903,7 +13907,7 @@ MESH_QUALITY_PARAMS = (
     "object", "name", "uvLayer", "texelDensityFor", "conventions", "kind", "module", "boundaryLoops", "bone",
     "armature", "poles", "jointRings", "facingAgainst", "flippedAgainst", "collection", "thickness", "thicknessMinCm",
     "gameReady", "profile", "printReady", "garment", "triangleDensity", "objects", "selfIntersections", "duplicateFaces",
-    "lean",
+    "lean", "assembly", "allowPairs",
 )
 _KIT_ONE_MESH_KEYS = ("object", "name", "boundaryLoops", "bone", "armature", "poles", "jointRings", "facingAgainst",
                       "flippedAgainst", "thickness", "thicknessMinCm", "gameReady", "garment",
@@ -14996,6 +15000,33 @@ def _game_ready_per_object(params):
     return out
 
 
+def _game_ready_set(params):
+    """mesh_quality objects + gameReady: a verdict per object, then one for the parts together (assembly.py, found in use
+    2026-12-15: wings ran through the middle of two engines and every part passed, each being judged alone). `assembly`
+    false leaves the second out, for separate assets that share a place; allowPairs names crossings that are meant."""
+    params = dict(params)
+    together = take_bool(params, "assembly", default=True)
+    params.pop("assembly", None)
+    pairs = params.pop("allowPairs", None)
+    names = params.get("objects")
+    if pairs is not None and not together:
+        raise MifOpError("allowPairs belongs to the assembly check, and assembly is false. NOTHING was measured.")
+    allow = assembly.check_pairs(pairs, names if isinstance(names, list) else [])
+    out = _game_ready_per_object(params)
+    objs = [bpy.data.objects.get(n) for n in dict.fromkeys(names)]
+    objs = [o for o in objs if o is not None and o.type == "MESH"]
+    if not together or len(objs) < 2:
+        return out
+    spec = _game_ready_spec(params.get("gameReady")) or {}
+    out["assembly"] = assembly.judge(objs, allow, bool(spec.get("allowFloating")))
+    if out["assembly"]["pass"] is not True:
+        out["allGameReady"] = False
+    if out.get("lean"):
+        for key in ("sinksIn", "inside", "note", "seconds"):
+            out["assembly"].pop(key, None)
+    return out
+
+
 # WHAT EVERY ROW WOULD REPEAT, SAID ONCE (2026-12-09). A 14-part game-ready check answered 27.6k characters, and about
 # 1.2k of each row's 2k were the same limits and notes: the floating and sliver thresholds, the area note, the budget
 # rule and the reach note. A cold Haiku worker re-reads every reply on every later request, so these move to one
@@ -15454,6 +15485,12 @@ def op_mesh_quality(params):
                                equal without case (one asset in Unreal), and every finding that differs with the
                                pieces it differs on. Takes conventions, kind, module, texelDensityFor and uvLayer;
                                the one-mesh reports are refused with it. An empty collection is refused.
+      assembly (bool)          with `objects` and gameReady, default true: the named parts judged TOGETHER on their real
+                               geometry - passThrough (a part that goes into another and comes out again, with its
+                               depth, the length inside and how far it comes out), sinksIn (goes in and stops, as a
+                               joint does: no fault), touchesNothing (nothing holds it up). A fault makes
+                               allGameReady false. Pass false for separate assets that share a place.
+      allowPairs [[a, b]]      crossings that are meant, an axle through a wheel: still listed, no longer a fault
       gameReady {triangleBudget, allowNgons, uvOneTile, allowFloating, allowWaste}   add `gameReady`: pass or fail for a game engine (1.4), each reason a
                                measured number with its limit and the call that fixes it - triangles over the budget,
                                n-gons (unless allowNgons), non-manifold and loose geometry, a missing UV layer, UVs
@@ -15507,6 +15544,9 @@ def op_mesh_quality(params):
                          "level. NOTHING was measured." % (", ".join(misplaced), "is" if len(misplaced) == 1 else "are",
                                                            misplaced[0]))
     reject_unknown(params, MESH_QUALITY_PARAMS, "mesh_quality")
+    mid_edit = read_through_edit_mode(op_mesh_quality, params)
+    if mid_edit is not None:
+        return mid_edit
     _refuse_shape_density_elsewhere(params)
     profile = export_profile(params, "NOTHING was measured.", MESH_QUALITY_PROFILES)
     if profile == "roblox":
@@ -15524,7 +15564,11 @@ def op_mesh_quality(params):
         raise MifOpError("profile decides which rules conventions and gameReady hold the piece to, and neither was asked "
                          "for. Pass conventions true or gameReady. NOTHING was measured.")
     if params.get("objects") is not None and params.get("gameReady") and params.get("triangleDensity") is None:
-        return _game_ready_per_object(params)
+        return _game_ready_set(params)
+    for key in ("assembly", "allowPairs"):
+        if params.get(key) is not None:
+            raise MifOpError("%s goes with `objects` and gameReady: it judges the named parts together. NOTHING was measured."
+                             % key)
     if params.get("triangleDensity") is not None or params.get("objects") is not None:
         return _triangle_density_table(params)
     if params.get("collection") is not None:

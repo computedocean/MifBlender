@@ -5154,8 +5154,8 @@ def op_circularize(params):
 
 # --------------------------------------------------------------------------------------------- surface snapping
 _SNAP_KEYS = ("object", "name", "target", "vertices", "vertexGroup", "mode", "axis", "offset", "outsideOnly",
-              "maxDistance", "riders", "targetMaterials")
-_SNAP_MODES = ("NEAREST", "PROJECT_NORMAL", "PROJECT_AXIS")
+              "maxDistance", "riders", "targetMaterials", "targetLoop", "stripMaterials")
+_SNAP_MODES = ("NEAREST", "PROJECT_NORMAL", "PROJECT_AXIS", "LOOP")
 _QUAD_KEYS = ("object", "name", "target", "fromEdges", "quads", "distance", "direction", "steps", "snap", "offset",
               "mirror", "weldDistance")
 _QUAD_SNAPS = ("FACE", "FACE_NEAREST", "NONE")
@@ -5303,11 +5303,20 @@ def _snap_core(params):
     both ways). offset (world, default 0) lifts the point along the surface normal at the hit. outsideOnly moves only the
     vertices below that lifted surface (a push out, never a pull in). maxDistance (world) - farther counts as no surface.
     targetMaterials limits all modes to faces using any listed material on the evaluated target.
+    mode LOOP (2026-12-19) moves a strip - vertices, vertexGroup or stripMaterials [names] - onto targetLoop
+    ({edges: [indices]} or {vertexGroup} on the target, the same mesh or another; one run, open or closed): each
+    cross-section is moved whole so its centre lands on the loop, offset along the loop's vertex normals. Reply: maxGap
+    and meanGap read back, crossSectionChange, loop {vertices, closed, length}.
     A vertex on a clipping Mirror modifier's plane stays on that plane.
     Reply: moved, alreadyOutside, missed (the indices that found no surface - push them out by hand), maxMove. Every
     vertex missing is refused.
     """
     reject_unknown(params, _SNAP_KEYS, "snap_to_surface")
+    if str(params.get("mode") or "").upper() == "LOOP":
+        return _snap_loop(params)
+    for k in ("targetLoop", "stripMaterials"):
+        if params.get(k) is not None:
+            raise MifOpError("%s goes with mode LOOP (a strip moved onto an edge loop). NOTHING was changed." % k)
     obj = _target(params, "snap_to_surface")
     tgt = _surface_target(params, obj)
     cfg = _snap_parse(params, obj)
@@ -5360,6 +5369,224 @@ def _snap_core(params):
            "moved": len(new), "alreadyOutside": kept, "missedCount": len(missed), "missed": missed[:200],
            "missedTruncated": len(missed) > 200, "maxMove": round(max_move, 6),
            "readBack": {"vertices": len(new), "maxError": round(err, 9), "matches": True}}
+    out.update(shared_data_note(obj))
+    return out
+
+
+def _loop_chain(tgt, spec, tail):
+    """The target loop as ordered vertex indices of tgt's mesh and whether it closes, from {edges} or {vertexGroup}."""
+    me = tgt.data
+    if not isinstance(spec, dict) or len(spec) != 1 or not set(spec) <= {"edges", "vertexGroup"}:
+        raise MifOpError("targetLoop is {edges: [edge indices]} or {vertexGroup: name} on the target, one of them, got "
+                         "%r. %s" % (spec, tail))
+    if "edges" in spec:
+        raw = spec["edges"]
+        if (not isinstance(raw, list) or len(raw) < 1
+                or any(isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < len(me.edges) for i in raw)):
+            raise MifOpError("targetLoop.edges is a list of edge indices of '%s' (it has %d edges). %s"
+                             % (tgt.name, len(me.edges), tail))
+        pairs = [tuple(me.edges[i].vertices) for i in dict.fromkeys(raw)]
+    else:
+        g = tgt.vertex_groups.get(str(spec["vertexGroup"]))
+        if g is None:
+            raise MifOpError("'%s' has no vertex group %r for targetLoop. %s" % (tgt.name, spec["vertexGroup"], tail))
+        inside = {v.index for v in me.vertices if any(x.group == g.index and x.weight > 0.0 for x in v.groups)}
+        pairs = [tuple(e.vertices) for e in me.edges if e.vertices[0] in inside and e.vertices[1] in inside]
+        if not pairs:
+            raise MifOpError("targetLoop vertex group %r holds no edge of '%s'. %s" % (spec["vertexGroup"], tgt.name, tail))
+    adj = {}
+    for a, b in pairs:
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+    forks = [v for v, n in adj.items() if len(n) > 2]
+    if forks:
+        raise MifOpError("targetLoop forks at vertices %s - it must be one run of edges, open or closed. %s"
+                         % (forks[:10], tail))
+    ends = [v for v, n in adj.items() if len(n) == 1]
+    start = ends[0] if ends else next(iter(adj))
+    chain, prev = [start], None
+    while True:
+        nxt = [n for n in adj[chain[-1]] if n != prev]
+        if not nxt or nxt[0] == start:
+            break
+        prev = chain[-1]
+        chain.append(nxt[0])
+    if len(chain) != len(adj):
+        raise MifOpError("targetLoop is %d separate runs of edges, not one (%d of %d vertices reached). %s"
+                         % (2 if ends else 1, len(chain), len(adj), tail))
+    return chain, not ends
+
+
+def _snap_loop(params):
+    """mode LOOP (2026-12-19): move a strip (trim, piping) onto an edge loop, each cross-section moved whole.
+
+    THE GAP (filed 2026-12-18, a piping strip that ran under its collar instead of along the collar's edge): the only
+    route was a hand-written vertex move. The loop becomes a polyline by arc length; every strip vertex takes the
+    place of the strip along it from its sections' nearest points, and each cross-section (a piece joined by edges across
+    the loop) is moved, without turning, so its centre lands on the loop at the strip's own spacing - lifted by offset
+    along the loop's vertex normals. On an open loop a strip no longer than the loop is slid along it until it fits;
+    a longer one is stopped at the ends, and sectionsPastLoopEnd counts the sections that were.
+    """
+    import numpy as np                                     # noqa: PLC0415
+    tail = "NOTHING was changed."
+    for k in ("axis", "outsideOnly", "maxDistance", "targetMaterials"):
+        if params.get(k) is not None:
+            raise MifOpError("%s belongs to the surface modes; mode LOOP moves the strip onto targetLoop. %s" % (k, tail))
+    obj = _target(params, "snap_to_surface")
+    tgt = get_object(take(params, "target", required=True, kind=str), want_mesh=True)
+    if params.get("targetLoop") is None:
+        raise MifOpError("mode LOOP needs targetLoop: {edges: [...]} or {vertexGroup: name} on the target. %s" % tail)
+    offset = take_float(params, "offset", default=0.0)
+    me = obj.data
+    sel = [k for k in ("vertices", "vertexGroup", "stripMaterials") if params.get(k) is not None]
+    if len(sel) > 1:
+        raise MifOpError("the strip is vertices, vertexGroup or stripMaterials, one of them; got %s. %s"
+                         % (", ".join(sel), tail))
+    if params.get("stripMaterials") is not None:
+        mats = params["stripMaterials"]
+        names = [s.material.name if s.material else "" for s in obj.material_slots]
+        if not isinstance(mats, list) or not mats or any(not isinstance(m, str) or m not in names for m in mats):
+            raise MifOpError("stripMaterials is a list of material names on '%s' (it has %s), got %r. %s"
+                             % (obj.name, [n for n in names if n], mats, tail))
+        slots = {i for i, n in enumerate(names) if n in mats}
+        idx = sorted({v for p in me.polygons if p.material_index in slots for v in p.vertices})
+        if not idx:
+            raise MifOpError("no face of '%s' uses %s. %s" % (obj.name, mats, tail))
+        how = "stripMaterials"
+    else:
+        cfg = _snap_parse({k: params[k] for k in ("vertices", "vertexGroup") if k in params}, obj)
+        idx, how = cfg["indices"], cfg["selection"]
+    chain, closed = _loop_chain(tgt, params["targetLoop"], tail)
+    if tgt is obj and set(chain) & set(idx):
+        raise MifOpError("the strip and targetLoop share vertices %s - the loop has to stay where it is. %s"
+                         % (sorted(set(chain) & set(idx))[:10], tail))
+    if len(chain) < 2:
+        raise MifOpError("targetLoop has one vertex; it needs at least one edge. %s" % tail)
+    tw = tgt.matrix_world
+    tn = tw.to_3x3().inverted_safe().transposed()
+    lp = np.array([tuple(tw @ tgt.data.vertices[i].co) for i in chain], dtype=np.float64)
+    ln = np.array([tuple((tn @ tgt.data.vertices[i].normal).normalized()) for i in chain], dtype=np.float64)
+    if closed:
+        lp, ln = np.vstack([lp, lp[:1]]), np.vstack([ln, ln[:1]])
+    seg = lp[1:] - lp[:-1]
+    seg_len = np.linalg.norm(seg, axis=1)
+    if not (seg_len > 1e-12).all():
+        raise MifOpError("targetLoop has an edge of zero length. %s" % tail)
+    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
+    total = float(cum[-1])
+
+    def place(pts):
+        """Arc length, loop point and loop normal of each point's nearest place on the loop."""
+        if len(pts) > 1024:                                # in chunks, so a dense strip on a long loop stays small
+            parts = [place(pts[c:c + 1024]) for c in range(0, len(pts), 1024)]
+            return tuple(np.concatenate([q[j] for q in parts]) for j in range(4))
+        d = pts[:, None, :] - lp[None, :-1, :]
+        t = np.clip((d * seg[None]).sum(2) / (seg_len ** 2)[None], 0.0, 1.0)
+        near = lp[None, :-1, :] + t[..., None] * seg[None]
+        dist = np.linalg.norm(pts[:, None, :] - near, axis=2)
+        k = dist.argmin(1)
+        tk = t[np.arange(len(pts)), k]
+        nrm = ln[k] * (1.0 - tk)[:, None] + ln[k + 1] * tk[:, None]
+        nrm /= np.maximum(np.linalg.norm(nrm, axis=1), 1e-12)[:, None]
+        return cum[k] + tk * seg_len[k], near[np.arange(len(pts)), k], nrm, dist[np.arange(len(pts)), k]
+    mw = obj.matrix_world
+    inv = mw.inverted_safe()
+    pts = np.array([tuple(mw @ me.vertices[i].co) for i in idx], dtype=np.float64)
+    s_, on, nrm, _dist = place(pts)
+    # A CROSS-SECTION is a piece of the strip joined by its edges that run ACROSS the loop (more than 45 degrees off
+    # its tangent): one ring of a tube, one row of a band. Arc length alone cannot cut them: a strip lying below a
+    # rising edge maps its first two rings onto one place near the loop's end
+    sidx = set(idx)
+    pos = {i: k for k, i in enumerate(idx)}
+    kseg = np.clip(np.searchsorted(cum, s_, side="right") - 1, 0, len(seg) - 1)
+    tang = seg[kseg] / seg_len[kseg][:, None]
+    parent = list(range(len(idx)))
+
+    def root(k):
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+    n_across = 0
+    for e in me.edges:
+        a_, b_ = e.vertices[0], e.vertices[1]
+        if a_ in sidx and b_ in sidx:
+            ka, kb = pos[a_], pos[b_]
+            d = pts[kb] - pts[ka]
+            ln_ = float(np.linalg.norm(d))
+            if ln_ > 1e-12 and abs(float(d @ tang[ka])) / ln_ < math.cos(math.radians(45.0)):
+                parent[root(ka)] = root(kb)
+                n_across += 1
+    section = np.array([root(k) for k in range(len(idx))])
+    secs = sorted(set(section.tolist()))
+
+    def centres(p):
+        out = np.empty_like(p)
+        for c in secs:
+            m = section == c
+            out[m] = p[m].mean(0)
+        return out
+    cen = centres(pts)
+    # ALONG THE LOOP BY ARC LENGTH: the sections keep the strip's own spacing (its centres' arc length), placed so that
+    # their mean sits where the strip's sections are nearest the loop on average
+    first = {c: int(np.nonzero(section == c)[0][0]) for c in secs}
+    sc_place = place(np.array([cen[first[c]] for c in secs]))[0]
+    order = np.argsort(sc_place)
+    ordered = [secs[j] for j in order]
+    spine = np.array([cen[first[c]] for c in ordered])
+    arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(spine[1:] - spine[:-1], axis=1))]) if len(spine) > 1 \
+        else np.zeros(1)
+    want = arc - arc.mean() + float(sc_place[order].mean())
+    over = 0
+    if closed:
+        want = np.mod(want, total)
+    else:
+        # A STRIP THAT FITS IS SLID IN, NOT CLIPPED (found 2026-12-19 by the six-build sweep): the mean of the sections'
+        # nearest places is biased wherever the first or last of them clip to the loop's end, so a strip as long as its
+        # loop sat 50 um past one end on every build and its last section was stopped there. A strip no longer than
+        # an open loop is moved along it until it fits; only a longer one has sections past an end.
+        tol = 1e-5 * max(total, 1.0)
+        if float(want.max() - want.min()) <= total + tol:
+            want = want - min(float(want.min()), 0.0) - max(float(want.max()) - total, 0.0)
+        over = int(((want < -tol) | (want > total + tol)).sum())
+        want = np.clip(want, 0.0, total)
+
+    def at(sv):
+        k = int(np.clip(np.searchsorted(cum, sv, side="right") - 1, 0, len(seg) - 1))
+        t = (sv - cum[k]) / seg_len[k]
+        n_ = ln[k] * (1.0 - t) + ln[k + 1] * t
+        return lp[k] + t * seg[k], n_ / max(float(np.linalg.norm(n_)), 1e-12)
+    move = {}
+    for c, sv in zip(ordered, want):
+        p_, n_ = at(float(sv))
+        move[c] = p_ + n_ * offset - cen[first[c]]
+    new = pts + np.array([move[c] for c in section])
+    for k, i in enumerate(idx):
+        me.vertices[i].co = inv @ Vector(new[k])
+    me.update()
+    bpy.context.view_layer.update()
+    mw = obj.matrix_world
+    back = np.array([tuple(mw @ me.vertices[i].co) for i in idx], dtype=np.float64)
+    write_err = float(np.linalg.norm(back - new, axis=1).max())
+    if write_err > 1e-5 * max(1.0, float(np.abs(new).max())):
+        raise MifOpError("snap_to_surface LOOP wrote %d vertices of '%s' and read one back %.6g off. The vertices WERE "
+                         "moved; check what else edits this mesh." % (len(idx), obj.name, write_err))
+    cen2 = centres(back)
+    _s3, on3, n3, _d3 = place(cen2)
+    gap = np.linalg.norm(cen2 - (on3 + n3 * offset), axis=1)
+    shape = np.linalg.norm((back - cen2) - (pts - cen), axis=1)
+    moves = np.linalg.norm(back - pts, axis=1)
+    out = {"object": obj.name, "target": tgt.name, "mode": "LOOP", "offset": offset, "selection": how,
+           "considered": len(idx), "moved": int((moves > 1e-9).sum()), "maxMove": round(float(moves.max()), 6),
+           "loop": {"vertices": len(chain), "closed": closed, "length": round(total, 6)},
+           "sections": len(secs), "acrossEdges": n_across, "sectionsPastLoopEnd": over,
+           "maxGap": round(float(gap.max()), 6), "meanGap": round(float(gap.mean()), 6),
+           "crossSectionChange": round(float(shape.max()), 6),
+           "readBack": {"vertices": len(idx), "maxError": round(write_err, 9), "matches": True},
+           "note": "maxGap: the largest distance, read back, from a cross-section's centre to the loop (plus offset "
+                   "along its normal); crossSectionChange: the most any vertex moved against its own section's centre; "
+                   "a section is a piece of the strip joined by edges across the loop (acrossEdges), and the sections "
+                   "keep their spacing along the loop - sectionsPastLoopEnd were stopped at an open loop's end"}
     out.update(shared_data_note(obj))
     return out
 

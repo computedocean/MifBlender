@@ -25,6 +25,7 @@ import tempfile
 
 import bpy
 
+from . import drawcheck
 from .ops_common import (set_data_colorspace, MifOpError, finite_float, finite_int, get_object, reject_unknown, require_editable,
                          shared_data_note, take, take_bool, take_float, take_int)
 from .ops_common import remove_objects
@@ -414,7 +415,8 @@ def _scratch_composite(src, wire, what, tail):
         else:
             outn = tree.nodes.new("CompositorNodeComposite")
             tree.links.new(last, outn.inputs["Image"])
-        bpy.ops.render.render(write_still=True, scene=sc.name)
+        with drawcheck.engine(sc, tail=tail):
+            bpy.ops.render.render(write_still=True, scene=sc.name)
         if not os.path.isfile(path):
             raise MifOpError("the compositor render wrote no file - %s did not run. %s" % (what, tail))
         loaded = bpy.data.images.load(path, check_existing=False)

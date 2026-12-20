@@ -1,7 +1,7 @@
 # Copyright 2026 Mifsopo. All Rights Reserved.
 """The daemon the Roblox Studio plugin long-polls.
 
-A Studio plugin cannot listen on a socket; it can make HTTP requests to 127.0.0.1 once the person allows it. So this
+A Studio plugin cannot listen on a socket; it can make HTTP requests to localhost once the person allows it. So this
 process listens, the plugin asks it for work (`/plugin/poll`, held open up to `hold` seconds), runs it and posts the reply
 (`/plugin/reply`). The MCP side queues work with `POST /call` and waits for that reply. One FIFO queue, one plugin session.
 
@@ -28,6 +28,8 @@ RULES, each held by a dev test:
 - a poll or reply from a session this daemon did not open answers 409 rehello;
 - a call's reply may ride on the plugin's next poll (hello answers replyOnPoll), and the poll's answer acknowledges it
   (replyAck); the plugin reports its own HttpService request rate in each poll (stats), which /status shows.
+- the port is listened on at 127.0.0.1 and, where the machine has it, at ::1: the plugin dials localhost (Studio refuses
+  127.0.0.1 since 2026-12-18), which Windows resolves to ::1 first. Only 127.0.0.1 is required; /status says loopback;
 - the port is bound exclusively (no SO_REUSEADDR; SO_EXCLUSIVEADDRUSE on Windows): a second daemon on a held port fails
   'port in use' naming the holder's pid and image, instead of splitting the port.
 
@@ -67,7 +69,7 @@ MAX_TIMEOUT = 600.0
 BLOBS_KEPT = 8
 BLOB_PARTS_KEEP = 300.0             # a blob still arriving after this long was abandoned (its sender gone): dropped
 JOURNAL_ROLL = 16 << 20
-LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 DAEMON_PY = os.path.abspath(__file__)
 SERVER_PY = os.path.join(os.path.dirname(os.path.dirname(DAEMON_PY)), "server.py")
 MODES = ("read", "scratch", "full")
@@ -149,55 +151,48 @@ def token():
     return os.environ.get("MIF_ROBLOX_TOKEN", "dev")
 
 
-def peer_pid(peer_port, server_port):
+def _tcp_rows(table, v6=False):
+    """[(local port, remote port, pid)] of Windows' TCP table: table 3 is the listeners, 5 every state (owner-pid classes);
+    v6 reads the IPv6 table, whose rows are laid out differently. [] off Windows or when it cannot be read."""
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        import struct
+        iphlp = ctypes.WinDLL("iphlpapi")
+        family = 23 if v6 else 2                                                  # AF_INET6, AF_INET
+        size = ctypes.c_ulong(0)
+        iphlp.GetExtendedTcpTable(None, ctypes.byref(size), False, family, table, 0)
+        buf = ctypes.create_string_buffer(size.value + 8192)
+        if iphlp.GetExtendedTcpTable(buf, ctypes.byref(size), False, family, table, 0) != 0:
+            return []
+        out = []
+        for i in range(struct.unpack_from("<I", buf, 0)[0]):
+            if v6:
+                _la, _ls, lport, _ra, _rs, rport, _st, pid = struct.unpack_from("<16sII16sIIII", buf, 4 + i * 56)
+            else:
+                _st, _la, lport, _ra, rport, pid = struct.unpack_from("<6I", buf, 4 + i * 24)
+            out.append((socket.ntohs(lport & 0xFFFF), socket.ntohs(rport & 0xFFFF), pid))
+        return out
+    except (OSError, AttributeError, ValueError):
+        return []
+
+
+def peer_pid(peer_port, server_port, v6=False):
     """The pid of the process on the other end of a loopback TCP connection to this daemon: the row of the TCP table
-    (owner-pid, all states) whose local port is peer_port and remote port server_port. None off Windows or when not
-    found. A plugin cannot read its own process id; the connection it opens names it."""
-    if os.name != "nt" or not isinstance(peer_port, int):
+    (owner-pid, all states) whose local port is peer_port and remote port server_port, in the IPv6 table when it came in on
+    ::1. None off Windows or when not found. A plugin cannot read its own process id; the connection it opens names it."""
+    if not isinstance(peer_port, int):
         return None
-    try:
-        import ctypes
-        import socket as _s
-        import struct
-        iphlp = ctypes.WinDLL("iphlpapi")
-        size = ctypes.c_ulong(0)
-        iphlp.GetExtendedTcpTable(None, ctypes.byref(size), False, 2, 5, 0)       # AF_INET, TCP_TABLE_OWNER_PID_ALL
-        buf = ctypes.create_string_buffer(size.value + 8192)
-        if iphlp.GetExtendedTcpTable(buf, ctypes.byref(size), False, 2, 5, 0) != 0:
-            return None
-        n = struct.unpack_from("<I", buf, 0)[0]
-        for i in range(n):
-            _st, _la, lport, _ra, rport, pid = struct.unpack_from("<6I", buf, 4 + i * 24)
-            if _s.ntohs(lport & 0xFFFF) == peer_port and _s.ntohs(rport & 0xFFFF) == server_port:
-                return pid
-    except (OSError, AttributeError, ValueError):
-        return None
-    return None
+    return next((pid for lp, rp, pid in _tcp_rows(5, v6) if lp == peer_port and rp == server_port), None)
 
 
-def listener_pid(port):
-    """The pid listening on port (IPv4, any address), from the TCP table's listener rows; None off Windows or when
+def listener_pid(port, v6=False):
+    """The pid listening on port (IPv4, or IPv6 with v6), from the TCP table's listener rows; None off Windows or when
     nothing listens there. A refusal to bind names it, so a split port is never silent."""
-    if os.name != "nt" or not isinstance(port, int):
+    if not isinstance(port, int):
         return None
-    try:
-        import ctypes
-        import socket as _s
-        import struct
-        iphlp = ctypes.WinDLL("iphlpapi")
-        size = ctypes.c_ulong(0)
-        iphlp.GetExtendedTcpTable(None, ctypes.byref(size), False, 2, 3, 0)       # AF_INET, TCP_TABLE_OWNER_PID_LISTENER
-        buf = ctypes.create_string_buffer(size.value + 8192)
-        if iphlp.GetExtendedTcpTable(buf, ctypes.byref(size), False, 2, 3, 0) != 0:
-            return None
-        n = struct.unpack_from("<I", buf, 0)[0]
-        for i in range(n):
-            _st, _la, lport, _ra, _rp, pid = struct.unpack_from("<6I", buf, 4 + i * 24)
-            if _s.ntohs(lport & 0xFFFF) == port:
-                return pid
-    except (OSError, AttributeError, ValueError):
-        return None
-    return None
+    return next((pid for lp, _rp, pid in _tcp_rows(3, v6) if lp == port), None)
 
 
 def process_image(pid):
@@ -244,6 +239,29 @@ class _Server(ThreadingHTTPServer):
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
+
+
+class _Server6(_Server):
+    """The same on ::1 only, never the machine's other IPv6 addresses."""
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        if hasattr(socket, "IPV6_V6ONLY"):
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        super().server_bind()
+
+
+def bind_server6(port, handler):
+    """(a bound _Server6 on ::1:port, None), or (None, why). Never raises: a machine without IPv6 is served on 127.0.0.1
+    alone. A port another process holds on ::1 is named, because localhost reaches that process first."""
+    try:
+        return _Server6(("::1", port), handler), None
+    except OSError as exc:
+        pid = listener_pid(port, v6=True)
+        if pid is not None:
+            return None, ("[::1]:%d is held by pid %s (%s): a plugin that dials localhost may reach that process instead of "
+                          "this daemon" % (port, pid, process_image(pid) or "image unknown"))
+        return None, "[::1]:%d could not be listened on (%s)" % (port, exc)
 
 
 def bind_server(port, handler):
@@ -365,6 +383,8 @@ class Daemon:
         self.session = None              # {"id", "protocol", "plugin", "studioVersion", "placeId", "placeName", "since"}
         self.last_seen = None
         self.server = None
+        self.server6 = None             # the ::1 half, and why when there is none
+        self.server6_error = None
         self.thread = None
         self.started = time.time()
         self._jlock = threading.Lock()
@@ -380,18 +400,32 @@ class Daemon:
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, name="mif-roblox-daemon", daemon=True)
         self.thread.start()
+        self.server6, self.server6_error = bind_server6(self.port, _Handler)
+        if self.server6:
+            self.server6.mif = self
+            threading.Thread(target=self.server6.serve_forever, name="mif-roblox-daemon-ipv6", daemon=True).start()
         # who holds the port, so a log names the owner later (found 2026-11-23: a process took the default port during
         # another session's build and was gone before anyone looked; the journal had its pid and nothing else)
-        self.journal(dict({"ev": "daemon-start", "port": self.port, "pid": os.getpid(), "protocol": PROTOCOL},
-                          **owner_info()))
+        self.journal(dict({"ev": "daemon-start", "port": self.port, "pid": os.getpid(), "protocol": PROTOCOL,
+                           "loopback": self.loopback()}, **owner_info()))
         return self
 
     def stop(self):
         if self.server:
             self.server.shutdown()
             self.server.server_close()
+            if self.server6:
+                self.server6.shutdown()
+                self.server6.server_close()
             with self.cond:
                 self.cond.notify_all()
+
+    def loopback(self):
+        """Which loopback addresses this daemon listens on, for /status and the journal."""
+        out = {"ipv4": True, "ipv6": self.server6 is not None}
+        if self.server6_error:
+            out["ipv6Error"] = self.server6_error
+        return out
 
     # ---------------------------------------------------------------- state
     def busy(self):
@@ -448,7 +482,7 @@ class Daemon:
                            "studioPid": s.get("studioPid"), "requestStats": s.get("requestStats"),
                            "builtPlugin": built_plugin_version(), "pluginMismatch": s.get("pluginMismatch")},
                 "catalog": catalog_stamp(), "policy": {k: v for k, v in read_policy().items() if k != "file"},
-                "owner": owner_info()}
+                "loopback": self.loopback(), "owner": owner_info()}
 
     def _prune(self):
         """Records that ended more than KEEP_SECONDS ago. A late one (its caller stopped waiting) counts from then: it was
@@ -503,7 +537,8 @@ class Daemon:
             return 200, {"ok": False, "refusedRule": "protocol", "protocol": PROTOCOL, "pluginProtocol": proto,
                          "error": "protocol mismatch: the plugin speaks %r, this daemon %d; %s is older - update it"
                                   % (proto, PROTOCOL, older)}
-        new_pid = peer_pid(body.get("_peerPort"), self.port)
+        new_pid = (peer_pid(body.get("_peerPort"), self.port, v6=True) if body.get("_peerV6")
+                   else peer_pid(body.get("_peerPort"), self.port))
         with self.cond:
             old = self.session
             held = self._held(new_pid)
@@ -750,8 +785,10 @@ class Daemon:
                 return 200, {"ok": False, "ran": False, "retryable": True, "editorState": "noPlugin",
                              "waitedSeconds": waited, "pluginExpected": why,
                              "error": "no Studio plugin has polled this daemon (port %d) in the last %d s: Studio is "
-                                      "closed, the MifBridge plugin is not installed, Connect was not pressed, or "
-                                      "127.0.0.1 was not allowed.%s" % (self.port, int(self.hold + GRACE), held)}
+                                      "closed, the MifBridge plugin is not installed, Connect was not pressed, "
+                                      "localhost was not allowed, or the plugin is older than 0.17.24 and dials "
+                                      "127.0.0.1, which Studio now refuses (copy it again, restart Studio).%s"
+                                      % (self.port, int(self.hold + GRACE), held)}
             timeout = max(float(timeout) - waited, 1.0)
         if op == "set_mode":
             # The daemon is the gate: it hands the plugin this session's id and the person's policy, read now. The plugin
@@ -909,6 +946,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(404, {"ok": False, "error": "no route POST %s" % url.path})
         if url.path == "/plugin/hello" and isinstance(body, dict):
             body["_peerPort"] = self.client_address[1]   # whose connection this is: read against the TCP table
+            body["_peerV6"] = ":" in self.client_address[0]
         try:
             code, out = route(body)
         except Exception as exc:  # noqa: BLE001 - one bad request never takes the daemon down

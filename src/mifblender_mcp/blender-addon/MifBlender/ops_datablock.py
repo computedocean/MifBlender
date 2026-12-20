@@ -12,11 +12,12 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import time
 
 import bpy
 
 from .ops_common import (MifOpError, _rna_json, get_object, limit_rows, reject_unknown, rna_same, select_only,
-                         selection_restore, selection_snapshot, take, take_bool, take_int)
+                         selection_restore, selection_snapshot, take, take_bool, take_float, take_int)
 
 # KIND -> the bpy.data collection it lives in. Bones are renamed through their armature (batch_rename armature).
 _KINDS = {
@@ -1048,7 +1049,12 @@ def op_object_relations(params):
 
 # --------------------------------------------------------------------------------------------- list_library_assets
 
-_LIB_KEYS = ("library", "folder", "file", "kinds", "catalog", "tag", "name", "limit", "offset", "catalogs")
+_LIB_KEYS = ("library", "folder", "file", "kinds", "catalog", "tag", "name", "limit", "offset", "catalogs",
+             "maxSeconds", "maxFiles", "fromFile")
+# A FOLDER IS READ FOR THIS LONG, THEN ANSWERED (found in use 2026-12-15: a folder of many large .blend files held Blender's
+# main thread until the session was given up). Well under the server's 150 s job limit: one large file can take long itself.
+_LIB_SECONDS = 60.0
+_LIB_LARGE_FILES, _LIB_LARGE_BYTES = 200, 2 * 1024 ** 3
 _ASSET_KINDS = {"OBJECT": "objects", "MATERIAL": "materials", "COLLECTION": "collections", "NODE_GROUP": "node_groups",
                 "ACTION": "actions", "WORLD": "worlds", "BRUSH": "brushes", "SCENE": "scenes"}
 
@@ -1078,6 +1084,11 @@ def op_list_library_assets(params):
       name (str)           assets whose name contains this (case-insensitive)
       limit, offset (int)  paging (default 200 from 0)
       catalogs (bool)      include the catalog tree (default true)
+      maxSeconds (float)   stop opening files after this long (default 60) and answer with what was read: `stopped` has the
+                           files left and the fromFile to go on with. One file is never cut short, so a huge one can overrun
+      maxFiles (int)       stop after this many files (default: no such limit)
+      fromFile (int)       start at this file of the sorted list (default 0) - the `stopped.fromFile` of the call before
+    The files and their bytes are counted before any is opened: filesFound, bytesFound, and largeNote when that is a lot.
     """
     reject_unknown(params, _LIB_KEYS, "list_library_assets")
     tail = "Nothing was read."
@@ -1113,8 +1124,23 @@ def op_list_library_assets(params):
         root = os.path.dirname(f)
     if files is None:
         files = []
-        for dirpath, _dirs, names in os.walk(root):
+        for dirpath, dirs, names in os.walk(root):
+            dirs.sort()                                # the same order every call, or fromFile would skip some
             files += [os.path.join(dirpath, n) for n in sorted(names) if n.lower().endswith(".blend")]
+    max_seconds = take_float(params, "maxSeconds", default=_LIB_SECONDS)
+    max_files = take_int(params, "maxFiles", default=None)
+    first = take_int(params, "fromFile", default=0)
+    if max_seconds <= 0 or (max_files is not None and max_files < 1) or first < 0:
+        raise MifOpError("maxSeconds is above 0, maxFiles 1 or more and fromFile 0 or more. %s" % tail)
+    if first and first >= len(files):
+        raise MifOpError("fromFile %d is past the last of the %d .blend file(s) there. %s" % (first, len(files), tail))
+    found, sizes = len(files), []
+    for f in files:
+        try:
+            sizes.append(os.path.getsize(f))
+        except OSError:                                # gone since the walk, or not readable: the open says why
+            sizes.append(0)
+    files = files[first:]
     kinds = params.get("kinds")
     kinds = list(_ASSET_KINDS) if kinds is None else [str(k).upper() for k in (kinds if isinstance(kinds, list)
                                                                                    else [kinds])]
@@ -1131,7 +1157,18 @@ def op_list_library_assets(params):
     want_name = (take(params, "name", default=None, kind=str) or "").lower() or None
     rows, unreadable = [], []
     current = os.path.normcase(os.path.abspath(bpy.data.filepath)) if bpy.data.filepath else None
-    for path in files:
+    began, stopped = time.perf_counter(), None
+    for opened, path in enumerate(files):
+        spent = time.perf_counter() - began
+        if opened and (spent >= max_seconds or (max_files is not None and opened >= max_files)):
+            at = first + opened
+            stopped = {"why": "maxFiles" if max_files is not None and opened >= max_files else "maxSeconds",
+                       "seconds": round(spent, 1), "filesLeft": found - at, "bytesLeft": sum(sizes[at:]), "fromFile": at,
+                       "goOn": "the assets below come from files %d to %d of %d; call again with fromFile %d for the rest "
+                               "(limit and offset page the assets of one call, not the files)"
+                               % (first, at - 1, found, at)}
+            files = files[:opened]
+            break
         if current and os.path.normcase(path) == current:
             unreadable.append({"file": path, "why": "the open file itself - its assets are local"})
             continue
@@ -1187,7 +1224,14 @@ def op_list_library_assets(params):
     rows.sort(key=lambda r: (r["catalog"] or "~", r["kind"], r["name"]))
     page = rows[offset:offset + limit]
     out = {"root": root, "filesScanned": len(files) - len(unreadable), "unreadable": unreadable, "total": len(rows),
+           "filesFound": found, "bytesFound": sum(sizes),
            "offset": offset, "returned": len(page), "truncated": offset + len(page) < len(rows), "assets": page}
+    if stopped:
+        out["stopped"] = stopped
+    if found >= _LIB_LARGE_FILES or sum(sizes) >= _LIB_LARGE_BYTES:
+        out["largeNote"] = ("%d .blend files, %.1f GB: each one is opened in turn on Blender's main thread, for at most "
+                            "maxSeconds %g a call. A narrower folder, or file, answers sooner."
+                            % (found, sum(sizes) / 1024.0 ** 3, max_seconds))
     if take_bool(params, "catalogs", default=True):
         out["catalogs"] = sorted(set(cats.values()))
     # A SCAN OF NO FILE IS REFUSED: no .blend under the root, or none that

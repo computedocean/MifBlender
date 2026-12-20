@@ -29,6 +29,7 @@ fbx_type is "LodGroup", which Blender's FBX exporter writes as the node's type (
 5.8:993-1030). The source object stays LOD0 under its own name, so hulls named UCX_<name>_NN still attach
 (FbxStaticMeshImport.cpp 5.8:588-598 and 2707-2745 match a hull to its mesh node's name).
 """
+import contextlib
 import json
 import math
 import os
@@ -41,8 +42,10 @@ import bpy
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
+from . import drawcheck
+from .game_ready_build import over_budget_note
 from .ops_common import (remove_objects, MifOpError, check_output_path, refuse_outside_write_roots, file_before, finite_float, finite_floats, get_object, reject_unknown,
-                         triangulate_ngons,
+                         triangulate_ngons, open_collapsed_uvs_of,
                          replaced_fields, rnd, select_only, selection_restore, selection_snapshot, take, take_bool,
                          take_float, take_int)
 from .ops_create import _created, _link_new, _place, _place_values, _resolve_collection
@@ -1772,6 +1775,14 @@ def op_build_kit_piece(params):
                             "sill": spec["sillHeight"], "offset": spec["openingOffset"]}
     if kind in _INFILL:
         out.update(_infill_report(mesh, spec, shift, parts))
+        # HOW TO JUDGE IT (2026-12-15): two pieces are made the way game_ready distrusts, on purpose
+        ask, why = {"shutter": ({"allowWaste": True}, "the slats' ends run in the guides and hook into each other, so over "
+                                "half its triangles are out of sight, as in a real shutter"),
+                    "door_leaf": ({"allowFloating": True}, "the drip cap hangs on the wall over the door, clear of the leaf")
+                    }.get(kind if spec["hardware"] or kind == "shutter" else None, (None, None))
+        if ask:
+            out["gameReadyAsk"] = ask
+            out["gameReadyNote"] = "judge it with mesh_quality gameReady %s: %s" % (json.dumps(ask), why)
     elif opening != "none":
         ra, rb, rtop = _rough_opening(spec)
         out["roughOpeningCm"] = {
@@ -2379,16 +2390,16 @@ def _kit_finish(c, parts, hulls_cm, op, slot_parts):
     return out
 
 
-def _bar(cx, cy, z0, z1, size, heading, profile, sides, bevel, name, slot):
+def _bar(cx, cy, z0, z1, size, heading, profile, sides, bevel, name, slot, square=()):
     """A plumb bar from z0 to z1 round (cx, cy): square (size across, its faces along heading, radians in plan) or round
-    (size the diameter, `sides` even, capped by quads)."""
+    (size the diameter, `sides` even, capped by quads). `square` as _prism's: ends that stay unbevelled."""
     if profile == "round":
         return _cyl(cx, cy, size / 2.0, z0, z1, sides, lambda u, v, w: (u, v, w), name, slot)
     c, s, h = math.cos(heading), math.sin(heading), size / 2.0
     ring = [(cx + c * a - s * b, cy + s * a + c * b) for a, b in ((-h, -h), (h, -h), (h, h), (-h, h))]
     verts = [(x, y, z0) for x, y in ring] + [(x, y, z1) for x, y in ring]
     faces = [[0, 3, 2, 1], [4, 5, 6, 7]] + [[k, (k + 1) % 4, 4 + (k + 1) % 4, 4 + k] for k in range(4)]
-    return {"mesh": (verts, faces), "bevel": bevel, "name": name, "slot": slot}
+    return {"mesh": (verts, faces), "bevel": bevel, "name": name, "slot": slot, "square": tuple(square)}
 
 
 def _swept(pts, size, profile, sides, name, slot):
@@ -2543,7 +2554,10 @@ def _railing_geometry(pts, segs, o):
                 x, y, z = at(d)
                 z0 = (z + clear + 2.0 * hvs - pen) if bottom else z
                 z1 = z + height - 2.0 * hvs + pen
-                parts.append(_bar(x, y, z0, z1, bs, math.atan2(uy, ux), profile, sides, bev, "baluster", 0))
+                # THE ENDS LET INTO THE RAILS STAY SQUARE (2026-12-15): bevelled, they were 68% of an L railing's
+                # triangles, inside the rails where nothing sees them, and gameReady failed it for wasted faces
+                parts.append(_bar(x, y, z0, z1, bs, math.atan2(uy, ux), profile, sides, bev, "baluster", 0,
+                                  ((2, z1),) + (((2, z0),) if bottom else ())))
             n_bal += n
             gaps.append(g)
             row.update({"balusters": n, "clearGapCm": round(g, 4)})
@@ -7842,6 +7856,8 @@ def op_build_dumpster(params):
                                     "(less the deepest rib and dent) and above the floor; one that crosses is "
                                     "shrunk to 0.9, 0.81, 0.73, then dropped"})
         out["fillCheck"] = fill_report
+        over_budget_note(out, bpy.data.objects[out["name"]], "%d bags are most of it and an empty bin is within the count; "
+                         "pass gameReady a triangleBudget for a filled one" % fill_report["bags"])
     return out
 
 
@@ -7948,9 +7964,13 @@ class _Carpentry(_PropParts):
                 # A WORN CORNER is rubbed in, by a different amount every station; a flat face stays flat. By 2.6 mm at most, however
                 # thick the board: at 16% of a 7.5 cm leg's width it took 12 mm off the face a rail was let into, and opened the joint
                 if side == "corner" and wear > 0.0:
+                    # AND NEVER PAST THE EDGE'S OWN ROUNDING (2026-12-15): rubbed further in than the flats beside it begin, the
+                    # corner folded over them, and nearly every prop at wear 1 crossed itself at a board's ends, where the
+                    # chamfer leaves half the rounding
                     rub = wear * rng.uniform(0.0, 0.16) * min(w, t, 0.016)
-                    x2 -= math.copysign(rub, x)
-                    y2 -= math.copysign(rub * rng.uniform(0.3, 1.0), y)
+                    rub_y = rub * rng.uniform(0.3, 1.0)
+                    x2 -= math.copysign(min(rub, 0.6 * ease * (1.0 - 2.0 * shrink / w)), x)
+                    y2 -= math.copysign(min(rub_y, 0.6 * ease * (1.0 - 2.0 * shrink / t)), y)
                 off = a_dir * (x2 * ca - y2 * sa) + b_dir * (x2 * sa + y2 * ca)
                 # A SAWN END: the whole board sheared along itself, so the end lies on the plane and no ring folds over the next
                 slide = 0.0
@@ -8453,6 +8473,7 @@ def op_build_prop(params):
         tones.extend((tone, (tone * 7.31) % 1.0, tone, 1.0) * poly.loop_total)
     attr.data.foreach_set("color_srgb", tones)
     mesh.update()
+    open_collapsed_uvs_of(obj)      # a worn corner seen edge on by the box projection has UVs on one line
     op_uv_unwrap({"object": obj.name, "method": "SMART", "uvLayer": _LIGHTMAP_LAYER, "islandMargin": 0.02})
     mesh.uv_layers.active = mesh.uv_layers["UVMap"]
     hull = None
@@ -8477,6 +8498,8 @@ def op_build_prop(params):
                                    "note": "the wood material reads both, and fading scales with wear"},
                 "collisionHull": hull, "pivot": "the bottom center, at the object's origin, Z up",
                 "elapsedSeconds": round(time.perf_counter() - started, 2)})
+    if detail == "full":
+        over_budget_note(out, obj, "detail low makes the same prop at about a third of the triangles")
     return out
 
 
@@ -8672,7 +8695,8 @@ def op_kit_preview(params):
             scene.camera = cam
             fp = os.path.join(out_dir, "%s_%s.png" % (prefix, name))
             scene.render.filepath = fp
-            bpy.ops.render.render(write_still=True, scene=scene.name)
+            with _flat_engine(scene, ctype) as instead:
+                bpy.ops.render.render(write_still=True, scene=scene.name)
             if not os.path.isfile(fp):
                 raise MifOpError("the render of camera %s wrote no file at %s" % (name, fp))
             img = bpy.data.images.load(fp, check_existing=False)
@@ -8680,7 +8704,8 @@ def op_kit_preview(params):
             bpy.data.images.remove(img)
             if size != list(res):
                 raise MifOpError("%s reads %s, not the %s asked" % (fp, size, res))
-            rendered.append({"camera": name, "file": fp, "size": size})
+            rendered.append({"camera": name, "file": fp, "size": size, **({"engineUsed": instead["engineUsed"],
+                             "engineReason": instead["engineReason"]} if instead else {})})
     finally:
         if not keep:
             remove_objects(list(scene.objects))
@@ -9001,6 +9026,21 @@ def op_bone_hit_targets(params):
     return result
 
 
+@contextlib.contextmanager
+def _flat_engine(scene, color_type):
+    """drawcheck.engine around a render of a Workbench scene, with Workbench's plain colours made in Cycles where there
+    is no graphics driver."""
+    from .ops_lookdev import cycles_flat_look, review_restore              # noqa: PLC0415
+    undo = []
+    with drawcheck.engine(scene) as instead:
+        try:
+            if instead is not None:
+                cycles_flat_look(scene, undo, color_type)
+            yield instead
+        finally:
+            review_restore(undo)
+
+
 def _bone_hits_render(chunks, arm, rows, rad, lo, hi, out_dir, prefix, res):
     before = {kind: set(getattr(bpy.data, kind)) for kind in ("objects", "meshes", "materials", "cameras", "worlds")}
     scene = bpy.data.scenes.new("MifBoneHits")
@@ -9048,10 +9088,12 @@ def _bone_hits_render(chunks, arm, rows, rad, lo, hi, out_dir, prefix, res):
             scene.camera = cam
             fp = os.path.join(out_dir, "%s_%s.png" % (prefix, name))   # checked by the caller before this scene
             scene.render.filepath = fp
-            bpy.ops.render.render(write_still=True, scene=scene.name)
+            with _flat_engine(scene, "MATERIAL") as instead:
+                bpy.ops.render.render(write_still=True, scene=scene.name)
             if not os.path.isfile(fp):
                 raise MifOpError("the render of camera %s wrote no file at %s" % (name, fp))
-            rendered.append({"camera": name, "file": fp})
+            rendered.append({"camera": name, "file": fp, **({"engineUsed": instead["engineUsed"],
+                                                             "engineReason": instead["engineReason"]} if instead else {})})
     finally:
         hits = [o for o in scene.objects if o.name.startswith(("MifBoneHit", "MifBoneHitsCam"))]
         for o in list(scene.objects):
